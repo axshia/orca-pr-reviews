@@ -324,7 +324,7 @@ export function decoratePrCardsWithState(
 
 export type StatusBarState = {
   text: string
-  icon: 'branch' | 'bell' | 'bot' | 'warning' | 'check'
+  icon: 'bell' | 'bot' | 'warning' | 'check'
   tone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
   tooltip: string
 }
@@ -376,7 +376,7 @@ export function computeStatusBarState(params: {
   if (reviewWaiting > 0) {
     return {
       text: `レビュー ${reviewWaiting} · 自PR ${myPrs}`,
-      icon: 'branch',
+      icon: 'bell',
       tone: 'warning',
       tooltip: `未承認のレビュー対象 PR: ${reviewWaiting} 件 / 自分の Open PR: ${myPrs} 件`
     }
@@ -384,7 +384,7 @@ export function computeStatusBarState(params: {
 
   return {
     text: myPrs > 0 ? `自PR ${myPrs}` : 'PR 0',
-    icon: params.prs.length > 0 ? 'check' : 'branch',
+    icon: 'check',
     tone: 'neutral',
     tooltip: `未承認のレビュー依頼なし / 自分の Open PR: ${myPrs} 件`
   }

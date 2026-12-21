@@ -1,6 +1,18 @@
 import type { OrcaFrameApi } from 'orca/frame'
-import { formatJapanesePrComment } from './japanese-format'
 import {
+  baseNameOf,
+  buildCompactedFileTree,
+  dirNameOf,
+  renderFileIconByKindSvg,
+  renderFileTypeIconSvg,
+  renderFolderIconSvg,
+  resolveChangedFileByAiPath,
+  type FileTreeNode
+} from './file-tree'
+import { formatJapanesePrComment } from './japanese-format'
+import { renderSafeMarkdownHtml } from './markdown-lite'
+import {
+  buildCardReviewerRowModel,
   buildFallbackAvatarDataUri,
   ciBadgeInfo,
   commentValidityBadgeInfo,
@@ -70,6 +82,7 @@ const state = {
   selectedDiffFile: '',
   selectedDiffChunk: 0,
   loadingPatchFile: null as string | null,
+  collapsedDiffDirs: new Set<string>(),
   unresolvedOnly: false,
 
   reviewEvent: 'APPROVE' as 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT',
@@ -238,6 +251,7 @@ async function openPrDetail(
     state.job = null
     state.selectedDiffFile = ''
     state.selectedDiffChunk = 0
+    state.collapsedDiffDirs.clear()
     state.reviewDraft = ''
     state.generalCommentDraft = ''
   }
@@ -366,9 +380,21 @@ async function handleRunAiCheck(prKey: string, refreshNotion = false): Promise<v
     if (state.selectedPrKey === prKey) {
       state.job = res.job
     }
-    state.banner = {
-      tone: 'accent',
-      message: `バックグラウンド AI チェックを開始しました (${prKey})`
+    if (state.snapshot) {
+      const nextStage: PrSummaryCard['aiStatus'] =
+        res.job.stage === 'queued'
+          ? 'queued'
+          : res.job.stage === 'completed'
+            ? 'completed'
+            : res.job.stage === 'failed'
+              ? 'failed'
+              : 'running'
+      state.snapshot = {
+        ...state.snapshot,
+        prs: state.snapshot.prs.map((p) =>
+          p.key === prKey ? { ...p, aiStatus: nextStage } : p
+        )
+      }
     }
     render()
   } catch (err) {
@@ -617,12 +643,121 @@ function renderCountCircle(count: number, isRed: boolean): string {
   return `<span class="count-circle ${isRed ? 'red' : 'neutral'}">${count}</span>`
 }
 
+function fitReviewerRowsInDom(): void {
+  const rows = document.querySelectorAll<HTMLElement>('[data-reviewer-row="1"]')
+  for (const row of rows) {
+    const chips = Array.from(row.querySelectorAll<HTMLElement>('[data-rchip="1"]'))
+    const overflowEl = row.querySelector<HTMLElement>('[data-roverflow="1"]')
+    const sepEl = row.querySelector<HTMLElement>('.reviewer-pin-sep')
+
+    for (const chip of chips) {
+      chip.hidden = false
+    }
+
+    const baseOverflow = Number(row.dataset.baseOverflow || '0')
+    const baseLogins = (row.dataset.baseOverflowLogins || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+
+    if (overflowEl) {
+      overflowEl.hidden = baseOverflow <= 0
+      overflowEl.textContent = `+${baseOverflow}人`
+      overflowEl.title = baseLogins.join(', ')
+    }
+
+    if (row.clientWidth > 0 && row.scrollWidth > row.clientWidth + 1 && chips.length > 0 && overflowEl) {
+      const extraHidden: string[] = []
+      overflowEl.hidden = false
+      for (let i = chips.length - 1; i >= 0; i--) {
+        chips[i].hidden = true
+        const login = chips[i].dataset.login || ''
+        if (login) extraHidden.unshift(login)
+        const total = baseOverflow + extraHidden.length
+        overflowEl.textContent = `+${total}人`
+        overflowEl.title = [...extraHidden, ...baseLogins].join(', ')
+        if (row.scrollWidth <= row.clientWidth + 1) break
+      }
+    }
+
+    if (sepEl) {
+      const anyVisibleChip = chips.some((c) => !c.hidden)
+      const hasOverflow = Boolean(overflowEl && !overflowEl.hidden)
+      sepEl.hidden = !anyVisibleChip && !hasOverflow
+    }
+  }
+}
+
+function renderPrCardReviewerRowHtml(pr: PrSummaryCard, viewerLogin: string | null): string {
+  const model = buildCardReviewerRowModel({
+    pr,
+    viewerLogin,
+    maxVisibleOthers: 14
+  })
+
+  if (!model.selfEntry && model.visibleReviewers.length === 0 && model.overflowCount === 0) {
+    return ''
+  }
+
+  let selfHtml = ''
+  if (model.selfEntry) {
+    const se = model.selfEntry
+    const pinTone = se.isUnreviewedRedRing
+      ? 'unreviewed'
+      : se.state === 'APPROVED'
+        ? 'approved'
+        : se.state === 'CHANGES_REQUESTED'
+          ? 'changes'
+          : 'commented'
+    const pinBadge = se.isUnreviewedRedRing
+      ? ''
+      : se.state === 'APPROVED'
+        ? '<span class="self-pin-badge">✓</span>'
+        : se.state === 'CHANGES_REQUESTED'
+          ? '<span class="self-pin-badge">!</span>'
+          : '<span class="self-pin-badge">#</span>'
+    const hasOthers = model.visibleReviewers.length > 0 || model.overflowCount > 0
+    selfHtml = `
+      <span class="self-reviewer-pin ${pinTone}" title="${esc(se.tooltip)}">
+        ${renderAvatarImg(se.login)}
+        ${pinBadge}
+      </span>
+      <span class="reviewer-pin-sep" aria-hidden="true" ${hasOthers ? '' : 'hidden'}></span>
+    `
+  }
+
+  const chipsHtml = model.visibleReviewers
+    .map((rs) => {
+      const pres = reviewerStatusPresentation(rs)
+      return `<span class="reviewer-chip ${pres.tone}" data-rchip="1" data-login="${esc(rs.login)}" title="${esc(rs.login)}: ${esc(pres.statusText)}">${renderAvatarImg(rs.login)}<span>${esc(pres.symbol)} ${esc(rs.login)}</span></span>`
+    })
+    .join('')
+
+  return `
+    <div
+      class="reviewer-row-1line"
+      data-reviewer-row="1"
+      data-base-overflow="${model.overflowCount}"
+      data-base-overflow-logins="${esc(model.overflowLogins.join(', '))}"
+    >
+      ${selfHtml}
+      ${chipsHtml}
+      <span
+        class="reviewer-overflow-pill"
+        data-roverflow="1"
+        ${model.overflowCount > 0 ? '' : 'hidden'}
+        title="${esc(model.overflowLogins.join(', '))}"
+      >+${model.overflowCount}人</span>
+    </div>
+  `
+}
+
 function renderPrCardHtml(pr: PrSummaryCard, presets: RepoReviewerPreset[]): string {
   const isSelected = state.selectedPrKey === pr.key
   const verdictBadge = pr.aiVerdict ? verdictBadgeInfo(pr.aiVerdict) : null
   const decisionBadge = reviewDecisionBadgeInfo(pr.reviewDecision)
   const ciBadge = ciBadgeInfo(pr.ciState)
-  const viewer = state.snapshot?.viewerLogin
+  const viewer = state.snapshot?.viewerLogin ?? null
   const isSelfAssigned =
     Boolean(viewer) && pr.assignees.some((a) => a.toLowerCase() === viewer!.toLowerCase())
   const aiRunning = pr.aiStatus === 'running' || pr.aiStatus === 'queued'
@@ -644,12 +779,7 @@ function renderPrCardHtml(pr: PrSummaryCard, presets: RepoReviewerPreset[]): str
     unreadBadges.push(`<span class="pill warning">新規依頼</span>`)
   }
 
-  const reviewerChips = pr.reviewerStatuses
-    .map((rs) => {
-      const pres = reviewerStatusPresentation(rs)
-      return `<span class="reviewer-chip ${pres.tone}" title="${esc(rs.login)}: ${esc(pres.statusText)}">${renderAvatarImg(rs.login)}<span>${esc(pres.symbol)} ${esc(rs.login)}</span></span>`
-    })
-    .join('')
+  const reviewerRowHtml = renderPrCardReviewerRowHtml(pr, viewer)
 
   const presetButtons =
     pr.roles.isAuthor && presets.length > 0
@@ -689,7 +819,7 @@ function renderPrCardHtml(pr: PrSummaryCard, presets: RepoReviewerPreset[]): str
         ${ciBadge ? `<span class="pill ${ciBadge.tone}">${esc(ciBadge.label)}</span>` : ''}
       </div>
 
-      ${reviewerChips ? `<div class="badges-row">${reviewerChips}</div>` : ''}
+      ${reviewerRowHtml}
 
       <div class="pr-card-top">
         <div class="badges-row">
@@ -946,21 +1076,32 @@ function renderDetailPaneHtml(snap: DashboardSnapshot): string {
   const detail = state.detail
   const commentTotal = detail ? detail.reviewThreads.length + detail.issueComments.length : 0
 
+  const activeJobForPr =
+    state.job && state.job.prKey === summary.key
+      ? state.job
+      : snap.activeJobs.find((j) => j.prKey === summary.key) ?? null
+  const aiRunningHere = Boolean(
+    (activeJobForPr && activeJobForPr.stage !== 'completed' && activeJobForPr.stage !== 'failed') ||
+      summary.aiStatus === 'running' ||
+      summary.aiStatus === 'queued'
+  )
+
   let bodyHtml = ''
   if (state.detailLoading && !detail) {
     bodyHtml = `<div class="empty-box"><div>詳細・ファイル差分・スレッドを取得しています...</div></div>`
   } else if (detail) {
-    if (state.detailTab === 'overview') bodyHtml = renderDetailOverviewHtml(detail, state.analysis)
+    if (state.detailTab === 'overview')
+      bodyHtml = renderDetailOverviewHtml(detail, state.analysis)
     else if (state.detailTab === 'diff') bodyHtml = renderDetailDiffHtml(detail, state.analysis)
     else if (state.detailTab === 'comments')
       bodyHtml = renderDetailCommentsHtml(detail, state.analysis)
     else bodyHtml = renderDetailReviewHtml(detail, state.analysis)
   }
 
-  const jobBanner =
-    state.job && state.job.stage !== 'completed'
-      ? `<div class="callout-box ${state.job.stage === 'failed' ? 'danger' : 'accent'}">
-          <strong>${state.job.stage === 'failed' ? 'AI チェックエラー' : 'Gemini ドライバー × Claude 分析 実行中'}</strong>
+  const errorBanner =
+    state.job && state.job.stage === 'failed'
+      ? `<div class="callout-box danger">
+          <strong>AI チェックエラー</strong>
           <div>${esc(state.job.stageLabel)}</div>
         </div>`
       : ''
@@ -977,8 +1118,16 @@ function renderDetailPaneHtml(snap: DashboardSnapshot): string {
             ${ciBadge ? `<span class="pill ${ciBadge.tone}">${esc(ciBadge.label)}</span>` : ''}
           </div>
           <div class="badges-row">
-            <button type="button" class="btn xs" data-action="run-ai" data-pr="${esc(summary.key)}" data-refresh-notion="1">
-              ${state.analysis ? 'AI 再チェック' : 'AI チェック実行'}
+            <button
+              type="button"
+              class="btn xs"
+              data-action="run-ai"
+              data-pr="${esc(summary.key)}"
+              data-refresh-notion="1"
+              ${aiRunningHere ? 'disabled' : ''}
+              title="${esc(activeJobForPr?.stageLabel || '')}"
+            >
+              ${aiRunningHere ? 'AI 解析中...' : state.analysis ? 'AI 再チェック' : 'AI チェック実行'}
             </button>
             <a href="#" role="link" tabindex="0" class="ext-link" data-external-url="${esc(summary.url)}">GitHub で開く ↗</a>
           </div>
@@ -1028,11 +1177,29 @@ function renderDetailPaneHtml(snap: DashboardSnapshot): string {
       </header>
 
       <div class="detail-body" id="detail-body">
-        ${jobBanner}
+        ${errorBanner}
         ${bodyHtml}
       </div>
     </main>
   `
+}
+
+function riskBadgePresentation(risk: 'low' | 'medium' | 'high'): {
+  label: string
+  tone: 'danger' | 'warning' | 'neutral'
+} {
+  if (risk === 'high') return { label: '高リスク', tone: 'danger' }
+  if (risk === 'medium') return { label: '中リスク', tone: 'warning' }
+  return { label: '低リスク', tone: 'neutral' }
+}
+
+function findingSeverityPresentation(severity: 'critical' | 'warning' | 'info'): {
+  label: string
+  tone: 'danger' | 'warning' | 'neutral'
+} {
+  if (severity === 'critical') return { label: '重大', tone: 'danger' }
+  if (severity === 'warning') return { label: '注意', tone: 'warning' }
+  return { label: '情報', tone: 'neutral' }
 }
 
 function renderDetailOverviewHtml(
@@ -1042,81 +1209,187 @@ function renderDetailOverviewHtml(
   const aiBlock = analysis
     ? (() => {
         const vb = verdictBadgeInfo(analysis.overallVerdict.verdict)
-        const ticketsHtml = analysis.notionTickets
-          .map(
-            (t) => `
-            <div class="pr-card">
-              <div class="pr-card-top">
-                <strong>${esc(t.title)}</strong>
-                <span class="pill ${t.status === 'fetched' ? 'success' : 'warning'}">${t.status === 'fetched' ? 'Notion取得済' : '未取得'}</span>
-              </div>
-              <a href="#" role="link" tabindex="0" class="ext-link" data-external-url="${esc(t.url)}">${esc(t.url)}</a>
-              ${t.summary ? `<div class="prose-text">${esc(t.summary)}</div>` : ''}
-            </div>
-          `
-          )
-          .join('')
+        const analystName = analysis.analystEngine === 'codex' ? 'Codex' : 'Claude'
+        const shortSha = analysis.analyzedHeadOid ? analysis.analyzedHeadOid.slice(0, 7) : ''
+        const analyzedAgo = analysis.analyzedAt ? formatRelativeTime(analysis.analyzedAt) : ''
 
         const findingsHtml = analysis.overallVerdict.findings
-          .map(
-            (f) => `
-            <div class="callout-box ${f.severity === 'critical' ? 'danger' : f.severity === 'warning' ? 'warning' : 'neutral'}">
-              <strong>[${esc(f.severity.toUpperCase())}] ${esc(f.title)}${f.file ? ` (${esc(f.file)})` : ''}</strong>
-              <div class="prose-text">${esc(f.detail)}</div>
-            </div>
-          `
-          )
+          .map((f) => {
+            const sev = findingSeverityPresentation(f.severity)
+            const matchedFile = resolveChangedFileByAiPath(detail.files, f.file)
+            return `
+              <div class="ov-finding ${sev.tone}">
+                <div class="pr-card-top">
+                  <div class="badges-row">
+                    <span class="pill ${sev.tone}">${esc(sev.label)}</span>
+                    <strong>${esc(f.title)}</strong>
+                  </div>
+                  ${
+                    matchedFile
+                      ? `<button type="button" class="ov-file-jump" data-action="jump-diff-file" data-file="${esc(matchedFile.filename)}" title="差分で開く">${renderFileTypeIconSvg(matchedFile.filename)}<span>${esc(f.file)}</span></button>`
+                      : f.file
+                        ? `<code class="md-code">${esc(f.file)}</code>`
+                        : ''
+                  }
+                </div>
+                <div class="md-prose">${renderSafeMarkdownHtml(f.detail)}</div>
+              </div>
+            `
+          })
+          .join('')
+
+        const ticketsHtml = analysis.notionTickets
+          .map((t) => {
+            const criteriaHtml =
+              t.acceptanceCriteria.length > 0
+                ? `<div class="md-prose muted"><ul class="md-list">${t.acceptanceCriteria.map((c) => `<li>${esc(c)}</li>`).join('')}</ul></div>`
+                : ''
+            return `
+              <div class="ov-ticket-item">
+                <div class="pr-card-top">
+                  <div class="badges-row">
+                    <span class="pill ${t.status === 'fetched' ? 'success' : 'warning'}">${t.status === 'fetched' ? 'Notion取得済' : '未取得'}</span>
+                    <strong>${esc(t.title)}</strong>
+                  </div>
+                  <a href="#" role="link" tabindex="0" class="ext-link" data-external-url="${esc(t.url)}">Notion で開く ↗</a>
+                </div>
+                ${t.summary ? `<div class="md-prose">${renderSafeMarkdownHtml(t.summary)}</div>` : ''}
+                ${criteriaHtml}
+              </div>
+            `
+          })
           .join('')
 
         const filesExplainHtml = analysis.summary.fileExplanations
-          .map(
-            (fe) => `
-            <div class="pr-card">
-              <div class="pr-card-top">
-                <strong>${esc(fe.path)}</strong>
-                <div class="badges-row">
-                  <span class="pill ${fe.riskLevel === 'high' ? 'danger' : fe.riskLevel === 'medium' ? 'warning' : 'neutral'}">リスク: ${esc(fe.riskLevel)}</span>
-                  <button type="button" class="btn xs" data-action="jump-diff-file" data-file="${esc(fe.path)}">差分を見る →</button>
+          .map((fe) => {
+            const risk = riskBadgePresentation(fe.riskLevel)
+            const matchedFile = resolveChangedFileByAiPath(detail.files, fe.path)
+            const displayPath = matchedFile?.filename ?? fe.path
+            const dir = dirNameOf(displayPath)
+            const base = baseNameOf(displayPath)
+            return `
+              <div class="ov-file-item">
+                <div class="pr-card-top">
+                  <span class="ov-file-path-wrap" title="${esc(displayPath)}">
+                    ${renderFileTypeIconSvg(displayPath)}
+                    <span class="ov-file-base">${esc(base)}</span>
+                    ${dir ? `<span class="ov-file-dir">${esc(dir)}</span>` : ''}
+                  </span>
+                  <div class="badges-row">
+                    <span class="pill ${risk.tone}">${esc(risk.label)}</span>
+                    ${
+                      matchedFile
+                        ? `<button type="button" class="btn xs" data-action="jump-diff-file" data-file="${esc(matchedFile.filename)}">差分 →</button>`
+                        : ''
+                    }
+                  </div>
                 </div>
+                <div class="ov-file-summary">${esc(fe.changeSummary)}</div>
+                ${
+                  fe.technicalDetail
+                    ? `<div class="md-prose muted">${renderSafeMarkdownHtml(fe.technicalDetail)}</div>`
+                    : ''
+                }
               </div>
-              <div><strong>${esc(fe.changeSummary)}</strong></div>
-              <div class="prose-text pr-repo-num">${esc(fe.technicalDetail)}</div>
-            </div>
-          `
-          )
+            `
+          })
           .join('')
 
         return `
-          <div class="callout-box ${vb.tone}">
-            <strong>[${esc(vb.label)}] ${esc(analysis.overallVerdict.headline)}</strong>
-            <div class="prose-text">${esc(analysis.overallVerdict.rationale)}</div>
-            <div class="pr-repo-num">ドライバー: Gemini (agy) / 調査・分析委任: ${analysis.analystEngine === 'codex' ? 'Codex' : 'Claude Code'}</div>
-          </div>
+          <section class="ov-verdict-hero ${vb.tone}">
+            <div class="ov-verdict-top">
+              <span class="ov-verdict-badge ${vb.tone}">${esc(vb.label)}</span>
+              <span class="ov-verdict-meta">
+                <span>Gemini × ${esc(analystName)}</span>
+                ${shortSha ? `<span>· ${esc(shortSha)}</span>` : ''}
+                ${analyzedAgo ? `<span>· ${esc(analyzedAgo)}</span>` : ''}
+              </span>
+            </div>
+            <h3 class="ov-verdict-headline">${esc(analysis.overallVerdict.headline)}</h3>
+            ${
+              analysis.overallVerdict.rationale
+                ? `<div class="ov-verdict-rationale"><div class="md-prose">${renderSafeMarkdownHtml(analysis.overallVerdict.rationale)}</div></div>`
+                : ''
+            }
+          </section>
 
-          <section class="section-card">
-            <h3 class="section-card-title">何をやっている PR か（要約・ウォークスルー）</h3>
-            <div class="prose-text"><strong>${esc(analysis.summary.overview)}</strong></div>
-            ${analysis.summary.intentAndBackground ? `<div class="prose-text pr-repo-num">背景・意図: ${esc(analysis.summary.intentAndBackground)}</div>` : ''}
+          ${
+            findingsHtml
+              ? `<section class="ov-card">
+                  <div class="ov-card-header">
+                    <h3 class="ov-card-title">AI 検出指摘事項</h3>
+                    <span class="pill warning">${analysis.overallVerdict.findings.length}件</span>
+                  </div>
+                  <div class="ov-finding-list">${findingsHtml}</div>
+                </section>`
+              : ''
+          }
+
+          <section class="ov-card">
+            <div class="ov-card-header">
+              <h3 class="ov-card-title">変更の要約・ウォークスルー</h3>
+            </div>
+            <div class="ov-lead md-prose">${renderSafeMarkdownHtml(analysis.summary.overview)}</div>
+            ${
+              analysis.summary.intentAndBackground
+                ? `<div class="ov-subpanel">
+                    <div class="ov-eyebrow">背景・意図</div>
+                    <div class="md-prose">${renderSafeMarkdownHtml(analysis.summary.intentAndBackground)}</div>
+                  </div>`
+                : ''
+            }
             ${
               analysis.summary.walkthrough.length > 0
-                ? `<div>${analysis.summary.walkthrough.map((s, i) => `<div>${i + 1}. ${esc(s)}</div>`).join('')}</div>`
+                ? `<div>
+                    <div class="ov-eyebrow">変更の流れ</div>
+                    <ol class="ov-steps">
+                      ${analysis.summary.walkthrough
+                        .map(
+                          (s, i) => `
+                        <li class="ov-step">
+                          <span class="ov-step-num">${i + 1}</span>
+                          <div class="ov-step-body md-prose">${renderSafeMarkdownHtml(s)}</div>
+                        </li>
+                      `
+                        )
+                        .join('')}
+                    </ol>
+                  </div>`
                 : ''
             }
           </section>
 
           ${
             ticketsHtml || analysis.overallVerdict.ticketAlignment
-              ? `<section class="section-card">
-                  <h3 class="section-card-title">Notion チケット整合性チェック</h3>
-                  ${ticketsHtml}
-                  ${analysis.overallVerdict.ticketAlignment ? `<div class="prose-text">${esc(analysis.overallVerdict.ticketAlignment)}</div>` : ''}
+              ? `<section class="ov-card">
+                  <div class="ov-card-header">
+                    <h3 class="ov-card-title">Notion チケット整合性</h3>
+                    ${analysis.notionTickets.length > 0 ? `<span class="pill neutral">${analysis.notionTickets.length}件</span>` : ''}
+                  </div>
+                  ${
+                    analysis.overallVerdict.ticketAlignment
+                      ? `<div class="ov-subpanel">
+                          <div class="ov-eyebrow">仕様との整合性判定</div>
+                          <div class="md-prose">${renderSafeMarkdownHtml(analysis.overallVerdict.ticketAlignment)}</div>
+                        </div>`
+                      : ''
+                  }
+                  ${ticketsHtml ? `<div class="ov-ticket-list">${ticketsHtml}</div>` : ''}
                 </section>`
               : ''
           }
 
-          ${findingsHtml ? `<section class="section-card"><h3 class="section-card-title">AI 検出指摘事項</h3>${findingsHtml}</section>` : ''}
-
-          ${filesExplainHtml ? `<section class="section-card"><h3 class="section-card-title">ファイル別のコード変更解説</h3>${filesExplainHtml}</section>` : ''}
+          ${
+            filesExplainHtml
+              ? `<section class="ov-card">
+                  <div class="ov-card-header">
+                    <h3 class="ov-card-title">ファイル別の変更解説</h3>
+                    <span class="pill neutral">${analysis.summary.fileExplanations.length} files</span>
+                  </div>
+                  <div class="ov-file-list">${filesExplainHtml}</div>
+                </section>`
+              : ''
+          }
         `
       })()
     : `<div class="callout-box accent">
@@ -1124,11 +1397,15 @@ function renderDetailOverviewHtml(
         <div>右上の「AI チェック実行」を押すと、Gemini ドライバーと Claude（Notion MCP 連携）が関連チケットとコード差分を分析し、要約・コード解説・承認可否判定を表示します。</div>
       </div>`
 
+  const renderedBody = renderSafeMarkdownHtml(detail.body)
+
   return `
     ${aiBlock}
-    <section class="section-card">
-      <h3 class="section-card-title">PR 本文 (Description)</h3>
-      <div class="prose-text">${detail.body.trim() ? esc(detail.body) : '<span class="pr-repo-num">(本文なし)</span>'}</div>
+    <section class="ov-card">
+      <div class="ov-card-header">
+        <h3 class="ov-card-title">PR 本文 (Description)</h3>
+      </div>
+      ${renderedBody ? `<div class="md-prose">${renderedBody}</div>` : '<div class="pr-repo-num">(本文なし)</div>'}
     </section>
   `
 }
@@ -1142,6 +1419,77 @@ function renderUnifiedDiffLinesHtml(patch: string): string {
       else if (line.startsWith('+') && !line.startsWith('+++')) cls = 'add'
       else if (line.startsWith('-') && !line.startsWith('---')) cls = 'del'
       return `<div class="diff-line ${cls}"><span class="diff-lineno">${idx + 1}</span><span>${esc(line)}</span></div>`
+    })
+    .join('')
+}
+
+function collectAllDirPaths(nodes: FileTreeNode[], out: string[] = []): string[] {
+  for (const node of nodes) {
+    if (node.kind === 'dir') {
+      out.push(node.fullPath)
+      collectAllDirPaths(node.children, out)
+    }
+  }
+  return out
+}
+
+function renderFileStatusMiniTag(status: string): string {
+  const lower = status.toLowerCase()
+  if (lower === 'added') return `<span class="ft-status-tag added">A</span>`
+  if (lower === 'removed') return `<span class="ft-status-tag removed">D</span>`
+  if (lower === 'renamed') return `<span class="ft-status-tag">R</span>`
+  return ''
+}
+
+function renderDiffTreeNodesHtml(
+  nodes: FileTreeNode[],
+  activeFilename: string,
+  depth = 0
+): string {
+  return nodes
+    .map((node) => {
+      if (node.kind === 'dir') {
+        const isCollapsed = state.collapsedDiffDirs.has(node.fullPath)
+        const padLeft = 6 + depth * 12
+        return `
+          <button
+            type="button"
+            class="ft-dir-btn"
+            style="padding-left: ${padLeft}px"
+            data-action="toggle-diff-dir"
+            data-dir="${esc(node.fullPath)}"
+            title="${esc(node.fullPath)}"
+          >
+            <span class="ft-chevron">${isCollapsed ? '▸' : '▾'}</span>
+            ${renderFolderIconSvg(!isCollapsed)}
+            <span class="ft-dir-name">${esc(node.name)}</span>
+            <span class="ft-dir-count">${node.fileCount}</span>
+          </button>
+          ${isCollapsed ? '' : renderDiffTreeNodesHtml(node.children, activeFilename, depth + 1)}
+        `
+      }
+
+      const f = node.file
+      const isActive = f.filename === activeFilename
+      const padLeft = 16 + depth * 12
+      return `
+        <button
+          type="button"
+          class="ft-file-btn ${isActive ? 'active' : ''}"
+          style="padding-left: ${padLeft}px"
+          data-action="select-diff-file"
+          data-file="${esc(f.filename)}"
+          title="${esc(f.filename)} (+${f.additions} / -${f.deletions})"
+        >
+          ${renderFileIconByKindSvg(node.iconKind)}
+          <span class="ft-file-name">${esc(node.name)}</span>
+          <span class="ft-file-stat">
+            ${renderFileStatusMiniTag(f.status)}
+            <span class="ft-add">+${f.additions}</span>
+            <span class="ft-del">-${f.deletions}</span>
+          </span>
+        </button>
+      `
     })
     .join('')
 }
@@ -1164,16 +1512,22 @@ function renderDetailDiffHtml(
     (e) => e.path === activeFile.filename
   )
 
-  const fileListButtons = detail.files
-    .map(
-      (f) => `
-      <button type="button" class="diff-file-btn ${f.filename === activeFile.filename ? 'active' : ''}" data-action="select-diff-file" data-file="${esc(f.filename)}" title="${esc(f.filename)}">
-        <span class="diff-file-path">${esc(f.filename)}</span>
-        <span class="pr-repo-num">+${f.additions}/-${f.deletions}</span>
-      </button>
-    `
-    )
-    .join('')
+  const treeNodes = buildCompactedFileTree(detail.files)
+  const allDirs = collectAllDirPaths(treeNodes)
+  const allCollapsed =
+    allDirs.length > 0 && allDirs.every((d) => state.collapsedDiffDirs.has(d))
+
+  const treeHtml = `
+    <div class="ft-header">
+      <span>ファイル (${detail.files.length})</span>
+      ${
+        allDirs.length > 0
+          ? `<button type="button" class="btn xs ghost" data-action="toggle-all-diff-dirs">${allCollapsed ? '展開' : '折りたたむ'}</button>`
+          : ''
+      }
+    </div>
+    ${renderDiffTreeNodesHtml(treeNodes, activeFile.filename)}
+  `
 
   let patchBody = ''
   if (activeFile.patchDeferred) {
@@ -1197,22 +1551,32 @@ function renderDetailDiffHtml(
     patchBody = `<div class="section-card"><div class="pr-repo-num">バイナリファイルまたは差分なしのファイルです。</div></div>`
   }
 
+  const activeDir = dirNameOf(activeFile.filename)
+  const activeBase = baseNameOf(activeFile.filename)
+
   return `
     <div class="diff-layout">
-      <div class="diff-file-list" id="diff-file-list">${fileListButtons}</div>
+      <div class="diff-file-list" id="diff-file-list">${treeHtml}</div>
       <div class="diff-viewer">
         <div class="pr-card-top">
           <div class="badges-row">
+            ${renderFileTypeIconSvg(activeFile.filename)}
+            <span class="ov-file-path-wrap">
+              ${activeDir ? `<span class="ov-file-dir">${esc(activeDir)}/</span>` : ''}
+              <span class="ov-file-base">${esc(activeBase)}</span>
+            </span>
             <span class="pill neutral">${esc(activeFile.status)}</span>
-            <strong>${esc(activeFile.filename)}</strong>
-            <span class="pr-repo-num">+${activeFile.additions} / -${activeFile.deletions}</span>
+            <span class="ft-file-stat">
+              <span class="ft-add">+${activeFile.additions}</span>
+              <span class="ft-del">-${activeFile.deletions}</span>
+            </span>
           </div>
         </div>
         ${
           fileExplain
             ? `<div class="callout-box accent">
                 <strong>AI コード解説: ${esc(fileExplain.changeSummary)}</strong>
-                <div class="prose-text">${esc(fileExplain.technicalDetail)}</div>
+                <div class="md-prose">${renderSafeMarkdownHtml(fileExplain.technicalDetail)}</div>
               </div>`
             : ''
         }
@@ -1234,7 +1598,7 @@ function renderAiCommentEvalHtml(ev: AiCommentEvaluation, targetAttr: string): s
             : ''
         }
       </div>
-      <div class="prose-text">${esc(ev.rationale)}</div>
+      <div class="md-prose">${renderSafeMarkdownHtml(ev.rationale)}</div>
       ${ev.suggestedAction ? `<div class="pr-repo-num">推奨対応: ${esc(ev.suggestedAction)}</div>` : ''}
     </div>
   `
@@ -1271,7 +1635,7 @@ function renderDetailCommentsHtml(
                       <span class="author-inline">${renderAvatarImg(c.authorLogin)}<span>${esc(c.authorLogin)}</span></span>
                       <span class="pr-repo-num">${esc(formatRelativeTime(c.createdAt))}</span>
                     </div>
-                    <div class="prose-text">${esc(c.body)}</div>
+                    <div class="md-prose">${renderSafeMarkdownHtml(c.body)}</div>
                     ${ev ? renderAiCommentEvalHtml(ev, `data-thread="${esc(thread.id)}"`) : ''}
                   </div>
                 `
@@ -1281,7 +1645,10 @@ function renderDetailCommentsHtml(
             return `
               <section class="section-card">
                 <div class="pr-card-top">
-                  <strong>${esc(thread.path)}${lineNo ? ` : L${lineNo}` : ''}</strong>
+                  <span class="ov-file-path-wrap">
+                    ${renderFileTypeIconSvg(thread.path)}
+                    <strong>${esc(thread.path)}${lineNo ? ` : L${lineNo}` : ''}</strong>
+                  </span>
                   <span class="pill ${thread.isResolved ? 'success' : 'warning'}">${thread.isResolved ? 'Resolved' : '未解決'}</span>
                 </div>
                 ${hunk ? `<div class="diff-code-box">${renderUnifiedDiffLinesHtml(hunk)}</div>` : ''}
@@ -1311,7 +1678,7 @@ function renderDetailCommentsHtml(
             <span class="author-inline">${renderAvatarImg(c.authorLogin)}<span>${esc(c.authorLogin)}</span></span>
             <span class="pr-repo-num">${esc(formatRelativeTime(c.createdAt))}</span>
           </div>
-          <div class="prose-text">${esc(c.body)}</div>
+          <div class="md-prose">${renderSafeMarkdownHtml(c.body)}</div>
           ${ev ? renderAiCommentEvalHtml(ev, `data-general="1"`) : ''}
         </div>
       `
@@ -1385,6 +1752,7 @@ function renderListSlotOnly(): void {
     return
   }
   scrollEl.innerHTML = buildLeftListContentHtml(state.snapshot)
+  fitReviewerRowsInDom()
   hydrateMissingAvatarsInDom()
 }
 
@@ -1404,10 +1772,6 @@ function render(): void {
   const prevLeftScroll = document.getElementById('left-scroll')?.scrollTop ?? 0
   const prevDetailScroll = document.getElementById('detail-body')?.scrollTop ?? 0
   const prevDiffFileScroll = document.getElementById('diff-file-list')?.scrollTop ?? 0
-
-  const runningJobs = snap.activeJobs.filter(
-    (j) => j.stage !== 'completed' && j.stage !== 'failed'
-  )
 
   const compactClass = state.compact
     ? `compact ${state.selectedPrKey ? 'showing-detail' : 'showing-list'}`
@@ -1446,14 +1810,6 @@ function render(): void {
         : ''
     }
 
-    ${
-      runningJobs.length > 0
-        ? `<div class="status-strip accent">
-            <span>AI 自動チェック中 (${esc(runningJobs[0].prKey)}): ${esc(runningJobs[0].stageLabel)}</span>
-          </div>`
-        : ''
-    }
-
     <div class="workspace-split ${compactClass}">
       ${renderLeftPaneHtml(snap)}
       <div class="splitter-v" id="splitter-v" title="ドラッグして幅を調整"></div>
@@ -1468,6 +1824,7 @@ function render(): void {
   const nextDiffFileScroll = document.getElementById('diff-file-list')
   if (nextDiffFileScroll) nextDiffFileScroll.scrollTop = prevDiffFileScroll
 
+  fitReviewerRowsInDom()
   hydrateMissingAvatarsInDom()
 }
 
@@ -1612,11 +1969,18 @@ function wireDomEvents(): void {
       case 'select-diff-file': {
         const filename = btn.dataset.file
         if (filename && state.detail) {
-          state.selectedDiffFile = filename
+          const fileObj = resolveChangedFileByAiPath(state.detail.files, filename)
+          if (!fileObj) break
+          // 対象ファイルの親フォルダが折りたたまれていれば展開する
+          for (const dir of Array.from(state.collapsedDiffDirs)) {
+            if (fileObj.filename.startsWith(`${dir}/`)) {
+              state.collapsedDiffDirs.delete(dir)
+            }
+          }
+          state.selectedDiffFile = fileObj.filename
           state.selectedDiffChunk = 0
           state.detailTab = 'diff'
-          const fileObj = state.detail.files.find((f) => f.filename === filename)
-          if (fileObj?.patchDeferred) {
+          if (fileObj.patchDeferred) {
             void loadDeferredFilePatch(state.detail.summary.key, fileObj)
           } else {
             render()
@@ -1629,6 +1993,32 @@ function wireDomEvents(): void {
         if (filename && state.detail) {
           const fileObj = state.detail.files.find((f) => f.filename === filename)
           if (fileObj) void loadDeferredFilePatch(state.detail.summary.key, fileObj)
+        }
+        break
+      }
+      case 'toggle-diff-dir': {
+        const dirPath = btn.dataset.dir
+        if (dirPath) {
+          if (state.collapsedDiffDirs.has(dirPath)) {
+            state.collapsedDiffDirs.delete(dirPath)
+          } else {
+            state.collapsedDiffDirs.add(dirPath)
+          }
+          render()
+        }
+        break
+      }
+      case 'toggle-all-diff-dirs': {
+        if (state.detail) {
+          const allDirs = collectAllDirPaths(buildCompactedFileTree(state.detail.files))
+          const allCollapsed =
+            allDirs.length > 0 && allDirs.every((d) => state.collapsedDiffDirs.has(d))
+          if (allCollapsed) {
+            state.collapsedDiffDirs.clear()
+          } else {
+            for (const d of allDirs) state.collapsedDiffDirs.add(d)
+          }
+          render()
         }
         break
       }
@@ -1765,6 +2155,22 @@ function wireDomEvents(): void {
     }
   })
 
+  let fitRafId = 0
+  const scheduleFitReviewerRows = () => {
+    if (fitRafId) return
+    fitRafId = window.requestAnimationFrame(() => {
+      fitRafId = 0
+      fitReviewerRowsInDom()
+    })
+  }
+
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(() => {
+      scheduleFitReviewerRows()
+    })
+    ro.observe(root)
+  }
+
   root.addEventListener('mousedown', (ev) => {
     const target = ev.target as HTMLElement | null
     if (!target || target.id !== 'splitter-v') return
@@ -1776,11 +2182,13 @@ function wireDomEvents(): void {
       state.prefs.leftWidth = nextW
       const leftEl = document.getElementById('left-pane')
       if (leftEl) leftEl.style.width = `${nextW}px`
+      scheduleFitReviewerRows()
     }
     const onUp = () => {
       target.classList.remove('dragging')
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
+      fitReviewerRowsInDom()
       void savePrefs()
     }
     window.addEventListener('mousemove', onMove)
@@ -1792,6 +2200,8 @@ function wireDomEvents(): void {
     if (nextCompact !== state.compact) {
       state.compact = nextCompact
       render()
+    } else {
+      fitReviewerRowsInDom()
     }
   })
 }

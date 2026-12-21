@@ -235,3 +235,120 @@ export function buildFallbackAvatarDataUri(login: string): string {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="16" fill="${bg}"/><text x="16" y="21" text-anchor="middle" fill="#ffffff" font-family="-apple-system,BlinkMacSystemFont,sans-serif" font-size="15" font-weight="600">${initial}</text></svg>`
   return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`
 }
+
+export type CardSelfReviewerDisplay = {
+  login: string
+  // 未レビュー（PENDING / DISMISSED / null）の場合は true -> 赤枠で強調
+  isUnreviewedRedRing: boolean
+  state: ReviewerStatusEntry['state'] | null
+  tooltip: string
+}
+
+export type CardReviewerRowModel = {
+  selfEntry: CardSelfReviewerDisplay | null
+  visibleReviewers: ReviewerStatusEntry[]
+  overflowCount: number
+  overflowLogins: string[]
+}
+
+const KNOWN_BOT_LOGINS = new Set([
+  'github-actions',
+  'dependabot',
+  'renovate',
+  'copilot-pull-request-reviewer',
+  'codecov',
+  'sonarcloud'
+])
+
+function isAutomatedBotReviewer(entry: ReviewerStatusEntry): boolean {
+  if (entry.isBot) return true
+  const lower = entry.login.toLowerCase()
+  return lower.endsWith('[bot]') || KNOWN_BOT_LOGINS.has(lower)
+}
+
+/**
+ * PR 一覧カード 1 行用のレビュアー表示モデルを構築する。
+ * - レビュー依頼（他者 PR）: 先頭に自分を固定配置（未レビュー時は赤枠）し、後ろには「承認した人」のみを並べ、超過分は +N 人にまとめる。
+ * - 自分の PR: Bot を除き、変更要求・承認済み・待ちの順で 1 行上限数まで並べ、超過分は +N 人にまとめる。
+ */
+export function buildCardReviewerRowModel(params: {
+  pr: PrSummaryCard
+  viewerLogin: string | null
+  maxVisibleOthers: number
+}): CardReviewerRowModel {
+  const { pr, viewerLogin } = params
+  const cap = Math.max(1, params.maxVisibleOthers)
+  const viewerLower = (viewerLogin || '').toLowerCase()
+
+  if (!pr.roles.isAuthor) {
+    const myEntry = viewerLower
+      ? pr.reviewerStatuses.find((r) => r.login.toLowerCase() === viewerLower)
+      : undefined
+    const myState = myEntry?.state ?? pr.myReviewState ?? null
+    const isUnreviewedRedRing =
+      myState === null || myState === 'PENDING' || myState === 'DISMISSED'
+
+    const selfTooltip =
+      myState === 'APPROVED'
+        ? `${viewerLogin}: 承認済み (Approved)`
+        : myState === 'CHANGES_REQUESTED'
+          ? `${viewerLogin}: 変更要求済み`
+          : myState === 'COMMENTED'
+            ? `${viewerLogin}: コメント済み（未承認）`
+            : `${viewerLogin}: 未レビュー`
+
+    const selfEntry: CardSelfReviewerDisplay | null = viewerLogin
+      ? {
+          login: viewerLogin,
+          isUnreviewedRedRing,
+          state: myState,
+          tooltip: selfTooltip
+        }
+      : null
+
+    const approvedOthers = pr.reviewerStatuses.filter(
+      (r) =>
+        r.state === 'APPROVED' &&
+        !isAutomatedBotReviewer(r) &&
+        (!viewerLower || r.login.toLowerCase() !== viewerLower)
+    )
+
+    const visibleReviewers = approvedOthers.slice(0, cap)
+    const overflow = approvedOthers.slice(cap)
+
+    return {
+      selfEntry,
+      visibleReviewers,
+      overflowCount: overflow.length,
+      overflowLogins: overflow.map((r) => r.login)
+    }
+  }
+
+  // 自分の PR: Bot を除外し、重要な状態順に並べて 1 行に収める
+  const priorityOrder: Record<ReviewerStatusEntry['state'], number> = {
+    CHANGES_REQUESTED: 0,
+    APPROVED: 1,
+    COMMENTED: 2,
+    PENDING: 3,
+    DISMISSED: 4
+  }
+
+  const others = pr.reviewerStatuses
+    .filter(
+      (r) =>
+        !isAutomatedBotReviewer(r) &&
+        (!viewerLower || r.login.toLowerCase() !== viewerLower)
+    )
+    .slice()
+    .sort((a, b) => priorityOrder[a.state] - priorityOrder[b.state])
+
+  const visibleReviewers = others.slice(0, cap)
+  const overflow = others.slice(cap)
+
+  return {
+    selfEntry: null,
+    visibleReviewers,
+    overflowCount: overflow.length,
+    overflowLogins: overflow.map((r) => r.login)
+  }
+}

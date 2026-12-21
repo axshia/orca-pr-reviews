@@ -49,6 +49,7 @@ export type ReviewerStatusEntry = {
   state: 'APPROVED' | 'CHANGES_REQUESTED' | 'COMMENTED' | 'DISMISSED' | 'PENDING'
   submittedAt: string | null
   isTeam?: boolean
+  isBot?: boolean
 }
 
 export type PrUnreadSummary = {

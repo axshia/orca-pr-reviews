@@ -1,13 +1,21 @@
 import { assert, describe, test } from 'orca/testing'
 import { resolveAvatarDataUris } from './avatars'
 import {
+  buildCompactedFileTree,
+  detectFileIconKind,
+  renderFileTypeIconSvg,
+  resolveChangedFileByAiPath
+} from './file-tree'
+import { renderSafeMarkdownHtml } from './markdown-lite'
+import {
+  buildCardReviewerRowModel,
   buildFallbackAvatarDataUri,
   computeTabBadgeStats,
   countHiddenInboxPrs,
   filterInboxPrs
 } from './panel-helpers'
-import { decoratePrCardsWithState } from './state-diff'
-import type { PrSummaryCard } from './types'
+import { computeStatusBarState, decoratePrCardsWithState } from './state-diff'
+import type { PrChangedFile, PrSummaryCard } from './types'
 
 function buildSamplePr(overrides: Partial<PrSummaryCard>): PrSummaryCard {
   return {
@@ -193,6 +201,190 @@ describe('resolveAvatarDataUris / buildFallbackAvatarDataUri', () => {
 
       const fallback = buildFallbackAvatarDataUri('org/team-backend')
       assert.match(fallback, /^data:image\/svg\+xml;utf8,/)
+    })
+  })
+})
+
+describe('buildCardReviewerRowModel', () => {
+  describe('レビュー依頼 PR で自分が未レビューかつ承認者3名・未承認者2名・Bot1名が存在し上限2名を指定した場合', () => {
+    test('先頭に赤枠フラグ true の自分を固定配置し、承認済み人間レビュアーのみ2名＋超過 +1 人を返すこと', () => {
+      const pr = buildSamplePr({
+        authorLogin: 'ken',
+        myReviewState: 'PENDING',
+        roles: {
+          isAuthor: false,
+          isAssigned: false,
+          isReviewRequested: true,
+          isReviewedByMe: false
+        },
+        reviewerStatuses: [
+          { login: 'axshia', state: 'PENDING', submittedAt: null },
+          { login: 'pending-user', state: 'PENDING', submittedAt: null },
+          { login: 'comment-user', state: 'COMMENTED', submittedAt: '2026-12-21T01:00:00Z' },
+          {
+            login: 'claude-reviewer',
+            state: 'APPROVED',
+            submittedAt: '2026-12-21T01:00:00Z',
+            isBot: true
+          },
+          { login: 'alice', state: 'APPROVED', submittedAt: '2026-12-21T01:00:00Z' },
+          { login: 'bob', state: 'APPROVED', submittedAt: '2026-12-21T01:05:00Z' },
+          { login: 'charlie', state: 'APPROVED', submittedAt: '2026-12-21T01:10:00Z' }
+        ]
+      })
+
+      const row = buildCardReviewerRowModel({
+        pr,
+        viewerLogin: 'axshia',
+        maxVisibleOthers: 2
+      })
+
+      assert.ok(row.selfEntry)
+      assert.equal(row.selfEntry.login, 'axshia')
+      assert.equal(row.selfEntry.isUnreviewedRedRing, true)
+      assert.deepEqual(
+        row.visibleReviewers.map((r) => r.login),
+        ['alice', 'bob']
+      )
+      assert.equal(row.overflowCount, 1)
+      assert.deepEqual(row.overflowLogins, ['charlie'])
+    })
+  })
+
+  describe('レビュー依頼 PR で自分が承認済み (APPROVED) の場合', () => {
+    test('先頭の自分エントリの赤枠フラグが false になり承認済み配列に自分が重複しないこと', () => {
+      const pr = buildSamplePr({
+        myReviewState: 'APPROVED',
+        reviewerStatuses: [
+          { login: 'axshia', state: 'APPROVED', submittedAt: '2026-12-21T02:00:00Z' },
+          { login: 'alice', state: 'APPROVED', submittedAt: '2026-12-21T01:00:00Z' }
+        ]
+      })
+
+      const row = buildCardReviewerRowModel({
+        pr,
+        viewerLogin: 'axshia',
+        maxVisibleOthers: 5
+      })
+
+      assert.ok(row.selfEntry)
+      assert.equal(row.selfEntry.isUnreviewedRedRing, false)
+      assert.deepEqual(
+        row.visibleReviewers.map((r) => r.login),
+        ['alice']
+      )
+    })
+  })
+})
+
+describe('buildCompactedFileTree / detectFileIconKind', () => {
+  describe('単一子ディレクトリが連続するパスと複数言語ファイルが混在する場合', () => {
+    test('単一子フォルダを a/b/c 形式に連結してファイル数を集計し拡張子別の種別アイコンを判定すること', () => {
+      const files: PrChangedFile[] = [
+        {
+          filename: 'app/controllers/api/v1/users_controller.rb',
+          status: 'modified',
+          additions: 12,
+          deletions: 3,
+          changes: 15,
+          patchChunks: []
+        },
+        {
+          filename: 'app/controllers/api/v1/posts_controller.rb',
+          status: 'added',
+          additions: 30,
+          deletions: 0,
+          changes: 30,
+          patchChunks: []
+        },
+        {
+          filename: 'spec/requests/users_spec.rb',
+          status: 'modified',
+          additions: 20,
+          deletions: 1,
+          changes: 21,
+          patchChunks: []
+        },
+        {
+          filename: 'README.md',
+          status: 'modified',
+          additions: 2,
+          deletions: 0,
+          changes: 2,
+          patchChunks: []
+        }
+      ]
+
+      const tree = buildCompactedFileTree(files)
+      assert.equal(tree.length, 3)
+      assert.equal(tree[0].kind, 'dir')
+      if (tree[0].kind === 'dir') {
+        assert.equal(tree[0].name, 'app/controllers/api/v1')
+        assert.equal(tree[0].fileCount, 2)
+      }
+      assert.equal(tree[1].kind, 'dir')
+      if (tree[1].kind === 'dir') {
+        assert.equal(tree[1].name, 'spec/requests')
+        assert.equal(tree[1].fileCount, 1)
+      }
+      assert.equal(tree[2].kind, 'file')
+
+      assert.equal(detectFileIconKind('app/models/user.rb'), 'ruby')
+      assert.equal(detectFileIconKind('spec/models/user_spec.rb'), 'test')
+      assert.equal(detectFileIconKind('src/components/Card.tsx'), 'tsx')
+      assert.equal(detectFileIconKind('config/database.yml'), 'yaml')
+      assert.match(renderFileTypeIconSvg('app/models/user.rb'), /^<svg /)
+      assert.match(renderFileTypeIconSvg('index.html'), /&lt;&gt;/)
+      assert.ok(!renderFileTypeIconSvg('test').includes('22c55e'))
+
+      assert.equal(
+        resolveChangedFileByAiPath(files, './app/controllers/api/v1/users_controller.rb:L42')
+          ?.filename,
+        'app/controllers/api/v1/users_controller.rb'
+      )
+      assert.equal(resolveChangedFileByAiPath(files, 'nonexistent/file.rb'), null)
+    })
+  })
+})
+
+describe('renderSafeMarkdownHtml / computeStatusBarState', () => {
+  describe('HTML コメント・XSS タグ・コード付きリンクラベル・括弧囲み裸 URL を含む Markdown を渡した場合', () => {
+    test('script タグを無害化しコード付きリンクと裸 URL を正確に構造化してステータスバーが branch アイコンを使わないこと', () => {
+      const md = [
+        '<!-- PR テンプレートの説明コメント -->',
+        '## 変更概要',
+        '- [x] [`UserPolicy#allow?`](https://www.notion.so/acme/Spec-123) の権限判定を修正',
+        '参照: <https://example.com/docs> / "https://example.com/quoted"',
+        '<script>alert(1)</script>'
+      ].join('\n')
+
+      const html = renderSafeMarkdownHtml(md)
+      assert.ok(!html.includes('PR テンプレートの説明コメント'))
+      assert.ok(!html.includes('TOK_'))
+      assert.ok(!html.includes('<script>'))
+      assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'))
+      assert.ok(html.includes('<h3 class="md-h md-h3">変更概要</h3>'))
+      assert.ok(
+        html.includes(
+          'data-external-url="https://www.notion.so/acme/Spec-123"><code class="md-code">UserPolicy#allow?</code></a>'
+        )
+      )
+      assert.ok(html.includes('data-external-url="https://example.com/docs"'))
+      assert.ok(html.includes('data-external-url="https://example.com/quoted"'))
+
+      const waitingBar = computeStatusBarState({
+        prs: [buildSamplePr({ myReviewState: 'PENDING' })],
+        notifications: [],
+        activeJobsCount: 0
+      })
+      assert.equal(waitingBar.icon, 'bell')
+
+      const idleBar = computeStatusBarState({
+        prs: [buildSamplePr({ myReviewState: 'APPROVED' })],
+        notifications: [],
+        activeJobsCount: 0
+      })
+      assert.equal(idleBar.icon, 'check')
     })
   })
 })

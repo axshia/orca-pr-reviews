@@ -59,7 +59,7 @@ fragment PrCard on PullRequest {
   }
   latestReviews(first: 20) {
     nodes {
-      author { login avatarUrl(size: 64) }
+      author { __typename login avatarUrl(size: 64) }
       state
       submittedAt
     }
@@ -134,7 +134,7 @@ query PrDetail($owner: String!, $name: String!, $number: Int!) {
       }
       latestReviews(first: 20) {
         nodes {
-          author { login avatarUrl(size: 64) }
+          author { __typename login avatarUrl(size: 64) }
           state
           submittedAt
         }
@@ -716,15 +716,21 @@ function collectAvatarsFromPrNode(
   }
 }
 
-function extractRequestedReviewers(nodes: any[]): { login: string; isTeam: boolean }[] {
-  const out: { login: string; isTeam: boolean }[] = []
+function extractRequestedReviewers(
+  nodes: any[]
+): { login: string; isTeam: boolean; isBot: boolean }[] {
+  const out: { login: string; isTeam: boolean; isBot: boolean }[] = []
   for (const item of nodes) {
     const rr = item?.requestedReviewer
     if (!rr) continue
     if (rr.__typename === 'Team' && rr.slug) {
-      out.push({ login: String(rr.slug), isTeam: true })
+      out.push({ login: String(rr.slug), isTeam: true, isBot: false })
     } else if (rr.login) {
-      out.push({ login: String(rr.login), isTeam: false })
+      out.push({
+        login: String(rr.login),
+        isTeam: false,
+        isBot: rr.__typename === 'Bot'
+      })
     }
   }
   return out
@@ -786,7 +792,8 @@ function normalizePrSummaryCard(
     statusMap.set(login.toLowerCase(), {
       login,
       state: normalizedState,
-      submittedAt: rev.submittedAt ?? null
+      submittedAt: rev.submittedAt ?? null,
+      ...(rev?.author?.__typename === 'Bot' ? { isBot: true } : {})
     })
   }
 
@@ -795,7 +802,8 @@ function normalizePrSummaryCard(
       login: req.login,
       state: 'PENDING',
       submittedAt: null,
-      isTeam: req.isTeam
+      isTeam: req.isTeam,
+      ...(req.isBot ? { isBot: true } : {})
     })
   }
 

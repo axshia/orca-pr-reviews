@@ -2648,16 +2648,26 @@ function parseInitialPrKeyFromDocumentText(rawText: string): {
 }
 
 async function boot(): Promise<void> {
-  let docInitial: { prKey: string | null; tab?: DetailTab } = { prKey: null }
+  // パネル表示時は orca.document.get() が解決しないため絶対に await せず非同期で受け取る
+  let pendingDocInitial: { prKey: string | null; tab?: DetailTab } | null = null
+  let snapshotLoaded = false
   if (orca.document) {
-    try {
-      const doc = await orca.document.get()
-      if (doc.content.kind === 'text') {
-        docInitial = parseInitialPrKeyFromDocumentText(doc.content.text)
-      }
-    } catch {
-      // パネル表示時は無視
-    }
+    void orca.document
+      .get()
+      .then((doc) => {
+        if (doc.content.kind !== 'text') return
+        const parsed = parseInitialPrKeyFromDocumentText(doc.content.text)
+        if (!parsed.prKey) return
+        if (snapshotLoaded && !state.selectedPrKey) {
+          void openPrDetail(parsed.prKey, {
+            ...(parsed.tab ? { tab: parsed.tab } : {}),
+            broadcast: false
+          })
+        } else {
+          pendingDocInitial = parsed
+        }
+      })
+      .catch(() => undefined)
   }
 
   await loadPrefs()
@@ -2695,11 +2705,12 @@ async function boot(): Promise<void> {
 
   try {
     const { snapshot } = await orca.plugin.request('dashboard.getState')
+    snapshotLoaded = true
     applySnapshot(snapshot)
     render()
-    if (docInitial.prKey) {
-      void openPrDetail(docInitial.prKey, {
-        ...(docInitial.tab ? { tab: docInitial.tab } : {}),
+    if (pendingDocInitial?.prKey && !state.selectedPrKey) {
+      void openPrDetail(pendingDocInitial.prKey, {
+        ...(pendingDocInitial.tab ? { tab: pendingDocInitial.tab } : {}),
         broadcast: false
       })
     }

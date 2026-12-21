@@ -1084,6 +1084,144 @@ describe('worker 統合リクエスト処理', () => {
     })
   })
 
+  describe('プリセットの一部が依頼中・コメント済み・変更要求済みの自分の PR にプリセットを適用した場合', () => {
+    test('まだ関わっていないメンバーだけにレビューを依頼し、依頼中・レビュー済みの人には依頼し直さないこと', async () => {
+      const editArgs: string[][] = []
+
+      // 自分（axshia）の PR。A は依頼中、B はコメント済み、E は変更要求済み、C と D は未アサイン
+      const prNode = {
+        id: 'PR_30',
+        number: 30,
+        title: 'feat: partial reviewers',
+        body: '',
+        url: 'https://github.com/acme/app/pull/30',
+        state: 'OPEN',
+        isDraft: false,
+        createdAt: '2026-12-20T00:00:00Z',
+        updatedAt: '2026-12-21T01:00:00Z',
+        headRefName: 'feat/partial',
+        baseRefName: 'main',
+        headRefOid: 'oid30',
+        additions: 3,
+        deletions: 1,
+        changedFiles: 1,
+        mergeable: 'MERGEABLE',
+        reviewDecision: 'CHANGES_REQUESTED',
+        repository: { nameWithOwner: 'acme/app' },
+        author: { login: 'axshia' },
+        assignees: { nodes: [{ login: 'axshia' }] },
+        reviewRequests: {
+          nodes: [{ requestedReviewer: { __typename: 'User', login: 'A' } }]
+        },
+        latestReviews: {
+          nodes: [
+            { author: { login: 'B' }, state: 'COMMENTED', submittedAt: '2026-12-21T00:10:00Z' },
+            {
+              author: { login: 'E' },
+              state: 'CHANGES_REQUESTED',
+              submittedAt: '2026-12-21T00:20:00Z'
+            }
+          ]
+        },
+        reviews: { totalCount: 0, nodes: [] },
+        comments: { totalCount: 0, nodes: [] },
+        reviewThreads: { totalCount: 0, nodes: [] },
+        commits: { nodes: [] }
+      }
+
+      workerModule.__setWorkerTestConfig({
+        disableTimers: true,
+        runner: async (spec) => {
+          if (spec.command === 'git' && spec.args.includes('get-url')) {
+            return { exitCode: 0, stdout: 'git@github.com:acme/app.git\n', stderr: '', timedOut: false }
+          }
+          if (spec.command === 'gh' && spec.args[0] === 'api' && spec.args[1] === 'graphql') {
+            const payload = JSON.parse(spec.stdin || '{}')
+            if (String(payload.query).includes('query PrList')) {
+              return {
+                exitCode: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    viewer: { login: 'axshia' },
+                    authored: { nodes: [prNode] },
+                    assigned: { nodes: [] },
+                    requested: { nodes: [] },
+                    reviewed: { nodes: [] }
+                  }
+                }),
+                stderr: '',
+                timedOut: false
+              }
+            }
+            if (String(payload.query).includes('query PrDetail')) {
+              return {
+                exitCode: 0,
+                stdout: JSON.stringify({
+                  data: { viewer: { login: 'axshia' }, repository: { pullRequest: prNode } }
+                }),
+                stderr: '',
+                timedOut: false
+              }
+            }
+          }
+          if (
+            spec.command === 'gh' &&
+            spec.args[0] === 'api' &&
+            spec.args.some((a) => a.includes('/files'))
+          ) {
+            return { exitCode: 0, stdout: JSON.stringify([[]]), stderr: '', timedOut: false }
+          }
+          if (spec.command === 'gh' && spec.args[0] === 'pr' && spec.args[1] === 'edit') {
+            editArgs.push(spec.args)
+            return {
+              exitCode: 0,
+              stdout: 'https://github.com/acme/app/pull/30\n',
+              stderr: '',
+              timedOut: false
+            }
+          }
+          return { exitCode: 0, stdout: '', stderr: '', timedOut: false }
+        }
+      })
+
+      const host = mockHost({
+        settings: { autoAiCheck: false, autoAssignSelf: false },
+        results: {
+          'project.list': {
+            projects: [{ id: 'p1', name: 'app', kind: 'git', hostId: 'local', path: '/repo/app' }],
+            truncated: false
+          },
+          'workspace.list': { workspaces: [], truncated: false },
+          'workspace.readContext': null,
+          'statusBar.update': { ok: true },
+          'notifications.show': { delivered: true }
+        }
+      })
+      const worker = await mountWorker(workerModule, { host })
+
+      const refreshRes = await worker.request('pr.refresh')
+      assert.deepEqual(refreshRes.snapshot.prs[0].requestedReviewers, ['A'])
+
+      const presetRes = await worker.request('presets.save', {
+        preset: {
+          repo: 'acme/app',
+          label: 'デフォルトレビュアー',
+          reviewers: ['A', 'B', 'E', 'axshia', 'C', 'D']
+        }
+      })
+
+      const applyRes = await worker.request('pr.applyReviewerPreset', {
+        prKey: 'acme/app#30',
+        presetId: presetRes.presets[0].id
+      })
+      assert.deepEqual(applyRes.appliedReviewers, ['C', 'D'])
+
+      const reviewerEdits = editArgs.filter((args) => args.includes('--add-reviewer'))
+      assert.equal(reviewerEdits.length, 1)
+      assert.equal(reviewerEdits[0][reviewerEdits[0].indexOf('--add-reviewer') + 1], 'C,D')
+    })
+  })
+
   describe('コラボレーター検索・レビュアー更新・スタックしたインライン指摘の一括レビュー送信を行った場合', () => {
     test('assignableUsers 取得とキャッシュ、作成者を除外したレビュアー増減、有効行の threads 一括送信とハンク外指摘の総評統合および GraphQL 更新エラー検知を行うこと', async () => {
       let assignableCalls = 0

@@ -106,6 +106,135 @@ export function matchingPresetsForRepo(
   return presets.filter((p) => p.repo.toLowerCase() === lower || p.repo === '*')
 }
 
+const DEFAULT_REVIEWER_PRESET_LABEL = 'デフォルトレビュアー'
+
+/**
+ * PR カードのボタンに使うプリセットを 1 つ選ぶ。
+ * リポジトリを指定したプリセットを '*'（全リポジトリ共通）より優先し、
+ * その中では「デフォルトレビュアー」という名前のものを優先する。
+ */
+export function selectPrimaryPresetForRepo(
+  presets: ReadonlyArray<RepoReviewerPreset>,
+  repo: string
+): RepoReviewerPreset | null {
+  const matching = matchingPresetsForRepo(presets as RepoReviewerPreset[], repo)
+  if (matching.length === 0) return null
+
+  const lower = repo.toLowerCase()
+  const exact = matching.filter((p) => p.repo.toLowerCase() === lower)
+  const candidates = exact.length > 0 ? exact : matching
+  return (
+    candidates.find((p) => p.label.trim() === DEFAULT_REVIEWER_PRESET_LABEL) ?? candidates[0] ?? null
+  )
+}
+
+export type DefaultReviewerButtonState =
+  | {
+      kind: 'hidden'
+      preset: RepoReviewerPreset | null
+      eligibleReviewers: string[]
+      assignedReviewers: string[]
+      missingReviewers: string[]
+    }
+  | {
+      kind: 'none_assigned' | 'partial_assigned'
+      preset: RepoReviewerPreset
+      eligibleReviewers: string[]
+      assignedReviewers: string[]
+      missingReviewers: string[]
+      buttonLabel: string
+      pendingLabel: string
+      tooltip: string
+    }
+
+/**
+ * PR カードの「デフォルトレビュアー」ボタンを出すかどうかと、その文言を決める。
+ *
+ * プリセットのメンバーのうち、まだ PR に関わっていない人が残っているときだけボタンを出す。
+ * 全員が依頼済み・レビュー済みならボタンは不要なので hidden を返す。
+ * 一部だけ済んでいるときは、押すと誰が追加されるかが分かる文言に変える。
+ */
+export function resolveDefaultReviewerPresetAction(
+  pr: Pick<PrSummaryCard, 'authorLogin' | 'requestedReviewers' | 'reviewerStatuses' | 'roles'>,
+  presets: ReadonlyArray<RepoReviewerPreset>,
+  repo: string,
+  viewerLogin?: string | null
+): DefaultReviewerButtonState {
+  // レビュアーを設定するのは PR の作成者なので、自分の PR 以外ではボタンを出さない
+  const preset = pr.roles.isAuthor ? selectPrimaryPresetForRepo(presets, repo) : null
+  if (!preset) {
+    return {
+      kind: 'hidden',
+      preset: null,
+      eligibleReviewers: [],
+      assignedReviewers: [],
+      missingReviewers: []
+    }
+  }
+
+  // GitHub は PR の作成者へのレビュー依頼を受け付けないため、作成者と自分はプリセットに入っていても対象から外す
+  const ineligibleLower = new Set(
+    [pr.authorLogin, viewerLogin ?? '']
+      .map((login) => login.trim().toLowerCase())
+      .filter(Boolean)
+  )
+  const seenLower = new Set<string>()
+  const eligibleReviewers: string[] = []
+  for (const raw of preset.reviewers) {
+    const login = String(raw ?? '').trim()
+    const lower = login.toLowerCase()
+    if (!login || seenLower.has(lower) || ineligibleLower.has(lower)) continue
+    seenLower.add(lower)
+    eligibleReviewers.push(login)
+  }
+  if (eligibleReviewers.length === 0) {
+    return { kind: 'hidden', preset, eligibleReviewers: [], assignedReviewers: [], missingReviewers: [] }
+  }
+
+  // レビューを提出した人は GitHub の reviewRequests から外れて latestReviews に移る。
+  // 依頼中（requestedReviewers）だけを見ると、コメント済み・変更要求済み・承認済みの人を未アサインと誤判定するため、両方を見る
+  const coveredLowerSet = new Set<string>()
+  for (const login of pr.requestedReviewers ?? []) {
+    const lower = String(login ?? '').trim().toLowerCase()
+    if (lower) coveredLowerSet.add(lower)
+  }
+  for (const status of pr.reviewerStatuses ?? []) {
+    const lower = String(status?.login ?? '').trim().toLowerCase()
+    if (lower) coveredLowerSet.add(lower)
+  }
+
+  const assignedReviewers = eligibleReviewers.filter((r) => coveredLowerSet.has(r.toLowerCase()))
+  const missingReviewers = eligibleReviewers.filter((r) => !coveredLowerSet.has(r.toLowerCase()))
+
+  if (missingReviewers.length === 0) {
+    return { kind: 'hidden', preset, eligibleReviewers, assignedReviewers, missingReviewers: [] }
+  }
+
+  if (assignedReviewers.length === 0) {
+    return {
+      kind: 'none_assigned',
+      preset,
+      eligibleReviewers,
+      assignedReviewers,
+      missingReviewers,
+      buttonLabel: 'デフォルトレビュアーをセット',
+      pendingLabel: 'セット中...',
+      tooltip: `デフォルトレビュアーを一括セット: @${missingReviewers.join(', @')}`
+    }
+  }
+
+  return {
+    kind: 'partial_assigned',
+    preset,
+    eligibleReviewers,
+    assignedReviewers,
+    missingReviewers,
+    buttonLabel: `残りのレビュアーを追加 (${missingReviewers.length}名)`,
+    pendingLabel: '追加中...',
+    tooltip: `未アサインのデフォルトレビュアーを追加 (${missingReviewers.length}名): @${missingReviewers.join(', @')}`
+  }
+}
+
 export type InboxFilterOptions = {
   query: string
   includeApprovedByMe: boolean

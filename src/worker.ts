@@ -1082,10 +1082,16 @@ export default function activate(orca: OrcaWorkerApi): void {
       targetReviewers = found.reviewers
     }
 
-    const approvedLogins = (targetPr?.reviewerStatuses ?? [])
-      .filter((rs) => rs.state === 'APPROVED')
-      .map((rs) => rs.login)
-    const exclude = [viewerLogin, targetPr?.authorLogin ?? '', ...approvedLogins].filter(Boolean)
+    // 依頼するのは、まだ PR に関わっていないメンバーだけにする。
+    // レビューを提出した人は reviewRequests から外れるため、承認済みだけを除外すると、
+    // コメント済み・変更要求済みの人にもう一度レビュー依頼が飛んでしまう。
+    // PR カードのボタンの判定（resolveDefaultReviewerPresetAction）と同じ範囲を除外する。
+    const exclude = [
+      viewerLogin,
+      targetPr?.authorLogin ?? '',
+      ...(targetPr?.requestedReviewers ?? []),
+      ...(targetPr?.reviewerStatuses ?? []).map((rs) => rs.login)
+    ].filter(Boolean)
 
     const appliedReviewers = await gh.requestReviewers(prKey, targetReviewers, exclude)
 

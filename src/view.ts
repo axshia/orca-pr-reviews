@@ -34,6 +34,7 @@ import {
   isAutomatedBotReviewer,
   type LeftTab,
   matchingPresetsForRepo,
+  resolveDefaultReviewerPresetAction,
   resolveEffectiveLeftTab,
   reviewDecisionBadgeInfo,
   reviewerStatusPresentation,
@@ -1358,9 +1359,17 @@ async function handleAssignSelf(prKey: string): Promise<void> {
   }
 }
 
-async function handleApplyPreset(prKey: string, presetId: string): Promise<void> {
+/**
+ * PR カードのプリセットボタンを押したときの処理。
+ * isPartial は、プリセットの一部がアサイン済みで残りだけを追加する場合に true。押したボタンの文言と、処理中・完了の文言を揃えるために受け取る。
+ */
+async function handleApplyPreset(
+  prKey: string,
+  presetId: string,
+  isPartial: boolean
+): Promise<void> {
   const actionKey = `apply-preset:${prKey}:${presetId}`
-  if (!beginExclusiveAction(actionKey, 'セット中...')) return
+  if (!beginExclusiveAction(actionKey, isPartial ? '追加中...' : 'セット中...')) return
   render()
   try {
     const res = await orca.plugin.request(
@@ -1375,9 +1384,11 @@ async function handleApplyPreset(prKey: string, presetId: string): Promise<void>
     state.banner = {
       tone: 'success',
       message:
-        res.appliedReviewers.length > 0
-          ? `@${res.appliedReviewers.join(', @')} にレビュー依頼をセットしました`
-          : '対象メンバーは既に承認済みまたは作成者自身のみでした'
+        res.appliedReviewers.length === 0
+          ? '対象メンバーはすべてアサイン済みです'
+          : isPartial
+            ? `@${res.appliedReviewers.join(', @')} をレビュアーに追加しました`
+            : `@${res.appliedReviewers.join(', @')} にレビュー依頼をセットしました`
     }
   } catch (err) {
     state.banner = {
@@ -2338,17 +2349,21 @@ function renderPrCardHtml(
     unreadBadges.push(`<span class="pill warning">送信待ち ${stackedCount}</span>`)
   }
 
-  const presetButtons =
-    pr.roles.isAuthor && presets.length > 0
-      ? presets
-          .slice(0, 1)
-          .map(
-            (p) => {
-              const applyKey = `apply-preset:${pr.key}:${p.id}`
-              return `<button type="button" class="btn xs" data-action="apply-preset" data-pr="${esc(pr.key)}" data-preset="${esc(p.id)}" title="${esc(p.reviewers.join(', '))}"${actionBusyAttrs(applyKey)}>${actionLabelHtml(applyKey, `${p.label}をセット`)}</button>`
-            }
-          )
-          .join('')
+  // プリセットのメンバーに未アサインの人が残っているときだけボタンを出す。全員が済んでいる PR には出さない
+  const presetAction = resolveDefaultReviewerPresetAction(pr, presets, pr.repo, viewer)
+  let presetButtonHtml = ''
+  if (presetAction.kind !== 'hidden') {
+    const applyKey = `apply-preset:${pr.key}:${presetAction.preset.id}`
+    presetButtonHtml = `<button type="button" class="btn xs" data-action="apply-preset" data-pr="${esc(pr.key)}" data-preset="${esc(presetAction.preset.id)}" data-partial="${presetAction.kind === 'partial_assigned' ? '1' : '0'}" title="${esc(presetAction.tooltip)}"${actionBusyAttrs(applyKey)}>${actionLabelHtml(applyKey, presetAction.buttonLabel)}</button>`
+  }
+  const assignSelfButtonHtml =
+    pr.roles.isAuthor && !isSelfAssigned
+      ? `<button type="button" class="btn xs" data-action="assign-self" data-pr="${esc(pr.key)}"${actionBusyAttrs(assignKey)}>${actionLabelHtml(assignKey, '自分アサイン')}</button>`
+      : ''
+  // 右側に出すボタンがないときは、空の行をカードに残さない
+  const cardRightActionsHtml =
+    assignSelfButtonHtml || presetButtonHtml
+      ? `<div class="badges-row">${assignSelfButtonHtml}${presetButtonHtml}</div>`
       : ''
 
   return `
@@ -2381,14 +2396,7 @@ function renderPrCardHtml(
         <div class="badges-row">
           <button type="button" class="btn xs ghost" data-action="run-ai" data-pr="${esc(pr.key)}" ${aiBusy ? 'disabled aria-busy="true"' : ''}>${aiBusy ? spinnerLabelHtml('AI解析中...') : 'AIチェック'}</button>
         </div>
-        <div class="badges-row">
-          ${
-            pr.roles.isAuthor && !isSelfAssigned
-              ? `<button type="button" class="btn xs" data-action="assign-self" data-pr="${esc(pr.key)}"${actionBusyAttrs(assignKey)}>${actionLabelHtml(assignKey, '自分アサイン')}</button>`
-              : ''
-          }
-          ${presetButtons}
-        </div>
+        ${cardRightActionsHtml}
       </div>
     </article>
   `
@@ -5022,7 +5030,9 @@ function wireDomEvents(): void {
       case 'apply-preset': {
         const prKey = btn.dataset.pr
         const presetId = btn.dataset.preset
-        if (prKey && presetId) void handleApplyPreset(prKey, presetId)
+        if (prKey && presetId) {
+          void handleApplyPreset(prKey, presetId, btn.dataset.partial === '1')
+        }
         break
       }
       case 'open-pr-reviewer-picker': {

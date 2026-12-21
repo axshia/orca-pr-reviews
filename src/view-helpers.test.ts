@@ -40,11 +40,19 @@ import {
   isAuthorSelfExplanatoryThread,
   isCiAiTriggerComment,
   isReleaseRequestedPr,
+  resolveDefaultReviewerPresetAction,
   resolveEffectiveLeftTab,
+  selectPrimaryPresetForRepo,
   stripCiAiTriggerComments
 } from './panel-helpers'
 import { computeStatusBarState, decoratePrCardsWithState } from './state-diff'
-import type { AiPrAnalysisResult, PrChangedFile, PrDetailData, PrSummaryCard } from './types'
+import type {
+  AiPrAnalysisResult,
+  PrChangedFile,
+  PrDetailData,
+  PrSummaryCard,
+  RepoReviewerPreset
+} from './types'
 
 function buildSamplePr(overrides: Partial<PrSummaryCard>): PrSummaryCard {
   return {
@@ -1459,6 +1467,279 @@ describe('filterMyPrs / filterReleaseRequestedPrs / hasReleaseRequestedPrs / com
       assert.equal(resolveEffectiveLeftTab('inbox', prs), 'inbox')
       assert.equal(resolveEffectiveLeftTab('mine', prs), 'mine')
       assert.equal(resolveEffectiveLeftTab('presets', prs), 'presets')
+    })
+  })
+})
+
+describe('selectPrimaryPresetForRepo', () => {
+  function buildPreset(overrides: Partial<RepoReviewerPreset>): RepoReviewerPreset {
+    return { id: 'preset-1', repo: 'acme/app', label: 'チーム全員', reviewers: ['A'], ...overrides }
+  }
+
+  describe('リポジトリに合うプリセットが 1 件もない場合', () => {
+    test('null を返すこと', () => {
+      assert.equal(selectPrimaryPresetForRepo([], 'acme/app'), null)
+      assert.equal(
+        selectPrimaryPresetForRepo([buildPreset({ repo: 'acme/other' })], 'acme/app'),
+        null
+      )
+    })
+  })
+
+  describe('リポジトリ指定のプリセットと * のプリセットの両方がある場合', () => {
+    test('並び順が後でもリポジトリ指定のプリセットを返すこと', () => {
+      const presets = [
+        buildPreset({ id: 'wild', repo: '*', label: 'デフォルトレビュアー' }),
+        buildPreset({ id: 'exact', repo: 'Acme/App', label: 'チーム全員' })
+      ]
+      assert.equal(selectPrimaryPresetForRepo(presets, 'acme/app')?.id, 'exact')
+    })
+  })
+
+  describe('リポジトリ指定のプリセットが複数ある場合', () => {
+    test('ラベルが「デフォルトレビュアー」のプリセットを返すこと', () => {
+      const presets = [
+        buildPreset({ id: 'first', label: 'チーム全員' }),
+        buildPreset({ id: 'default', label: ' デフォルトレビュアー ' })
+      ]
+      assert.equal(selectPrimaryPresetForRepo(presets, 'acme/app')?.id, 'default')
+    })
+
+    test('「デフォルトレビュアー」がなければ先頭のプリセットを返すこと', () => {
+      const presets = [
+        buildPreset({ id: 'first', label: 'チーム全員' }),
+        buildPreset({ id: 'second', label: 'QA' })
+      ]
+      assert.equal(selectPrimaryPresetForRepo(presets, 'acme/app')?.id, 'first')
+    })
+  })
+
+  describe('* のプリセットしかない場合', () => {
+    test('* の中でラベルが「デフォルトレビュアー」のプリセットを返すこと', () => {
+      const presets = [
+        buildPreset({ id: 'wild-first', repo: '*', label: 'チーム全員' }),
+        buildPreset({ id: 'wild-default', repo: '*', label: 'デフォルトレビュアー' })
+      ]
+      assert.equal(selectPrimaryPresetForRepo(presets, 'acme/app')?.id, 'wild-default')
+    })
+  })
+})
+
+describe('resolveDefaultReviewerPresetAction', () => {
+  const authorRoles = {
+    isAuthor: true,
+    isAssigned: true,
+    isReviewRequested: false,
+    isReviewedByMe: false
+  }
+  const defaultPreset: RepoReviewerPreset = {
+    id: 'preset-default',
+    repo: 'acme/app',
+    label: 'デフォルトレビュアー',
+    reviewers: ['A', 'B', 'C', 'D']
+  }
+
+  // 自分（axshia）が作成した PR。レビュアーの状態だけをテストごとに差し替える
+  function buildAuthoredPr(overrides: Partial<PrSummaryCard>): PrSummaryCard {
+    return buildSamplePr({
+      authorLogin: 'axshia',
+      roles: authorRoles,
+      requestedReviewers: [],
+      reviewerStatuses: [],
+      myReviewState: null,
+      ...overrides
+    })
+  }
+
+  describe('プリセットのメンバーが 1 人も依頼・レビューされていない場合', () => {
+    test('none_assigned を返し、全員を未アサインとして「デフォルトレビュアーをセット」を出すこと', () => {
+      const action = resolveDefaultReviewerPresetAction(
+        buildAuthoredPr({}),
+        [defaultPreset],
+        'acme/app',
+        'axshia'
+      )
+      assert.equal(action.kind, 'none_assigned')
+      assert.deepEqual(action.missingReviewers, ['A', 'B', 'C', 'D'])
+      assert.deepEqual(action.assignedReviewers, [])
+      assert.equal(action.preset.id, 'preset-default')
+      assert.equal(action.buttonLabel, 'デフォルトレビュアーをセット')
+      assert.equal(action.pendingLabel, 'セット中...')
+      assert.equal(action.tooltip, 'デフォルトレビュアーを一括セット: @A, @B, @C, @D')
+    })
+
+    test('プリセット外の bot がコメントしていても none_assigned のままであること', () => {
+      const action = resolveDefaultReviewerPresetAction(
+        buildAuthoredPr({
+          reviewerStatuses: [
+            { login: 'github-actions', state: 'COMMENTED', submittedAt: null, isBot: true }
+          ]
+        }),
+        [defaultPreset],
+        'acme/app',
+        'axshia'
+      )
+      assert.equal(action.kind, 'none_assigned')
+      assert.deepEqual(action.missingReviewers, ['A', 'B', 'C', 'D'])
+    })
+
+    test('プリセットに PR の作成者が入っていても、作成者を対象から外して none_assigned を返すこと', () => {
+      const action = resolveDefaultReviewerPresetAction(
+        buildAuthoredPr({}),
+        [{ ...defaultPreset, reviewers: ['A', 'Axshia', 'B', 'C', 'D'] }],
+        'acme/app',
+        'axshia'
+      )
+      assert.equal(action.kind, 'none_assigned')
+      assert.deepEqual(action.eligibleReviewers, ['A', 'B', 'C', 'D'])
+      assert.deepEqual(action.missingReviewers, ['A', 'B', 'C', 'D'])
+    })
+
+    test('プリセットの空文字と大文字・小文字違いの重複を除き、最初に出た表記で返すこと', () => {
+      const action = resolveDefaultReviewerPresetAction(
+        buildAuthoredPr({}),
+        [{ ...defaultPreset, reviewers: [' A ', '', 'a', 'B', '  ', 'b'] }],
+        'acme/app',
+        'axshia'
+      )
+      assert.deepEqual(action.eligibleReviewers, ['A', 'B'])
+    })
+  })
+
+  describe('プリセットのメンバー全員が依頼中・承認済み・コメント済み・変更要求済みのどれかである場合', () => {
+    test('hidden を返し、未アサインを 0 人とすること', () => {
+      const action = resolveDefaultReviewerPresetAction(
+        buildAuthoredPr({
+          requestedReviewers: ['A'],
+          reviewerStatuses: [
+            { login: 'A', state: 'PENDING', submittedAt: null },
+            { login: 'B', state: 'APPROVED', submittedAt: '2026-12-21T00:00:00Z' },
+            { login: 'C', state: 'COMMENTED', submittedAt: '2026-12-21T00:00:00Z' },
+            { login: 'D', state: 'CHANGES_REQUESTED', submittedAt: '2026-12-21T00:00:00Z' }
+          ]
+        }),
+        [defaultPreset],
+        'acme/app',
+        'axshia'
+      )
+      assert.equal(action.kind, 'hidden')
+      assert.equal(action.preset?.id, 'preset-default')
+      assert.deepEqual(action.assignedReviewers, ['A', 'B', 'C', 'D'])
+      assert.deepEqual(action.missingReviewers, [])
+    })
+
+    test('requestedReviewers だけに全員が入っている場合も hidden を返すこと', () => {
+      const action = resolveDefaultReviewerPresetAction(
+        buildAuthoredPr({ requestedReviewers: ['A', 'B', 'C', 'D'] }),
+        [defaultPreset],
+        'acme/app',
+        'axshia'
+      )
+      assert.equal(action.kind, 'hidden')
+    })
+
+    test('reviewerStatuses だけに全員が入っている場合（DISMISSED を含む）も hidden を返すこと', () => {
+      const action = resolveDefaultReviewerPresetAction(
+        buildAuthoredPr({
+          reviewerStatuses: [
+            { login: 'A', state: 'APPROVED', submittedAt: '2026-12-21T00:00:00Z' },
+            { login: 'B', state: 'DISMISSED', submittedAt: '2026-12-21T00:00:00Z' },
+            { login: 'C', state: 'PENDING', submittedAt: null },
+            { login: 'D', state: 'COMMENTED', submittedAt: '2026-12-21T00:00:00Z' }
+          ]
+        }),
+        [defaultPreset],
+        'acme/app',
+        'axshia'
+      )
+      assert.equal(action.kind, 'hidden')
+    })
+  })
+
+  describe('プリセット ABCD のうち A が承認済み・B が依頼中で、C と D が未アサインの場合', () => {
+    const action = resolveDefaultReviewerPresetAction(
+      buildAuthoredPr({
+        // GitHub が返すログイン名の大文字・小文字がプリセットと違っても同じ人として扱う
+        requestedReviewers: ['b'],
+        reviewerStatuses: [{ login: 'A', state: 'APPROVED', submittedAt: '2026-12-21T00:00:00Z' }]
+      }),
+      [defaultPreset],
+      'acme/app',
+      'axshia'
+    )
+
+    test('partial_assigned を返し、未アサインを C と D だけにすること', () => {
+      assert.equal(action.kind, 'partial_assigned')
+      assert.deepEqual(action.assignedReviewers, ['A', 'B'])
+      assert.deepEqual(action.missingReviewers, ['C', 'D'])
+    })
+
+    test('ボタンの文言を「残りのレビュアーを追加 (2名)」にし、ツールチップに追加される人を出すこと', () => {
+      if (action.kind === 'hidden') {
+        assert.ok(false, 'hidden ではないこと')
+        return
+      }
+      assert.equal(action.buttonLabel, '残りのレビュアーを追加 (2名)')
+      assert.equal(action.pendingLabel, '追加中...')
+      assert.equal(action.tooltip, '未アサインのデフォルトレビュアーを追加 (2名): @C, @D')
+    })
+  })
+
+  describe('ボタンを出さない PR・プリセットの場合', () => {
+    test('自分が作成者ではない PR では、プリセットを選ばずに hidden を返すこと', () => {
+      const action = resolveDefaultReviewerPresetAction(
+        buildSamplePr({ authorLogin: 'ken' }),
+        [defaultPreset],
+        'acme/app',
+        'axshia'
+      )
+      assert.deepEqual(action, {
+        kind: 'hidden',
+        preset: null,
+        eligibleReviewers: [],
+        assignedReviewers: [],
+        missingReviewers: []
+      })
+    })
+
+    test('リポジトリに合うプリセットがない場合は hidden を返すこと', () => {
+      const action = resolveDefaultReviewerPresetAction(
+        buildAuthoredPr({}),
+        [{ ...defaultPreset, repo: 'acme/other' }],
+        'acme/app',
+        'axshia'
+      )
+      assert.equal(action.kind, 'hidden')
+      assert.equal(action.preset, null)
+    })
+
+    test('プリセットのメンバーが PR の作成者だけの場合は hidden を返すこと', () => {
+      const action = resolveDefaultReviewerPresetAction(
+        buildAuthoredPr({}),
+        [{ ...defaultPreset, reviewers: ['axshia', 'AXSHIA'] }],
+        'acme/app',
+        'axshia'
+      )
+      assert.equal(action.kind, 'hidden')
+      assert.equal(action.preset?.id, 'preset-default')
+      assert.deepEqual(action.eligibleReviewers, [])
+    })
+  })
+
+  describe('リポジトリ指定のプリセットと * のプリセットでメンバーが違う場合', () => {
+    test('リポジトリ指定のプリセットのメンバーで判定すること', () => {
+      const action = resolveDefaultReviewerPresetAction(
+        buildAuthoredPr({ requestedReviewers: ['X', 'Y'] }),
+        [
+          { id: 'wild', repo: '*', label: 'デフォルトレビュアー', reviewers: ['X', 'Y'] },
+          { ...defaultPreset, reviewers: ['A', 'B'] }
+        ],
+        'acme/app',
+        'axshia'
+      )
+      assert.equal(action.kind, 'none_assigned')
+      assert.equal(action.preset?.id, 'preset-default')
+      assert.deepEqual(action.missingReviewers, ['A', 'B'])
     })
   })
 })

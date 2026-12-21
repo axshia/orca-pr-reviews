@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "pr-reviews",
   "name": "PR Reviews",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "icon": "assets/icon.png",
   "description": "アサインされた PR の監視、自分の PR のレビュー状況確認、ワンクリックレビュアー設定、Gemini×Claude＋Notion 連携による自動レビュー妥当性チェックを行うプラグイン。",
   "homepage": "https://github.com/axshia/orca-pr-reviews",
@@ -148,6 +148,15 @@
         "default": 300,
         "minimum": 60,
         "maximum": 1800
+      },
+      {
+        "key": "uiFontScale",
+        "title": "画面の文字サイズ",
+        "description": "PR 詳細・要約・AI判定ビューの文字サイズ倍率。",
+        "type": "string",
+        "default": "standard",
+        "enum": ["standard", "large", "xlarge"],
+        "enumLabels": ["標準 (14.5px)", "大きめ (16px)", "特大 (17.5px)"]
       }
     ]
   },

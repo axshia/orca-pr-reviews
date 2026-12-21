@@ -8,6 +8,11 @@ import {
 } from './file-tree'
 import { renderSafeMarkdownHtml } from './markdown-lite'
 import {
+  autoBacktickBareCodeIdentifiers,
+  extractFindingDigest,
+  resolveFindingSnippet
+} from './snippet-anchor'
+import {
   buildCardReviewerRowModel,
   buildFallbackAvatarDataUri,
   computeTabBadgeStats,
@@ -385,6 +390,94 @@ describe('renderSafeMarkdownHtml / computeStatusBarState', () => {
         activeJobsCount: 0
       })
       assert.equal(idleBar.icon, 'check')
+    })
+  })
+})
+
+describe('resolveFindingSnippet / extractFindingDigest / autoBacktickBareCodeIdentifiers', () => {
+  const sampleFiles: PrChangedFile[] = [
+    {
+      filename: 'application/config/withdrawal_masklist.yml',
+      status: 'modified',
+      additions: 4,
+      deletions: 0,
+      changes: 4,
+      patchChunks: [
+        [
+          '@@ -559,4 +559,8 @@ tables:',
+          '   report_submission_reviews:',
+          '     _rows: all',
+          '+  report_publication_events:',
+          '+    _rows: all',
+          '+    reason: nullify',
+          '   reporter_emails:',
+          '     _rows: all'
+        ].join('\n')
+      ]
+    },
+    {
+      filename: 'application/app/models/common_report/publication_event.rb',
+      status: 'added',
+      additions: 10,
+      deletions: 0,
+      changes: 10,
+      patchChunks: [
+        [
+          '@@ -0,0 +1,10 @@',
+          '+  # 公開・非公開操作の履歴（追記のみで、作成後は変更しない）',
+          '+  class CommonReport::PublicationEvent < ApplicationRecord',
+          '+    enum :event_type, { publish: 0, unpublish: 1, republish: 2 }, prefix: true',
+          '+    validates :reason, presence: true, if: :event_type_unpublish?',
+          '+  end'
+        ].join('\n')
+      ]
+    }
+  ]
+
+  describe('codeQuote なし保存済み指摘と codeQuote 付き指摘がそれぞれ存在する場合', () => {
+    test('トークン希少度推定および厳密引用一致の双方で該当行番号を含む周辺 diff スニペットを返し、長文 detail を問題1文・対応1文・補足に分離すること', () => {
+      const legacyFinding = {
+        severity: 'warning' as const,
+        file: 'application/config/withdrawal_masklist.yml',
+        title: '退会マスキング（reason: nullify）後の unpublish 行がモデルバリデーション不正になる',
+        detail:
+          'withdrawal_masklist.yml で reason: nullify を適用すると unpublish 行の reason が NULL になり presence バリデーションと矛盾する。適用処理は diff 外のため要確認である。バックフィルを update_columns で行うか on: :create に限定する検討が必要。'
+      }
+
+      const resolvedHeuristic = resolveFindingSnippet(sampleFiles, legacyFinding)
+      assert.ok(resolvedHeuristic.snippet)
+      assert.equal(resolvedHeuristic.snippet.source, 'estimated')
+      assert.ok(
+        resolvedHeuristic.snippet.rows.some((r) => r.content.includes('reason: nullify') && r.isFocus)
+      )
+
+      const digest = extractFindingDigest(legacyFinding)
+      assert.match(digest.problem, /矛盾する。$/)
+      assert.match(digest.action, /検討が必要。$/)
+      assert.match(digest.extraDetail, /要確認である。$/)
+
+      const exactFinding = {
+        severity: 'warning' as const,
+        file: 'application/app/models/common_report/publication_event.rb',
+        title: 'unpublish 時必須バリデーション',
+        detail: '詳細',
+        codeQuote: 'validates :reason, presence: true, if: :event_type_unpublish?'
+      }
+      const resolvedExact = resolveFindingSnippet(sampleFiles, exactFinding)
+      assert.ok(resolvedExact.snippet)
+      assert.equal(resolvedExact.snippet.source, 'exact')
+      assert.ok(
+        resolvedExact.snippet.rows.some(
+          (r) => r.content.includes('validates :reason') && r.newLine === 4
+        )
+      )
+
+      const autoCoded = autoBacktickBareCodeIdentifiers(
+        'schema.rb と CommonReport::PublicationEvent の event_type_unpublish? を確認する'
+      )
+      assert.ok(autoCoded.includes('`schema.rb`'))
+      assert.ok(autoCoded.includes('`CommonReport::PublicationEvent`'))
+      assert.ok(autoCoded.includes('`event_type_unpublish?`'))
     })
   })
 })

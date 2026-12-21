@@ -197,6 +197,7 @@ export type AiFileExplanation = {
   changeSummary: string
   technicalDetail: string
   riskLevel: 'low' | 'medium' | 'high'
+  codeQuote?: string
 }
 
 export type AiFinding = {
@@ -204,6 +205,9 @@ export type AiFinding = {
   file: string | null
   title: string
   detail: string
+  problem?: string
+  action?: string
+  codeQuote?: string
 }
 
 export type AiCommentEvaluation = {
@@ -238,6 +242,7 @@ export type AiPrAnalysisResult = {
     verdict: AiOverallVerdictKind
     headline: string
     rationale: string
+    keyPoints?: string[]
     ticketAlignment: string
     findings: AiFinding[]
     suggestedReviewEvent: 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT'
@@ -273,6 +278,7 @@ export type PluginSettingsValues = {
   analystCli: 'claude' | 'codex'
   notionToolPrefix: string
   aiTimeoutSeconds: number
+  uiFontScale?: 'standard' | 'large' | 'xlarge'
 }
 
 export type DashboardSnapshot = {

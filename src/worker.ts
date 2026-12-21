@@ -177,7 +177,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       aiTimeoutSeconds:
         typeof raw.aiTimeoutSeconds === 'number' && raw.aiTimeoutSeconds >= 60
           ? raw.aiTimeoutSeconds
-          : 300
+          : 300,
+      uiFontScale:
+        raw.uiFontScale === 'large' || raw.uiFontScale === 'xlarge'
+          ? raw.uiFontScale
+          : 'standard'
     }
   }
 

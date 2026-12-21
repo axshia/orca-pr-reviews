@@ -25,9 +25,18 @@ import {
   reviewerStatusPresentation,
   verdictBadgeInfo
 } from './panel-helpers'
+import {
+  autoBacktickBareCodeIdentifiers,
+  extractFindingDigest,
+  extractPrimaryFileSnippet,
+  resolveFindingSnippet,
+  type DiffSnippetWindow
+} from './snippet-anchor'
 import './protocol'
 import type {
   AiCommentEvaluation,
+  AiFileExplanation,
+  AiFinding,
   AiJobState,
   AiPrAnalysisResult,
   DashboardSnapshot,
@@ -45,12 +54,14 @@ const PREFS_STORAGE_KEY = 'prReviews.uiPrefs.v2'
 
 type LeftTab = 'inbox' | 'mine' | 'presets'
 type DetailTab = 'overview' | 'diff' | 'comments' | 'review'
+type FontScale = 'standard' | 'large' | 'xlarge'
 
 type UiPrefs = {
   leftWidth: number
   activeTab: LeftTab
   includeApprovedByMe: boolean
   includeDrafts: boolean
+  fontScale?: FontScale
 }
 
 const avatarMemoryCache: Record<string, string> = {}
@@ -83,6 +94,7 @@ const state = {
   selectedDiffChunk: 0,
   loadingPatchFile: null as string | null,
   collapsedDiffDirs: new Set<string>(),
+  expandedOverviewKeys: new Set<string>(),
   unresolvedOnly: false,
 
   reviewEvent: 'APPROVE' as 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT',
@@ -219,15 +231,40 @@ async function loadPrefs(): Promise<void> {
       if (typeof raw.includeDrafts === 'boolean') {
         state.prefs.includeDrafts = raw.includeDrafts
       }
+      if (
+        raw.fontScale === 'standard' ||
+        raw.fontScale === 'large' ||
+        raw.fontScale === 'xlarge'
+      ) {
+        state.prefs.fontScale = raw.fontScale
+      }
     }
   } catch {
     // デフォルト設定を使用する
   }
 }
 
+function currentEffectiveFontScale(): FontScale {
+  if (state.prefs.fontScale) return state.prefs.fontScale
+  const fromSetting = state.snapshot?.settings.uiFontScale
+  if (fromSetting === 'large' || fromSetting === 'xlarge') return fromSetting
+  return 'standard'
+}
+
+function applyFontScaleToDocument(): void {
+  document.documentElement.dataset.fontScale = currentEffectiveFontScale()
+}
+
+function fontScaleButtonLabel(scale: FontScale): string {
+  if (scale === 'large') return '文字: 大'
+  if (scale === 'xlarge') return '文字: 特大'
+  return '文字: 標準'
+}
+
 function applySnapshot(snap: DashboardSnapshot): void {
   state.snapshot = snap
   state.loading = false
+  applyFontScaleToDocument()
   if (!state.presetRepo && snap.monitoredRepos.length > 0) {
     state.presetRepo = snap.monitoredRepos[0]
   }
@@ -252,6 +289,7 @@ async function openPrDetail(
     state.selectedDiffFile = ''
     state.selectedDiffChunk = 0
     state.collapsedDiffDirs.clear()
+    state.expandedOverviewKeys.clear()
     state.reviewDraft = ''
     state.generalCommentDraft = ''
   }
@@ -1069,7 +1107,7 @@ function renderDetailPaneHtml(snap: DashboardSnapshot): string {
   const reviewerChips = summary.reviewerStatuses
     .map((rs) => {
       const pres = reviewerStatusPresentation(rs)
-      return `<span class="reviewer-chip ${pres.tone}">${renderAvatarImg(rs.login)}<span>${esc(pres.symbol)} ${esc(rs.login)} (${esc(pres.statusText)})</span></span>`
+      return `<span class="reviewer-chip ${pres.tone}" data-rchip="1" data-login="${esc(rs.login)}" title="${esc(rs.login)}: ${esc(pres.statusText)}">${renderAvatarImg(rs.login)}<span>${esc(pres.symbol)} ${esc(rs.login)}</span></span>`
     })
     .join('')
 
@@ -1141,8 +1179,9 @@ function renderDetailPaneHtml(snap: DashboardSnapshot): string {
           <span>+${summary.additions} / -${summary.deletions} (${summary.changedFiles} files)</span>
         </div>
 
-        <div class="badges-row">
+        <div class="reviewer-row-1line" data-reviewer-row="1" data-base-overflow="0" data-base-overflow-logins="">
           ${reviewerChips || `<span class="pr-repo-num">レビュアー未設定</span>`}
+          <span class="reviewer-overflow-pill" data-roverflow="1" hidden>+0人</span>
         </div>
 
         ${
@@ -1198,215 +1237,546 @@ function findingSeverityPresentation(severity: 'critical' | 'warning' | 'info'):
   tone: 'danger' | 'warning' | 'neutral'
 } {
   if (severity === 'critical') return { label: '重大', tone: 'danger' }
-  if (severity === 'warning') return { label: '注意', tone: 'warning' }
-  return { label: '情報', tone: 'neutral' }
+  if (severity === 'warning') return { label: '要確認', tone: 'warning' }
+  return { label: '参考', tone: 'neutral' }
+}
+
+function renderRichAiProseHtml(text: string): string {
+  return renderSafeMarkdownHtml(autoBacktickBareCodeIdentifiers(text))
+}
+
+function renderDiffSnippetHtml(snippet: DiffSnippetWindow): string {
+  const rowsHtml = snippet.rows
+    .map((r) => {
+      const lineNo = r.newLine ?? r.oldLine ?? ''
+      const sign = r.kind === 'add' ? '+' : r.kind === 'del' ? '-' : ' '
+      const kindCls = r.kind === 'add' ? 'add' : r.kind === 'del' ? 'del' : ''
+      const focusCls = r.isFocus ? 'is-focus' : ''
+      return `<div class="ov-snippet-row ${kindCls} ${focusCls}"><span class="ov-snippet-gutter">${lineNo}</span><span class="ov-snippet-sign">${sign}</span><span>${esc(r.content)}</span></div>`
+    })
+    .join('')
+  return `<div class="ov-snippet-box">${rowsHtml}</div>`
+}
+
+function renderFindingCardHtml(params: {
+  finding: AiFinding
+  indexKey: string
+  domId?: string
+  files: PrChangedFile[]
+  loadingPatchFile: string | null
+}): string {
+  const { finding: f, indexKey, domId, files, loadingPatchFile } = params
+  const sev = findingSeverityPresentation(f.severity)
+  const { matchedFile, snippet } = resolveFindingSnippet(files, f)
+  const digest = extractFindingDigest(f)
+  const extraKey = `finding-extra:${indexKey}`
+  const isExtraOpen = state.expandedOverviewKeys.has(extraKey)
+
+  const lineBadge = snippet
+    ? `<span class="ov-loc-lines">L${snippet.startLine}${snippet.endLine > snippet.startLine ? `–${snippet.endLine}` : ''}</span>${
+        snippet.source === 'estimated'
+          ? `<span class="ov-loc-est">周辺コード（自動抽出）</span>`
+          : ''
+      }`
+    : ''
+
+  const locationBar =
+    matchedFile || f.file
+      ? `<div class="ov-loc-bar">
+          <span class="ov-loc-file">
+            ${renderFileTypeIconSvg(matchedFile?.filename ?? f.file ?? '')}
+            <span>${esc(matchedFile?.filename ?? f.file)}</span>
+            ${lineBadge}
+          </span>
+          ${
+            matchedFile
+              ? `<button type="button" class="btn xs" data-action="jump-diff-file" data-file="${esc(matchedFile.filename)}">差分タブで開く →</button>`
+              : ''
+          }
+        </div>`
+      : ''
+
+  let snippetBlock = ''
+  if (snippet) {
+    snippetBlock = renderDiffSnippetHtml(snippet)
+  } else if (matchedFile?.patchDeferred) {
+    snippetBlock = `<div>${
+      loadingPatchFile === matchedFile.filename
+        ? `<span class="pr-repo-num">周辺コードを読み込んでいます...</span>`
+        : `<button type="button" class="btn xs" data-action="load-deferred-patch" data-file="${esc(matchedFile.filename)}">周辺コードを読み込む</button>`
+    }</div>`
+  }
+
+  const extraToggle = digest.extraDetail
+    ? `
+      <button type="button" class="ov-inline-toggle" data-action="toggle-ov-expand" data-ov-key="${esc(extraKey)}">
+        <span>${isExtraOpen ? '▾ 補足説明を閉じる' : '▸ 補足説明を読む'}</span>
+      </button>
+      ${
+        isExtraOpen
+          ? `<div class="ov-inline-drawer"><div class="md-prose muted">${renderRichAiProseHtml(digest.extraDetail)}</div></div>`
+          : ''
+      }
+    `
+    : ''
+
+  return `
+    <article class="ov-finding-card ${sev.tone}" ${domId ? `id="${esc(domId)}"` : ''}>
+      <div class="ov-finding-head">
+        <div class="badges-row">
+          <span class="pill ${sev.tone}">${esc(sev.label)}</span>
+          <h4 class="ov-finding-title">${esc(f.title)}</h4>
+        </div>
+      </div>
+      ${locationBar}
+      ${snippetBlock}
+      <div class="ov-digest-rows">
+        ${
+          digest.problem
+            ? `<div class="ov-digest-row">
+                <span class="ov-digest-tag problem">問題</span>
+                <div class="ov-digest-text">${renderRichAiProseHtml(digest.problem)}</div>
+              </div>`
+            : ''
+        }
+        ${
+          digest.action
+            ? `<div class="ov-digest-row">
+                <span class="ov-digest-tag action">対応</span>
+                <div class="ov-digest-text">${renderRichAiProseHtml(digest.action)}</div>
+              </div>`
+            : ''
+        }
+      </div>
+      ${extraToggle}
+    </article>
+  `
+}
+
+function renderFileTableRowHtml(
+  fe: AiFileExplanation,
+  allFiles: PrChangedFile[],
+  loadingPatchFile: string | null
+): string {
+  const risk = riskBadgePresentation(fe.riskLevel)
+  const matchedFile = resolveChangedFileByAiPath(allFiles, fe.path)
+  const displayPath = matchedFile?.filename ?? fe.path
+  const dir = dirNameOf(displayPath)
+  const base = baseNameOf(displayPath)
+  const rowKey = `file-row:${displayPath}`
+  const isOpen = state.expandedOverviewKeys.has(rowKey)
+
+  let expandedHtml = ''
+  if (isOpen) {
+    const snippet = matchedFile
+      ? extractPrimaryFileSnippet(
+          allFiles,
+          matchedFile,
+          `${fe.changeSummary}\n${fe.technicalDetail}`,
+          fe.codeQuote
+        )
+      : null
+    expandedHtml = `
+      <div class="ov-file-expanded">
+        <div class="md-prose">${renderRichAiProseHtml(fe.changeSummary)}</div>
+        ${
+          fe.technicalDetail
+            ? `<div class="md-prose muted">${renderRichAiProseHtml(fe.technicalDetail)}</div>`
+            : ''
+        }
+        ${
+          snippet
+            ? renderDiffSnippetHtml(snippet)
+            : matchedFile?.patchDeferred
+              ? `<div>${
+                  loadingPatchFile === matchedFile.filename
+                    ? `<span class="pr-repo-num">コードを読み込み中...</span>`
+                    : `<button type="button" class="btn xs" data-action="load-deferred-patch" data-file="${esc(matchedFile.filename)}">変更コードを表示</button>`
+                }</div>`
+              : ''
+        }
+      </div>
+    `
+  }
+
+  return `
+    <div class="ov-file-row-wrap">
+      <div class="ov-file-row" data-action="toggle-ov-expand" data-ov-key="${esc(rowKey)}" title="クリックして詳細と周辺コードを開閉">
+        <span class="ft-chevron">${isOpen ? '▾' : '▸'}</span>
+        <div class="ov-file-row-main" title="${esc(displayPath)}">
+          ${renderFileTypeIconSvg(displayPath)}
+          <span class="ov-file-base">${esc(base)}</span>
+          ${dir ? `<span class="ov-file-dir">${esc(dir)}</span>` : ''}
+        </div>
+        <div class="ov-file-row-summary">${esc(fe.changeSummary)}</div>
+        <div class="ov-file-row-right">
+          ${
+            matchedFile
+              ? `<span class="ft-file-stat"><span class="ft-add">+${matchedFile.additions}</span><span class="ft-del">-${matchedFile.deletions}</span></span>`
+              : ''
+          }
+          <span class="pill ${risk.tone}">${esc(risk.label)}</span>
+          ${
+            matchedFile
+              ? `<button type="button" class="btn xs" data-action="jump-diff-file" data-file="${esc(matchedFile.filename)}">差分 →</button>`
+              : ''
+          }
+        </div>
+      </div>
+      ${expandedHtml}
+    </div>
+  `
+}
+
+function buildPlainTextPreview(markdown: string, maxLen = 70): string {
+  const plain = (markdown || '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/[#*`>\-[\]()]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!plain) return '本文なし'
+  return plain.length > maxLen ? `${plain.slice(0, maxLen)}…` : plain
 }
 
 function renderDetailOverviewHtml(
   detail: PrDetailData,
   analysis: AiPrAnalysisResult | null
 ): string {
-  const aiBlock = analysis
-    ? (() => {
-        const vb = verdictBadgeInfo(analysis.overallVerdict.verdict)
-        const analystName = analysis.analystEngine === 'codex' ? 'Codex' : 'Claude'
-        const shortSha = analysis.analyzedHeadOid ? analysis.analyzedHeadOid.slice(0, 7) : ''
-        const analyzedAgo = analysis.analyzedAt ? formatRelativeTime(analysis.analyzedAt) : ''
+  const renderedBody = renderSafeMarkdownHtml(detail.body)
 
-        const findingsHtml = analysis.overallVerdict.findings
-          .map((f) => {
-            const sev = findingSeverityPresentation(f.severity)
-            const matchedFile = resolveChangedFileByAiPath(detail.files, f.file)
-            return `
-              <div class="ov-finding ${sev.tone}">
-                <div class="pr-card-top">
-                  <div class="badges-row">
-                    <span class="pill ${sev.tone}">${esc(sev.label)}</span>
-                    <strong>${esc(f.title)}</strong>
+  if (!analysis) {
+    return `
+      <div class="ov-container">
+        <div class="callout-box accent">
+          <strong>AI 自動チェック未実行</strong>
+          <div>右上の「AI チェック実行」を押すと、Gemini ドライバーと Claude（Notion MCP 連携）が関連チケットとコード差分を分析し、判定・周辺コード付き指摘・要約を表示します。</div>
+        </div>
+        <section class="ov-summary-card">
+          <h3 class="ov-section-title">PR 本文 (Description)</h3>
+          ${renderedBody ? `<div class="md-prose">${renderedBody}</div>` : '<div class="pr-repo-num">(本文なし)</div>'}
+        </section>
+      </div>
+    `
+  }
+
+  const vb = verdictBadgeInfo(analysis.overallVerdict.verdict)
+  const analystName = analysis.analystEngine === 'codex' ? 'Codex' : 'Claude'
+  const shortSha = analysis.analyzedHeadOid ? analysis.analyzedHeadOid.slice(0, 7) : ''
+  const analyzedAgo = analysis.analyzedAt ? formatRelativeTime(analysis.analyzedAt) : ''
+
+  const mustLookFindings = analysis.overallVerdict.findings.filter(
+    (f) => f.severity === 'critical' || f.severity === 'warning'
+  )
+  const infoFindings = analysis.overallVerdict.findings.filter((f) => f.severity === 'info')
+
+  const allExplains = analysis.summary.fileExplanations
+  const highMedFiles = allExplains.filter(
+    (f) => f.riskLevel === 'high' || f.riskLevel === 'medium'
+  )
+  const lowFiles = allExplains.filter((f) => f.riskLevel === 'low')
+  const showAllFilesDirectly = highMedFiles.length === 0 && lowFiles.length <= 4
+  const primaryTableFiles = showAllFilesDirectly ? lowFiles : highMedFiles
+  const collapsedLowFiles = showAllFilesDirectly ? [] : lowFiles
+
+  const mustLookIndexHtml =
+    mustLookFindings.length > 0
+      ? `
+        <div class="ov-mustlook-index">
+          ${mustLookFindings
+            .map((f, idx) => {
+              const { matchedFile, snippet } = resolveFindingSnippet(detail.files, f)
+              const base = baseNameOf(matchedFile?.filename ?? f.file ?? '')
+              const locLabel = snippet ? `${base}:L${snippet.startLine}` : base || ''
+              const dotTone = f.severity === 'critical' ? 'danger' : 'warning'
+              return `
+                <button
+                  type="button"
+                  class="ov-mustlook-row"
+                  data-action="scroll-to-finding"
+                  data-target-id="ov-must-finding-${idx}"
+                >
+                  <span class="ov-mustlook-left">
+                    <span class="ov-sev-dot ${dotTone}">▲</span>
+                    <span class="ov-mustlook-title">${esc(f.title)}</span>
+                  </span>
+                  ${locLabel ? `<span class="ov-mustlook-loc">${esc(locLabel)}</span>` : ''}
+                </button>
+              `
+            })
+            .join('')}
+        </div>
+      `
+      : ''
+
+  const keyPointsHtml =
+    analysis.overallVerdict.keyPoints && analysis.overallVerdict.keyPoints.length > 0
+      ? `<ul class="md-list">${analysis.overallVerdict.keyPoints.map((kp) => `<li>${renderRichAiProseHtml(kp)}</li>`).join('')}</ul>`
+      : ''
+
+  const isRationaleOpen = state.expandedOverviewKeys.has('rationale')
+  const rationaleToggleHtml = analysis.overallVerdict.rationale
+    ? `
+      <button type="button" class="ov-inline-toggle" data-action="toggle-ov-expand" data-ov-key="rationale">
+        <span>${isRationaleOpen ? '▾ 判定の詳しい根拠を閉じる' : '▸ 判定の詳しい根拠を読む'}</span>
+      </button>
+      ${
+        isRationaleOpen
+          ? `<div class="ov-inline-drawer"><div class="md-prose">${renderRichAiProseHtml(analysis.overallVerdict.rationale)}</div></div>`
+          : ''
+      }
+    `
+    : ''
+
+  const hasCritical = mustLookFindings.some((f) => f.severity === 'critical')
+
+  const mustLookSectionHtml =
+    mustLookFindings.length > 0
+      ? `
+        <section class="ov-section">
+          <div class="ov-section-head">
+            <h3 class="ov-section-title">
+              <span>見るべき指摘</span>
+              <span class="pill ${hasCritical ? 'danger' : 'warning'}">${mustLookFindings.length}件</span>
+            </h3>
+          </div>
+          <div class="ov-finding-list">
+            ${mustLookFindings
+              .map((f, idx) =>
+                renderFindingCardHtml({
+                  finding: f,
+                  indexKey: `must-${idx}`,
+                  domId: `ov-must-finding-${idx}`,
+                  files: detail.files,
+                  loadingPatchFile: state.loadingPatchFile
+                })
+              )
+              .join('')}
+          </div>
+        </section>
+      `
+      : ''
+
+  const isBgOpen = state.expandedOverviewKeys.has('intent-bg')
+  const summarySectionHtml = `
+    <section class="ov-section">
+      <div class="ov-section-head">
+        <h3 class="ov-section-title">この PR がやること</h3>
+      </div>
+      <div class="ov-summary-card">
+        <div class="ov-lead md-prose">${renderRichAiProseHtml(analysis.summary.overview)}</div>
+        ${
+          analysis.summary.walkthrough.length > 0
+            ? `<ol class="ov-steps">
+                ${analysis.summary.walkthrough
+                  .map(
+                    (s, i) => `
+                  <li class="ov-step">
+                    <span class="ov-step-num">${i + 1}</span>
+                    <div class="ov-step-body md-prose">${renderRichAiProseHtml(s)}</div>
+                  </li>
+                `
+                  )
+                  .join('')}
+              </ol>`
+            : ''
+        }
+        ${
+          analysis.summary.intentAndBackground
+            ? `
+              <button type="button" class="ov-inline-toggle" data-action="toggle-ov-expand" data-ov-key="intent-bg">
+                <span>${isBgOpen ? '▾ 背景・設計意図を閉じる' : '▸ 背景・設計意図を表示'}</span>
+              </button>
+              ${
+                isBgOpen
+                  ? `<div class="ov-inline-drawer"><div class="md-prose muted">${renderRichAiProseHtml(analysis.summary.intentAndBackground)}</div></div>`
+                  : ''
+              }
+            `
+            : ''
+        }
+      </div>
+    </section>
+  `
+
+  const notionSectionHtml =
+    analysis.notionTickets.length > 0
+      ? `
+        <section class="ov-section">
+          <div class="ov-section-head">
+            <h3 class="ov-section-title">
+              <span>関連 Notion チケット</span>
+              <span class="pill accent">${analysis.notionTickets.length}件</span>
+            </h3>
+          </div>
+          ${
+            analysis.overallVerdict.ticketAlignment
+              ? `<div class="ov-inline-drawer"><div class="md-prose">${renderRichAiProseHtml(analysis.overallVerdict.ticketAlignment)}</div></div>`
+              : ''
+          }
+          ${analysis.notionTickets
+            .map((t) => {
+              const criteriaHtml =
+                t.acceptanceCriteria.length > 0
+                  ? `<ul class="md-list">${t.acceptanceCriteria.map((c) => `<li>${esc(c)}</li>`).join('')}</ul>`
+                  : ''
+              return `
+                <div class="ov-ticket-item">
+                  <div class="pr-card-top">
+                    <div class="badges-row">
+                      <span class="pill ${t.status === 'fetched' ? 'success' : 'warning'}">${t.status === 'fetched' ? 'Notion取得済' : '未取得'}</span>
+                      <strong>${esc(t.title)}</strong>
+                    </div>
+                    <a href="#" role="link" tabindex="0" class="ext-link" data-external-url="${esc(t.url)}">Notion で開く ↗</a>
+                  </div>
+                  ${t.summary ? `<div class="md-prose muted">${renderSafeMarkdownHtml(t.summary)}</div>` : ''}
+                  ${criteriaHtml ? `<div class="md-prose muted">${criteriaHtml}</div>` : ''}
+                </div>
+              `
+            })
+            .join('')}
+        </section>
+      `
+      : ''
+
+  const isLowFilesOpen = state.expandedOverviewKeys.has('low-risk-files')
+  const filesSectionHtml =
+    allExplains.length > 0
+      ? `
+        <section class="ov-section">
+          <div class="ov-section-head">
+            <h3 class="ov-section-title">
+              <span>ファイルの変更要点</span>
+              <span class="pill neutral">${allExplains.length} files</span>
+            </h3>
+          </div>
+          <div class="ov-files-table">
+            ${primaryTableFiles
+              .map((fe) => renderFileTableRowHtml(fe, detail.files, state.loadingPatchFile))
+              .join('')}
+            ${
+              collapsedLowFiles.length > 0
+                ? `
+                  <div class="ov-file-row-wrap">
+                    <div class="ov-file-row" data-action="toggle-ov-expand" data-ov-key="low-risk-files">
+                      <span class="ft-chevron">${isLowFilesOpen ? '▾' : '▸'}</span>
+                      <span class="pr-repo-num" style="font-weight:600">
+                        ${isLowFilesOpen ? '低リスク・定型変更のファイルを隠す' : `低リスク・定型変更のファイルを表示 (${collapsedLowFiles.length} files)`}
+                      </span>
+                    </div>
                   </div>
                   ${
-                    matchedFile
-                      ? `<button type="button" class="ov-file-jump" data-action="jump-diff-file" data-file="${esc(matchedFile.filename)}" title="差分で開く">${renderFileTypeIconSvg(matchedFile.filename)}<span>${esc(f.file)}</span></button>`
-                      : f.file
-                        ? `<code class="md-code">${esc(f.file)}</code>`
-                        : ''
+                    isLowFilesOpen
+                      ? collapsedLowFiles
+                          .map((fe) =>
+                            renderFileTableRowHtml(fe, detail.files, state.loadingPatchFile)
+                          )
+                          .join('')
+                      : ''
                   }
-                </div>
-                <div class="md-prose">${renderSafeMarkdownHtml(f.detail)}</div>
-              </div>
-            `
-          })
-          .join('')
-
-        const ticketsHtml = analysis.notionTickets
-          .map((t) => {
-            const criteriaHtml =
-              t.acceptanceCriteria.length > 0
-                ? `<div class="md-prose muted"><ul class="md-list">${t.acceptanceCriteria.map((c) => `<li>${esc(c)}</li>`).join('')}</ul></div>`
+                `
                 : ''
-            return `
-              <div class="ov-ticket-item">
-                <div class="pr-card-top">
-                  <div class="badges-row">
-                    <span class="pill ${t.status === 'fetched' ? 'success' : 'warning'}">${t.status === 'fetched' ? 'Notion取得済' : '未取得'}</span>
-                    <strong>${esc(t.title)}</strong>
-                  </div>
-                  <a href="#" role="link" tabindex="0" class="ext-link" data-external-url="${esc(t.url)}">Notion で開く ↗</a>
-                </div>
-                ${t.summary ? `<div class="md-prose">${renderSafeMarkdownHtml(t.summary)}</div>` : ''}
-                ${criteriaHtml}
-              </div>
-            `
-          })
-          .join('')
+            }
+          </div>
+        </section>
+      `
+      : ''
 
-        const filesExplainHtml = analysis.summary.fileExplanations
-          .map((fe) => {
-            const risk = riskBadgePresentation(fe.riskLevel)
-            const matchedFile = resolveChangedFileByAiPath(detail.files, fe.path)
-            const displayPath = matchedFile?.filename ?? fe.path
-            const dir = dirNameOf(displayPath)
-            const base = baseNameOf(displayPath)
-            return `
-              <div class="ov-file-item">
-                <div class="pr-card-top">
-                  <span class="ov-file-path-wrap" title="${esc(displayPath)}">
-                    ${renderFileTypeIconSvg(displayPath)}
-                    <span class="ov-file-base">${esc(base)}</span>
-                    ${dir ? `<span class="ov-file-dir">${esc(dir)}</span>` : ''}
-                  </span>
-                  <div class="badges-row">
-                    <span class="pill ${risk.tone}">${esc(risk.label)}</span>
-                    ${
-                      matchedFile
-                        ? `<button type="button" class="btn xs" data-action="jump-diff-file" data-file="${esc(matchedFile.filename)}">差分 →</button>`
-                        : ''
-                    }
-                  </div>
-                </div>
-                <div class="ov-file-summary">${esc(fe.changeSummary)}</div>
+  const isInfoOpen = state.expandedOverviewKeys.has('info-findings')
+  const isPrBodyOpen = state.expandedOverviewKeys.has('pr-body')
+
+  return `
+    <div class="ov-container">
+      <section class="ov-cockpit ${vb.tone}">
+        <div class="ov-cockpit-top">
+          <span class="ov-verdict-badge ${vb.tone}">${esc(vb.label)}</span>
+          <div class="badges-row">
+            <button type="button" class="btn xs primary" data-action="jump-write-review">レビューを書く →</button>
+            <button type="button" class="btn xs" data-action="switch-detail-tab" data-dtab="diff">全差分を見る</button>
+          </div>
+        </div>
+
+        <h3 class="ov-verdict-headline">${esc(analysis.overallVerdict.headline)}</h3>
+
+        <div class="ov-kpi-bar">
+          <div class="ov-kpi-chips">
+            ${
+              mustLookFindings.length > 0
+                ? `<span class="ov-kpi-chip ${hasCritical ? 'danger' : 'warning'}">▲ 見るべき指摘 ${mustLookFindings.length}件</span>`
+                : `<span class="ov-kpi-chip success">✓ 要修正の指摘なし</span>`
+            }
+            ${
+              infoFindings.length > 0
+                ? `<span class="ov-kpi-chip">参考メモ ${infoFindings.length}件</span>`
+                : ''
+            }
+            ${
+              highMedFiles.length > 0
+                ? `<span class="ov-kpi-chip">注目ファイル ${highMedFiles.length}件</span>`
+                : ''
+            }
+          </div>
+          <span class="ov-verdict-meta">
+            <span>Gemini × ${esc(analystName)}</span>
+            ${shortSha ? `<span>· ${esc(shortSha)}</span>` : ''}
+            ${analyzedAgo ? `<span>· ${esc(analyzedAgo)}</span>` : ''}
+          </span>
+        </div>
+
+        ${keyPointsHtml}
+        ${mustLookIndexHtml}
+        ${rationaleToggleHtml}
+      </section>
+
+      ${mustLookSectionHtml}
+      ${summarySectionHtml}
+      ${notionSectionHtml}
+      ${filesSectionHtml}
+
+      <section class="ov-tier3-stack">
+        ${
+          infoFindings.length > 0
+            ? `
+              <div>
+                <button type="button" class="ov-disclosure-bar" data-action="toggle-ov-expand" data-ov-key="info-findings">
+                  <span>${isInfoOpen ? '▾' : '▸'} 参考メモ・軽微な確認事項 (${infoFindings.length}件)</span>
+                  <span class="ov-disclosure-preview">${esc(infoFindings.map((f) => f.title).join(' / '))}</span>
+                </button>
                 ${
-                  fe.technicalDetail
-                    ? `<div class="md-prose muted">${renderSafeMarkdownHtml(fe.technicalDetail)}</div>`
+                  isInfoOpen
+                    ? `<div class="ov-disclosure-body">
+                        ${infoFindings
+                          .map((f, idx) =>
+                            renderFindingCardHtml({
+                              finding: f,
+                              indexKey: `info-${idx}`,
+                              files: detail.files,
+                              loadingPatchFile: state.loadingPatchFile
+                            })
+                          )
+                          .join('')}
+                      </div>`
                     : ''
                 }
               </div>
             `
-          })
-          .join('')
+            : ''
+        }
 
-        return `
-          <section class="ov-verdict-hero ${vb.tone}">
-            <div class="ov-verdict-top">
-              <span class="ov-verdict-badge ${vb.tone}">${esc(vb.label)}</span>
-              <span class="ov-verdict-meta">
-                <span>Gemini × ${esc(analystName)}</span>
-                ${shortSha ? `<span>· ${esc(shortSha)}</span>` : ''}
-                ${analyzedAgo ? `<span>· ${esc(analyzedAgo)}</span>` : ''}
-              </span>
-            </div>
-            <h3 class="ov-verdict-headline">${esc(analysis.overallVerdict.headline)}</h3>
-            ${
-              analysis.overallVerdict.rationale
-                ? `<div class="ov-verdict-rationale"><div class="md-prose">${renderSafeMarkdownHtml(analysis.overallVerdict.rationale)}</div></div>`
-                : ''
-            }
-          </section>
-
+        <div>
+          <button type="button" class="ov-disclosure-bar" data-action="toggle-ov-expand" data-ov-key="pr-body">
+            <span>${isPrBodyOpen ? '▾' : '▸'} PR 本文 (Description)</span>
+            <span class="ov-disclosure-preview">${esc(buildPlainTextPreview(detail.body))}</span>
+          </button>
           ${
-            findingsHtml
-              ? `<section class="ov-card">
-                  <div class="ov-card-header">
-                    <h3 class="ov-card-title">AI 検出指摘事項</h3>
-                    <span class="pill warning">${analysis.overallVerdict.findings.length}件</span>
-                  </div>
-                  <div class="ov-finding-list">${findingsHtml}</div>
-                </section>`
+            isPrBodyOpen
+              ? `<div class="ov-disclosure-body">
+                  ${renderedBody ? `<div class="md-prose">${renderedBody}</div>` : '<div class="pr-repo-num">(本文なし)</div>'}
+                </div>`
               : ''
           }
-
-          <section class="ov-card">
-            <div class="ov-card-header">
-              <h3 class="ov-card-title">変更の要約・ウォークスルー</h3>
-            </div>
-            <div class="ov-lead md-prose">${renderSafeMarkdownHtml(analysis.summary.overview)}</div>
-            ${
-              analysis.summary.intentAndBackground
-                ? `<div class="ov-subpanel">
-                    <div class="ov-eyebrow">背景・意図</div>
-                    <div class="md-prose">${renderSafeMarkdownHtml(analysis.summary.intentAndBackground)}</div>
-                  </div>`
-                : ''
-            }
-            ${
-              analysis.summary.walkthrough.length > 0
-                ? `<div>
-                    <div class="ov-eyebrow">変更の流れ</div>
-                    <ol class="ov-steps">
-                      ${analysis.summary.walkthrough
-                        .map(
-                          (s, i) => `
-                        <li class="ov-step">
-                          <span class="ov-step-num">${i + 1}</span>
-                          <div class="ov-step-body md-prose">${renderSafeMarkdownHtml(s)}</div>
-                        </li>
-                      `
-                        )
-                        .join('')}
-                    </ol>
-                  </div>`
-                : ''
-            }
-          </section>
-
-          ${
-            ticketsHtml || analysis.overallVerdict.ticketAlignment
-              ? `<section class="ov-card">
-                  <div class="ov-card-header">
-                    <h3 class="ov-card-title">Notion チケット整合性</h3>
-                    ${analysis.notionTickets.length > 0 ? `<span class="pill neutral">${analysis.notionTickets.length}件</span>` : ''}
-                  </div>
-                  ${
-                    analysis.overallVerdict.ticketAlignment
-                      ? `<div class="ov-subpanel">
-                          <div class="ov-eyebrow">仕様との整合性判定</div>
-                          <div class="md-prose">${renderSafeMarkdownHtml(analysis.overallVerdict.ticketAlignment)}</div>
-                        </div>`
-                      : ''
-                  }
-                  ${ticketsHtml ? `<div class="ov-ticket-list">${ticketsHtml}</div>` : ''}
-                </section>`
-              : ''
-          }
-
-          ${
-            filesExplainHtml
-              ? `<section class="ov-card">
-                  <div class="ov-card-header">
-                    <h3 class="ov-card-title">ファイル別の変更解説</h3>
-                    <span class="pill neutral">${analysis.summary.fileExplanations.length} files</span>
-                  </div>
-                  <div class="ov-file-list">${filesExplainHtml}</div>
-                </section>`
-              : ''
-          }
-        `
-      })()
-    : `<div class="callout-box accent">
-        <strong>AI 自動チェック未実行</strong>
-        <div>右上の「AI チェック実行」を押すと、Gemini ドライバーと Claude（Notion MCP 連携）が関連チケットとコード差分を分析し、要約・コード解説・承認可否判定を表示します。</div>
-      </div>`
-
-  const renderedBody = renderSafeMarkdownHtml(detail.body)
-
-  return `
-    ${aiBlock}
-    <section class="ov-card">
-      <div class="ov-card-header">
-        <h3 class="ov-card-title">PR 本文 (Description)</h3>
-      </div>
-      ${renderedBody ? `<div class="md-prose">${renderedBody}</div>` : '<div class="pr-repo-num">(本文なし)</div>'}
-    </section>
+        </div>
+      </section>
+    </div>
   `
 }
 
@@ -1788,6 +2158,7 @@ function render(): void {
         }
       </div>
       <div class="topbar-right">
+        <button type="button" class="btn xs ghost" data-action="cycle-font-scale" title="文字サイズを切り替え">${esc(fontScaleButtonLabel(currentEffectiveFontScale()))}</button>
         ${snap.unreadTotal > 0 ? `<button type="button" class="btn xs ghost" data-action="mark-all-read">未読クリア</button>` : ''}
         <button type="button" class="btn xs" data-action="refresh" ${state.busy || snap.isSyncing ? 'disabled' : ''}>
           ${snap.isSyncing ? '同期中...' : '同期'}
@@ -1901,6 +2272,47 @@ function wireDomEvents(): void {
       case 'mark-all-read':
         void handleMarkAllRead()
         break
+      case 'cycle-font-scale': {
+        const cur = currentEffectiveFontScale()
+        const next: FontScale =
+          cur === 'standard' ? 'large' : cur === 'large' ? 'xlarge' : 'standard'
+        state.prefs.fontScale = next
+        applyFontScaleToDocument()
+        void savePrefs()
+        render()
+        break
+      }
+      case 'toggle-ov-expand': {
+        const ovKey = btn.dataset.ovKey
+        if (ovKey) {
+          if (state.expandedOverviewKeys.has(ovKey)) {
+            state.expandedOverviewKeys.delete(ovKey)
+          } else {
+            state.expandedOverviewKeys.add(ovKey)
+          }
+          render()
+        }
+        break
+      }
+      case 'scroll-to-finding': {
+        const targetId = btn.dataset.targetId
+        if (targetId) {
+          const el = document.getElementById(targetId)
+          el?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+        }
+        break
+      }
+      case 'jump-write-review': {
+        state.detailTab = 'review'
+        if (state.analysis && !state.reviewDraft.trim()) {
+          if (!state.detail?.summary.roles.isAuthor) {
+            state.reviewEvent = state.analysis.overallVerdict.suggestedReviewEvent
+          }
+          state.reviewDraft = state.analysis.overallVerdict.suggestedReviewBody
+        }
+        render()
+        break
+      }
       case 'switch-tab': {
         const tab = btn.dataset.tab as LeftTab
         if (tab) {
@@ -2206,12 +2618,49 @@ function wireDomEvents(): void {
   })
 }
 
+function parseInitialPrKeyFromDocumentText(rawText: string): {
+  prKey: string | null
+  tab?: DetailTab
+} {
+  const trimmed = rawText.trim()
+  if (!trimmed) return { prKey: null }
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      const prKey = typeof parsed?.prKey === 'string' ? parsed.prKey.trim() : null
+      const tab =
+        parsed?.tab === 'overview' ||
+        parsed?.tab === 'diff' ||
+        parsed?.tab === 'comments' ||
+        parsed?.tab === 'review'
+          ? (parsed.tab as DetailTab)
+          : undefined
+      return { prKey, ...(tab ? { tab } : {}) }
+    } catch {
+      return { prKey: null }
+    }
+  }
+  if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+$/.test(trimmed)) {
+    return { prKey: trimmed }
+  }
+  return { prKey: null }
+}
+
 async function boot(): Promise<void> {
+  let docInitial: { prKey: string | null; tab?: DetailTab } = { prKey: null }
   if (orca.document) {
-    void orca.document.get().catch(() => undefined)
+    try {
+      const doc = await orca.document.get()
+      if (doc.content.kind === 'text') {
+        docInitial = parseInitialPrKeyFromDocumentText(doc.content.text)
+      }
+    } catch {
+      // パネル表示時は無視
+    }
   }
 
   await loadPrefs()
+  applyFontScaleToDocument()
   wireDomEvents()
 
   orca.on('theme', () => {
@@ -2247,6 +2696,12 @@ async function boot(): Promise<void> {
     const { snapshot } = await orca.plugin.request('dashboard.getState')
     applySnapshot(snapshot)
     render()
+    if (docInitial.prKey) {
+      void openPrDetail(docInitial.prKey, {
+        ...(docInitial.tab ? { tab: docInitial.tab } : {}),
+        broadcast: false
+      })
+    }
   } catch (err) {
     state.loading = false
     state.banner = {

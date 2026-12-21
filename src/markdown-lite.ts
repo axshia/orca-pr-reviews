@@ -1,3 +1,10 @@
+import {
+  detectSyntaxLanguage,
+  highlightCodeBlockHtml,
+  renderHighlightedInlineCodeHtml,
+  type SyntaxLanguage
+} from './syntax-highlight'
+
 function escHtml(raw: string): string {
   return raw.replace(
     /[&<>"']/g,
@@ -12,12 +19,22 @@ function escHtml(raw: string): string {
   )
 }
 
+function unescHtml(escaped: string): string {
+  return escaped
+    .replace(/&#39;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&gt;/g, '>')
+    .replace(/&lt;/g, '<')
+    .replace(/&amp;/g, '&')
+}
+
 /**
- * XSS 安全性を保った軽量 Markdown -> HTML 変換。
- * GitHub PR テンプレートに含まれる HTML コメントを除去したうえで、全テキストをエスケープしてから構造化する。
+ * XSS 安全性を保った軽量 Markdown -> HTML 変換（コードブロック＆インラインコードの言語別シンタックスハイライト対応）。
  */
-export function renderSafeMarkdownHtml(markdown: string): string {
-  // NUL 文字は内部トークン区切りと衝突させないため事前に除去する
+export function renderSafeMarkdownHtml(
+  markdown: string,
+  hintLang: SyntaxLanguage = 'plain'
+): string {
   const rawInput = (markdown || '').replace(/\u0000/g, '').replace(/\r\n/g, '\n')
   if (!rawInput.trim()) return ''
 
@@ -27,6 +44,7 @@ export function renderSafeMarkdownHtml(markdown: string): string {
   const lines = cleaned.split('\n')
   const html: string[] = []
   let fenceMarker: '```' | '~~~' | null = null
+  let fenceLang: SyntaxLanguage = hintLang
   let codeLines: string[] = []
   let listType: 'ul' | 'ol' | null = null
   let quoteLines: string[] = []
@@ -41,25 +59,29 @@ export function renderSafeMarkdownHtml(markdown: string): string {
   const closeQuote = () => {
     if (quoteLines.length > 0) {
       html.push(
-        `<blockquote class="md-quote">${quoteLines.map((q) => formatInlineMarkdown(q)).join('<br />')}</blockquote>`
+        `<blockquote class="md-quote">${quoteLines.map((q) => formatInlineMarkdown(q, hintLang)).join('<br />')}</blockquote>`
       )
       quoteLines = []
     }
   }
 
   for (const rawLine of lines) {
-    const fenceMatch = rawLine.match(/^\s*(```|~~~)/)
+    const fenceMatch = rawLine.match(/^\s*(```|~~~)\s*([A-Za-z0-9_+-]*)/)
     if (fenceMatch) {
       const marker = fenceMatch[1] as '```' | '~~~'
       if (!fenceMarker) {
         closeList()
         closeQuote()
         fenceMarker = marker
+        const spec = (fenceMatch[2] || '').trim()
+        fenceLang = spec ? detectSyntaxLanguage(spec) : hintLang
         codeLines = []
         continue
       }
-      if (fenceMarker === marker) {
-        html.push(`<pre class="md-pre"><code>${escHtml(codeLines.join('\n'))}</code></pre>`)
+      if (fenceMarker === marker && !fenceMatch[2]) {
+        html.push(
+          `<pre class="md-pre lang-${fenceLang}"><code>${highlightCodeBlockHtml(codeLines.join('\n'), fenceLang)}</code></pre>`
+        )
         fenceMarker = null
         codeLines = []
         continue
@@ -90,7 +112,9 @@ export function renderSafeMarkdownHtml(markdown: string): string {
       closeList()
       closeQuote()
       const level = Math.min(4, headingMatch[1].length + 1)
-      html.push(`<h${level} class="md-h md-h${level}">${formatInlineMarkdown(headingMatch[2])}</h${level}>`)
+      html.push(
+        `<h${level} class="md-h md-h${level}">${formatInlineMarkdown(headingMatch[2], hintLang)}</h${level}>`
+      )
       continue
     }
 
@@ -114,10 +138,10 @@ export function renderSafeMarkdownHtml(markdown: string): string {
       if (taskMatch) {
         const checked = taskMatch[1].toLowerCase() === 'x'
         html.push(
-          `<li class="md-task-item"><span class="md-checkbox ${checked ? 'checked' : ''}">${checked ? '✓' : ''}</span><span>${formatInlineMarkdown(taskMatch[2])}</span></li>`
+          `<li class="md-task-item"><span class="md-checkbox ${checked ? 'checked' : ''}">${checked ? '✓' : ''}</span><span>${formatInlineMarkdown(taskMatch[2], hintLang)}</span></li>`
         )
       } else {
-        html.push(`<li>${formatInlineMarkdown(itemBody)}</li>`)
+        html.push(`<li>${formatInlineMarkdown(itemBody, hintLang)}</li>`)
       }
       continue
     }
@@ -129,18 +153,20 @@ export function renderSafeMarkdownHtml(markdown: string): string {
         listType = 'ol'
         html.push('<ol class="md-list">')
       }
-      html.push(`<li>${formatInlineMarkdown(olMatch[1])}</li>`)
+      html.push(`<li>${formatInlineMarkdown(olMatch[1], hintLang)}</li>`)
       continue
     }
 
     closeList()
-    html.push(`<p class="md-p">${formatInlineMarkdown(line)}</p>`)
+    html.push(`<p class="md-p">${formatInlineMarkdown(line, hintLang)}</p>`)
   }
 
   closeList()
   closeQuote()
   if (fenceMarker && codeLines.length > 0) {
-    html.push(`<pre class="md-pre"><code>${escHtml(codeLines.join('\n'))}</code></pre>`)
+    html.push(
+      `<pre class="md-pre lang-${fenceLang}"><code>${highlightCodeBlockHtml(codeLines.join('\n'), fenceLang)}</code></pre>`
+    )
   }
 
   return html.join('')
@@ -197,7 +223,6 @@ function stripHtmlCommentsLinear(text: string): string {
     out += text.slice(cursor, start)
     const end = text.indexOf('-->', start + 4)
     if (end === -1) {
-      // 閉じられていない場合は残りをそのまま残す（後段で escHtml される）
       out += text.slice(start)
       break
     }
@@ -206,7 +231,7 @@ function stripHtmlCommentsLinear(text: string): string {
   return out
 }
 
-function formatInlineMarkdown(raw: string): string {
+function formatInlineMarkdown(raw: string, hintLang: SyntaxLanguage): string {
   let safe = escHtml(raw)
 
   const tokens: string[] = []
@@ -216,12 +241,11 @@ function formatInlineMarkdown(raw: string): string {
     return `\u0000TOK_${idx}\u0000`
   }
 
-  // インラインコード `...` を退避
-  safe = safe.replace(/`([^`]+)`/g, (_, codeText: string) =>
-    stash(`<code class="md-code">${codeText}</code>`)
+  // インラインコード `...` を言語別カラーリング HTML に変換して退避
+  safe = safe.replace(/`([^`]+)`/g, (_, escapedCodeText: string) =>
+    stash(renderHighlightedInlineCodeHtml(unescHtml(escapedCodeText), hintLang))
   )
 
-  // Markdown リンク [label](https://...) — URL 内に退避トークンやエスケープクォートが含まれる不正形は除外
   safe = safe.replace(
     /\[([^\][\n]+)\]\((https?:\/\/(?:(?!&(?:quot|#39|lt|gt);)[^\s)\u0000])+)\)/g,
     (_, label: string, url: string) =>
@@ -230,7 +254,6 @@ function formatInlineMarkdown(raw: string): string {
       )
   )
 
-  // 裸の URL https://... — 直後の > " ' 等のエスケープ実体参照を巻き込まないよう境界で止める
   safe = safe.replace(
     /https?:\/\/(?:(?!&(?:quot|#39|lt|gt);)[^\s<)\u0000])+/g,
     (url: string) => {
@@ -244,10 +267,8 @@ function formatInlineMarkdown(raw: string): string {
     }
   )
 
-  // 太字 **...**
   safe = safe.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
 
-  // ネストされた退避トークン（リンクラベル内の `code` など）も含めて複数パスで復元
   for (let pass = 0; pass < 4 && safe.includes('\u0000TOK_'); pass++) {
     safe = safe.replace(/\u0000TOK_(\d+)\u0000/g, (_, idxStr: string) => {
       return tokens[Number(idxStr)] || ''

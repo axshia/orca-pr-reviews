@@ -2,7 +2,9 @@ import type {
   AiJobState,
   AiPrAnalysisResult,
   DashboardSnapshot,
+  PendingReviewCommentItem,
   PrDetailData,
+  RepoCollaboratorEntry,
   RepoReviewerPreset
 } from './types'
 
@@ -16,6 +18,15 @@ declare module 'orca' {
     'avatars.get': {
       input: { logins: string[] }
       output: { avatars: Record<string, string> }
+    }
+    'repo.getReviewerDirectory': {
+      input: { repo: string; forceRefresh?: boolean }
+      output: {
+        repo: string
+        users: RepoCollaboratorEntry[]
+        fetchedAt: number
+        source: 'assignableUsers' | 'participantsFallback'
+      }
     }
     'pr.refresh': {
       output: { snapshot: DashboardSnapshot }
@@ -37,7 +48,10 @@ declare module 'orca' {
       }
     }
     'pr.selectInViews': {
-      input: { prKey: string }
+      input: {
+        prKey: string
+        reveal?: { file: string; side?: 'LEFT' | 'RIGHT'; line?: number }
+      }
       output: { ok: true }
     }
     'pr.assignSelf': {
@@ -52,13 +66,53 @@ declare module 'orca' {
         detail: PrDetailData | null
       }
     }
+    'pr.updateReviewRequests': {
+      input: { prKey: string; add: string[]; remove: string[] }
+      output: {
+        added: string[]
+        removed: string[]
+        snapshot: DashboardSnapshot
+        detail: PrDetailData | null
+      }
+    }
     'pr.submitReview': {
       input: {
         prKey: string
+        clientRequestId?: string
         event: 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT'
         body: string
+        expectedHeadOid?: string
+        inlineComments?: {
+          path: string
+          line: number
+          side: 'LEFT' | 'RIGHT'
+          body: string
+          headOid?: string
+          codePreview?: string
+        }[]
+        generalStackBodies?: string[]
       }
-      output: { detail: PrDetailData; snapshot: DashboardSnapshot }
+      output: {
+        submitted: boolean
+        headMoved?: { currentHeadOid: string; reason: string }
+        refreshWarning?: string
+        detail: PrDetailData | null
+        snapshot: DashboardSnapshot | null
+      }
+    }
+    'stack.getAll': {
+      output: {
+        stacksByPr: Record<string, PendingReviewCommentItem[]>
+        reviewDraftsByPr: Record<string, string>
+      }
+    }
+    'stack.setForPr': {
+      input: {
+        prKey: string
+        items?: PendingReviewCommentItem[]
+        reviewDraft?: string
+      }
+      output: { ok: true }
     }
     'pr.postComment': {
       input: { prKey: string; body: string }
@@ -70,6 +124,14 @@ declare module 'orca' {
         threadId: string
         body: string
         resolveThread?: boolean
+      }
+      output: { detail: PrDetailData; snapshot: DashboardSnapshot }
+    }
+    'pr.setThreadResolved': {
+      input: {
+        prKey: string
+        threadId: string
+        resolved: boolean
       }
       output: { detail: PrDetailData; snapshot: DashboardSnapshot }
     }
@@ -93,11 +155,19 @@ declare module 'orca' {
 
   interface PluginPanelEvents {
     'dashboard.updated': { snapshot: DashboardSnapshot }
-    'ui.prSelected': { prKey: string }
+    'ui.prSelected': {
+      prKey: string
+      reveal?: { file: string; side?: 'LEFT' | 'RIGHT'; line?: number }
+    }
     'ai.jobUpdated': {
       job: AiJobState
       analysis: AiPrAnalysisResult | null
       snapshot: DashboardSnapshot
+    }
+    'stack.updated': {
+      prKey: string
+      items: PendingReviewCommentItem[]
+      reviewDraft: string
     }
   }
 }

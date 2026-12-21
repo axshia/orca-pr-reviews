@@ -2,7 +2,7 @@
 // Node Worker 側で GitHub アバターを取得してコンパクトな data URI としてキャッシュし、専用 RPC でオンデマンド配信する。
 
 const MAX_AVATAR_BYTES = 40 * 1024
-const MAX_CACHED_AVATARS = 160
+const MAX_CACHED_AVATARS = 320
 const FETCH_TIMEOUT_MS = 5_000
 const POSITIVE_TTL_MS = 7 * 24 * 3600 * 1000
 const NEGATIVE_TTL_MS = 30 * 60 * 1000
@@ -79,8 +79,8 @@ export async function resolveAvatarDataUris(params: {
     missing.push({ loginLower, url })
   }
 
-  const batch = missing.slice(0, 16)
-  const concurrency = 4
+  const batch = missing.slice(0, 32)
+  const concurrency = 6
   let cursor = 0
 
   async function workerLoop(): Promise<void> {

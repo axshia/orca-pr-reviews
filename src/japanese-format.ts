@@ -40,6 +40,30 @@ export function truncateForOrca(text: string, maxBytes = ORCA_SAFE_TEXT_BYTES): 
   return text.slice(0, low) + suffix
 }
 
+function truncateSingleLineForOrca(line: string, maxBytes: number): string {
+  if (!line || utf8ByteLength(line) <= maxBytes) return line
+  // 改行を含めると Unified Diff の行数がずれるため、必ず同一行内で省略記号を付ける
+  const suffix = ' …(行長上限のため省略)'
+  const budget = Math.max(64, maxBytes - utf8ByteLength(suffix))
+  let low = 0
+  let high = line.length
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2)
+    if (utf8ByteLength(line.slice(0, mid)) <= budget) {
+      low = mid
+    } else {
+      high = mid - 1
+    }
+  }
+  if (low > 0 && low < line.length) {
+    const code = line.charCodeAt(low - 1)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      low -= 1
+    }
+  }
+  return line.slice(0, low) + suffix
+}
+
 export function chunkTextByLines(text: string, maxBytes = ORCA_SAFE_TEXT_BYTES): string[] {
   if (!text) return []
   if (utf8ByteLength(text) <= maxBytes) return [text]
@@ -51,7 +75,9 @@ export function chunkTextByLines(text: string, maxBytes = ORCA_SAFE_TEXT_BYTES):
 
   for (const line of lines) {
     const safeLine =
-      utf8ByteLength(line) > maxBytes - 128 ? truncateForOrca(line, maxBytes - 128) : line
+      utf8ByteLength(line) > maxBytes - 128
+        ? truncateSingleLineForOrca(line, maxBytes - 128)
+        : line
     const lineBytes = utf8ByteLength(safeLine) + 1
     if (currentLines.length > 0 && currentBytes + lineBytes > maxBytes) {
       chunks.push(currentLines.join('\n'))
@@ -70,10 +96,12 @@ export function chunkTextByLines(text: string, maxBytes = ORCA_SAFE_TEXT_BYTES):
 }
 
 function isNonProseMarkdownLine(line: string): boolean {
-  // 箇条書き（記号の後に空白必須）・番号付きリスト・引用・見出し・Markdown テーブル行は構造維持のため分割しない
+  // 箇条書き・番号付きリスト・引用・見出し・テーブル行・4空白インデントコード・HTMLタグ行は構造維持のため分割しない
   return (
     /^\s*(?:[-*+]\s+|\d+\.\s+|>\s*|#{1,6}\s+)/.test(line) ||
-    /^\s*\|.*\|\s*$/.test(line)
+    /^\s*\|.*\|\s*$/.test(line) ||
+    /^(?: {4}|\t)\S/.test(line) ||
+    /^\s*<\/?[A-Za-z][A-Za-z0-9-]*(?:\s[^>]*)?>/.test(line)
   )
 }
 
@@ -121,7 +149,14 @@ export function formatJapanesePrComment(input: string): string {
     const curr = out[i]
     finalLines.push(curr.text)
     const next = out[i + 1]
-    if (curr.isProseEndedWithPeriod && next && next.text.trim() !== '') {
+    const currIsQuote = /^\s*>/.test(curr.text)
+    const nextIsQuote = Boolean(next && /^\s*>/.test(next.text))
+    // 引用ブロック直後に通常文が続く場合は lazy continuation にならないよう空行を補う
+    if (
+      (curr.isProseEndedWithPeriod || (currIsQuote && !nextIsQuote)) &&
+      next &&
+      next.text.trim() !== ''
+    ) {
       finalLines.push('')
     }
   }
@@ -132,14 +167,39 @@ export function formatJapanesePrComment(input: string): string {
     .trim()
 }
 
+export function splitJapaneseSentences(text: string): string[] {
+  if (!text.trim()) return []
+  return text
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .flatMap((line) => (line.trim() ? splitJapaneseProseLine(line.trim()) : []))
+}
+
 function splitJapaneseProseLine(line: string): string[] {
   const parts: string[] = []
   let buf = ''
   let inInlineCode = false
+  let inBold = false
+  let inHtmlTag = false
   let parenDepth = 0
 
   for (let i = 0; i < line.length; i++) {
     const ch = line[i]
+
+    // URL 内の「。」では分割しないよう URL トークンを一括消費する
+    if (
+      !inInlineCode &&
+      (line.startsWith('https://', i) || line.startsWith('http://', i))
+    ) {
+      let end = i
+      while (end < line.length && !/[\s)>\]"']/.test(line[end])) {
+        end++
+      }
+      buf += line.slice(i, end)
+      i = end - 1
+      continue
+    }
+
     buf += ch
 
     if (ch === '`') {
@@ -147,6 +207,31 @@ function splitJapaneseProseLine(line: string): string[] {
       continue
     }
     if (inInlineCode) continue
+
+    if (ch === '*' && line[i + 1] === '*') {
+      if (!inBold && line.indexOf('**', i + 2) !== -1) {
+        inBold = true
+        buf += '*'
+        i++
+        continue
+      }
+      if (inBold) {
+        inBold = false
+        buf += '*'
+        i++
+        continue
+      }
+    }
+    if (inBold) continue
+
+    if (ch === '<' && /^<\/?[A-Za-z]/.test(line.slice(i)) && line.indexOf('>', i + 1) !== -1) {
+      inHtmlTag = true
+      continue
+    }
+    if (inHtmlTag) {
+      if (ch === '>') inHtmlTag = false
+      continue
+    }
 
     if (ch === '(' || ch === '（' || ch === '「' || ch === '『' || ch === '【') {
       if (hasMatchingCloser(line, i + 1)) {

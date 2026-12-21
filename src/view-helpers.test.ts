@@ -1,4 +1,10 @@
 import { assert, describe, test } from 'orca/testing'
+import {
+  deriveApprovalDisplay,
+  enforcePerspectiveHonesty,
+  perspectiveStatusPresentation,
+  toAnalysisViewModel
+} from './analysis-normalizer'
 import { resolveAvatarDataUris } from './avatars'
 import {
   buildCompactedFileTree,
@@ -9,18 +15,27 @@ import {
 import { renderSafeMarkdownHtml } from './markdown-lite'
 import {
   autoBacktickBareCodeIdentifiers,
+  buildDefaultFindingReplyDraft,
   extractFindingDigest,
-  resolveFindingSnippet
+  parseUnifiedPatchDisplayItems,
+  resolveFindingSnippet,
+  resolveQuoteAnchor
 } from './snippet-anchor'
+import {
+  detectSyntaxLanguage,
+  highlightCodeLineHtml,
+  renderHighlightedInlineCodeHtml
+} from './syntax-highlight'
 import {
   buildCardReviewerRowModel,
   buildFallbackAvatarDataUri,
+  buildPrActivityTimeline,
   computeTabBadgeStats,
   countHiddenInboxPrs,
   filterInboxPrs
 } from './panel-helpers'
 import { computeStatusBarState, decoratePrCardsWithState } from './state-diff'
-import type { PrChangedFile, PrSummaryCard } from './types'
+import type { AiPrAnalysisResult, PrChangedFile, PrDetailData, PrSummaryCard } from './types'
 
 function buildSamplePr(overrides: Partial<PrSummaryCard>): PrSummaryCard {
   return {
@@ -280,6 +295,165 @@ describe('buildCardReviewerRowModel', () => {
       )
     })
   })
+
+  describe('自分が作成した PR で承認済み2名・未レビュー3名・コメント済み1名・Bot1名がアサインされている場合', () => {
+    test('未承認のアサイン済みレビュアーや Bot は出さず承認済みの人間2名のみを返すこと', () => {
+      const myPr = buildSamplePr({
+        authorLogin: 'axshia',
+        roles: {
+          isAuthor: true,
+          isAssigned: true,
+          isReviewRequested: false,
+          isReviewedByMe: false
+        },
+        reviewerStatuses: [
+          { login: 'pending-a', state: 'PENDING', submittedAt: null },
+          { login: 'pending-b', state: 'PENDING', submittedAt: null },
+          { login: 'commented-c', state: 'COMMENTED', submittedAt: '2026-12-21T01:00:00Z' },
+          { login: 'approved-1', state: 'APPROVED', submittedAt: '2026-12-21T01:10:00Z' },
+          { login: 'approved-2', state: 'APPROVED', submittedAt: '2026-12-21T01:20:00Z' },
+          { login: 'github-actions', state: 'APPROVED', submittedAt: '2026-12-21T01:30:00Z', isBot: true }
+        ]
+      })
+
+      const row = buildCardReviewerRowModel({
+        pr: myPr,
+        viewerLogin: 'axshia',
+        maxVisibleOthers: 10
+      })
+
+      assert.equal(row.selfEntry, null)
+      assert.deepEqual(
+        row.visibleReviewers.map((r) => r.login),
+        ['approved-1', 'approved-2']
+      )
+      assert.equal(row.overflowCount, 0)
+    })
+  })
+})
+
+describe('buildPrActivityTimeline', () => {
+  describe('承認・修正依頼・空の COMMENTED レビュー・インラインスレッド返信・全体コメント・Bot が混在する PR 詳細の場合', () => {
+    test('空ラッパーと Bot を除外して時系列統合し、参加者アイコン別の件数集計と特定メンバーへの絞り込みができること', () => {
+      const detail: PrDetailData = {
+        summary: buildSamplePr({
+          reviewerStatuses: [
+            { login: 'alice', state: 'APPROVED', submittedAt: '2026-12-21T03:00:00Z' },
+            { login: 'bob', state: 'CHANGES_REQUESTED', submittedAt: '2026-12-21T02:00:00Z' }
+          ]
+        }),
+        body: '',
+        reviews: [
+          {
+            id: 'R1',
+            databaseId: 1,
+            authorLogin: 'bob',
+            state: 'COMMENTED',
+            body: '',
+            submittedAt: '2026-12-21T01:00:00Z',
+            url: 'https://github.com/acme/app/pull/1#pullrequestreview-1'
+          },
+          {
+            id: 'R2',
+            databaseId: 2,
+            authorLogin: 'bob',
+            state: 'CHANGES_REQUESTED',
+            body: 'ロック範囲の修正をお願いします。',
+            submittedAt: '2026-12-21T02:00:00Z',
+            url: 'https://github.com/acme/app/pull/1#pullrequestreview-2'
+          },
+          {
+            id: 'R3',
+            databaseId: 3,
+            authorLogin: 'alice',
+            state: 'APPROVED',
+            body: '',
+            submittedAt: '2026-12-21T03:00:00Z',
+            url: 'https://github.com/acme/app/pull/1#pullrequestreview-3'
+          },
+          {
+            id: 'R4',
+            databaseId: 4,
+            authorLogin: 'github-actions',
+            state: 'COMMENTED',
+            body: 'CI report',
+            submittedAt: '2026-12-21T03:30:00Z',
+            url: 'https://github.com/acme/app/pull/1#pullrequestreview-4'
+          }
+        ],
+        reviewThreads: [
+          {
+            id: 'T1',
+            isResolved: false,
+            isOutdated: false,
+            path: 'app/models/report.rb',
+            line: 15,
+            originalLine: 15,
+            diffSide: 'RIGHT',
+            comments: [
+              {
+                id: 'C1',
+                databaseId: 101,
+                authorLogin: 'bob',
+                body: 'with_lock の外で参照していませんか？',
+                path: 'app/models/report.rb',
+                line: 15,
+                originalLine: 15,
+                diffHunk: '',
+                createdAt: '2026-12-21T01:00:00Z',
+                url: 'https://github.com/acme/app/pull/1#discussion_r101',
+                replyToDatabaseId: null
+              },
+              {
+                id: 'C2',
+                databaseId: 102,
+                authorLogin: 'ken',
+                body: '修正しました！',
+                path: 'app/models/report.rb',
+                line: 15,
+                originalLine: 15,
+                diffHunk: '',
+                createdAt: '2026-12-21T02:30:00Z',
+                url: 'https://github.com/acme/app/pull/1#discussion_r102',
+                replyToDatabaseId: 101
+              }
+            ]
+          }
+        ],
+        issueComments: [
+          {
+            id: 'IC1',
+            databaseId: 201,
+            authorLogin: 'alice',
+            body: '動作確認も完了しました。',
+            createdAt: '2026-12-21T02:50:00Z',
+            url: 'https://github.com/acme/app/pull/1#issuecomment-201'
+          }
+        ],
+        files: [],
+        fetchedAt: 1000
+      }
+
+      const allTl = buildPrActivityTimeline(detail, { sortOrder: 'asc' })
+      // 空の R1 と Bot の R4 が除外され、C1 -> R2 -> C2 -> IC1 -> R3 の 5 件になること
+      assert.equal(allTl.totalCount, 5)
+      assert.deepEqual(
+        allTl.items.map((i) => i.id),
+        ['tc:C1', 'rev:R2', 'tc:C2', 'ic:IC1', 'rev:R3']
+      )
+      assert.deepEqual(
+        allTl.participants.map((p) => `${p.login}:${p.eventCount}`),
+        ['bob:2', 'alice:2', 'ken:1']
+      )
+
+      const bobOnly = buildPrActivityTimeline(detail, { authorFilter: 'BOB', sortOrder: 'asc' })
+      assert.equal(bobOnly.activeAuthorFilter, 'bob')
+      assert.deepEqual(
+        bobOnly.items.map((i) => i.id),
+        ['tc:C1', 'rev:R2']
+      )
+    })
+  })
 })
 
 describe('buildCompactedFileTree / detectFileIconKind', () => {
@@ -371,7 +545,7 @@ describe('renderSafeMarkdownHtml / computeStatusBarState', () => {
       assert.ok(html.includes('<h3 class="md-h md-h3">変更概要</h3>'))
       assert.ok(
         html.includes(
-          'data-external-url="https://www.notion.so/acme/Spec-123"><code class="md-code">UserPolicy#allow?</code></a>'
+          'data-external-url="https://www.notion.so/acme/Spec-123"><code class="md-code lang-ruby"><span class="tok-typ">UserPolicy</span>#<span class="tok-fn">allow?</span></code></a>'
         )
       )
       assert.ok(html.includes('data-external-url="https://example.com/docs"'))
@@ -479,6 +653,329 @@ describe('resolveFindingSnippet / extractFindingDigest / autoBacktickBareCodeIde
       assert.ok(autoCoded.includes('`AllRows#report_publication_event_ids`'))
       assert.ok(autoCoded.includes('`scope.common_reports.select(:id)`'))
       assert.ok(autoCoded.includes('`if: :event_type_unpublish?`'))
+    })
+  })
+})
+
+describe('detectSyntaxLanguage / highlightCodeLineHtml / renderHighlightedInlineCodeHtml', () => {
+  describe('複数言語の差分コード行・XSS 文字列・インラインコードを渡した場合', () => {
+    test('言語別にトークンを色分けしつつ HTML タグを確実にエスケープすること', () => {
+      assert.equal(detectSyntaxLanguage('app/models/user.rb'), 'ruby')
+      assert.equal(detectSyntaxLanguage('src/view.tsx'), 'tsx')
+      assert.equal(detectSyntaxLanguage('infra/main.tf'), 'hcl')
+      assert.equal(detectSyntaxLanguage('config/settings.yml'), 'yaml')
+      assert.equal(detectSyntaxLanguage('db/query.sql'), 'sql')
+
+      const rubyHtml = highlightCodeLineHtml(
+        'validates :reason, presence: true # 必須チェック',
+        'ruby'
+      )
+      assert.ok(rubyHtml.includes('<span class="tok-kw">validates</span>'))
+      assert.ok(rubyHtml.includes('<span class="tok-sym">:reason</span>'))
+      assert.ok(rubyHtml.includes('<span class="tok-lit">true</span>'))
+      assert.ok(rubyHtml.includes('<span class="tok-cmt"># 必須チェック</span>'))
+
+      const tsxHtml = highlightCodeLineHtml(
+        'const el = <ReviewerBadge count={3} />;',
+        'tsx'
+      )
+      assert.ok(tsxHtml.includes('<span class="tok-kw">const</span>'))
+      assert.ok(tsxHtml.includes('<span class="tok-tag">ReviewerBadge</span>'))
+      assert.ok(tsxHtml.includes('<span class="tok-num">3</span>'))
+
+      const xssHtml = highlightCodeLineHtml('const s = "<script>alert(1)</script>";', 'ts')
+      assert.ok(!xssHtml.includes('<script>'))
+      assert.ok(xssHtml.includes('&lt;script&gt;alert(1)&lt;/script&gt;'))
+
+      const pathInline = renderHighlightedInlineCodeHtml('application/db/schema.rb:L42')
+      assert.ok(pathInline.includes('class="md-code lang-ruby"'))
+      assert.ok(pathInline.includes('<span class="tok-cmt">application/db/</span>'))
+      assert.ok(pathInline.includes('<span class="tok-kw">schema.rb</span>'))
+      assert.ok(pathInline.includes('<span class="tok-lit">:L42</span>'))
+
+      const sqlInline = renderHighlightedInlineCodeHtml('SELECT id FROM users WHERE active = 1')
+      assert.ok(sqlInline.includes('class="md-code lang-sql"'))
+      assert.ok(sqlInline.includes('<span class="tok-kw">SELECT</span>'))
+    })
+  })
+})
+
+describe('parseUnifiedPatchDisplayItems / resolveQuoteAnchor / buildDefaultFindingReplyDraft', () => {
+  const multiChunkFile: PrChangedFile = {
+    filename: 'app/services/publisher.rb',
+    status: 'modified',
+    additions: 6,
+    deletions: 2,
+    changes: 8,
+    patchChunks: [
+      [
+        '@@ -10,5 +10,7 @@ class Publisher',
+        '   def call',
+        '--- sql comment deleted',
+        '+++ Header marker added',
+        '+    report.with_lock do',
+        '+      report.publish!',
+        '+    end'
+      ].join('\n'),
+      [
+        '+    report.with_lock do',
+        '+      report.notify!',
+        '+    end',
+        '   end'
+      ].join('\n')
+    ]
+  }
+
+  describe('チャンク分割されたパッチ内に --- や +++ で始まる追加・削除行と重複行が含まれる場合', () => {
+    test('行番号をずらさず厳密に復元し、2行引用で重複行を一意に特定し、指摘返信下書きに句点ごとの空行を入れること', () => {
+      const items = parseUnifiedPatchDisplayItems(multiChunkFile.patchChunks.join('\n'))
+      const rows = items.filter((i) => i.itemKind === 'row')
+
+      // 1行目: ctx (old 10, new 10)
+      assert.equal(rows[0].oldLine, 10)
+      assert.equal(rows[0].newLine, 10)
+      // 2行目: '--- sql comment deleted' はファイルヘッダーではなく old 11 の削除行
+      assert.equal(rows[1].kind, 'del')
+      assert.equal(rows[1].oldLine, 11)
+      assert.equal(rows[1].content, '-- sql comment deleted')
+      // 3行目: '+++ Header marker added' は new 11 の追加行
+      assert.equal(rows[2].kind, 'add')
+      assert.equal(rows[2].newLine, 11)
+      assert.equal(rows[2].content, '++ Header marker added')
+      // チャンク境界を跨いだ 2 つ目の report.with_lock do も new 15 として欠落せず続くこと
+      assert.equal(rows[6].newLine, 15)
+
+      // 自明すぎる 'end' 単体引用はアンカー拒否 (null)
+      assert.equal(resolveQuoteAnchor(multiChunkFile, 'end'), null)
+
+      // 1行引用 'report.with_lock do' は2箇所あるため ambiguous
+      const dupAnchor = resolveQuoteAnchor(multiChunkFile, 'report.with_lock do')
+      assert.ok(dupAnchor)
+      assert.equal(dupAnchor.status, 'ambiguous')
+      assert.equal(dupAnchor.line, 12)
+
+      // 2行引用なら 2 つ目のブロック (new 15..16) に一意特定 (exact)
+      const exactSecond = resolveQuoteAnchor(
+        multiChunkFile,
+        'report.with_lock do\nreport.notify!'
+      )
+      assert.ok(exactSecond)
+      assert.equal(exactSecond.status, 'exact')
+      assert.equal(exactSecond.line, 15)
+      assert.equal(exactSecond.endLine, 16)
+
+      const draft = buildDefaultFindingReplyDraft({
+        title: 'ロック順序の確認',
+        detail: '',
+        problem: 'トランザクション外で状態を参照しており競合の懸念が高い。',
+        action: '関連経路のロック方針を確認して検討したい。'
+      })
+      assert.ok(!draft.includes('確認してご確認'))
+      assert.ok(
+        draft.includes(
+          'トランザクション外で状態を参照しており競合の懸念がありそうです。\n\n関連経路のロック方針をご検討いただけますでしょうか。'
+        )
+      )
+    })
+  })
+})
+
+describe('enforcePerspectiveHonesty / toAnalysisViewModel', () => {
+  describe('仕様書チケットが未添付かつアナリストが unverified とした観点を Gemini が pass に変更した場合', () => {
+    test('誠実性ゲートが pass への昇格と仕様整合の緑判定を阻止し、該当指摘がある観点を warn に引き上げること', () => {
+      const perspectives = enforcePerspectiveHonesty({
+        analystPerspectives: {
+          placement: {
+            status: 'pass',
+            basis: 'diff',
+            summary: '責務配置は妥当です。',
+            checked: ['app/models 配下の責務分離'],
+            notChecked: []
+          },
+          security: {
+            status: 'unverified',
+            basis: 'diff',
+            summary: '認可呼び出し元が差分外です。',
+            checked: [],
+            notChecked: ['Controller 側の policy 呼び出し']
+          },
+          performance: {
+            status: 'pass',
+            basis: 'diff',
+            summary: 'クエリ増加はありません。',
+            checked: ['インデックス定義の確認'],
+            notChecked: []
+          },
+          conventions: {
+            status: 'pass',
+            basis: 'diff',
+            summary: '規約準拠',
+            checked: [],
+            notChecked: []
+          },
+          spec: {
+            status: 'pass',
+            basis: 'pr_body',
+            summary: 'PR 本文と一致しています。',
+            checked: ['PR 本文の要件'],
+            notChecked: []
+          }
+        },
+        geminiPerspectives: {
+          // Gemini が unverified を pass に上書きしようとしても拒否されること
+          security: { status: 'pass', summary: '問題ありません。' }
+        },
+        notionTickets: [
+          {
+            url: 'https://www.notion.so/acme/Coding-Guideline-111',
+            title: 'Rails 実装ガイドライン',
+            docKind: 'guideline',
+            summary: '規約',
+            acceptanceCriteria: [],
+            constraints: [],
+            status: 'fetched',
+            fetchedAt: 1000
+          }
+        ],
+        findings: [
+          {
+            severity: 'warning',
+            perspective: 'performance',
+            file: 'db/schema.rb',
+            title: '複合インデックス順序の確認',
+            detail: '詳細'
+          }
+        ],
+        hasPrBody: true,
+        hasTruncatedDiff: false
+      })
+
+      assert.equal(perspectives.placement.status, 'pass')
+      assert.equal(perspectives.security.status, 'unverified')
+      assert.equal(perspectives.performance.status, 'warn')
+      // checked が空の pass は unverified に格下げされること
+      assert.equal(perspectives.conventions.status, 'unverified')
+      // guideline のみで spec チケットがない場合は spec が unverified になること
+      assert.equal(perspectives.spec.status, 'unverified')
+    })
+  })
+
+  describe('保存済みの旧形式解析データと formatVersion: 2 解析データをそれぞれ渡した場合', () => {
+    test('旧形式は人間が書いた PR タイトルを what に採用して5観点を null とし、v2 は plain 要約と5観点を保持すること', () => {
+      const legacyAnalysis: AiPrAnalysisResult = {
+        prKey: 'acme/app#1890',
+        analyzedHeadOid: 'oid1',
+        analyzedAt: 1000,
+        driverModel: 'gemini',
+        analystCli: 'claude',
+        notionTickets: [],
+        summary: {
+          overview: '長い旧形式の概要文です。2文目です。',
+          intentAndBackground: '背景の1文目です。背景の2文目です。背景の3文目です。',
+          walkthrough: ['手順1', '手順2'],
+          fileExplanations: []
+        },
+        overallVerdict: {
+          verdict: 'approvable',
+          headline: '承認可能',
+          rationale: '理由',
+          ticketAlignment: '整合',
+          findings: [],
+          suggestedReviewEvent: 'APPROVE',
+          suggestedReviewBody: ''
+        },
+        commentEvaluations: []
+      }
+
+      const legacyVm = toAnalysisViewModel(
+        legacyAnalysis,
+        { title: '[REPORT] feat(admin): クチコミ公開履歴イベントの記録を追加' },
+        []
+      )
+      assert.equal(legacyVm.format, 'legacy')
+      assert.equal(legacyVm.plain.what, 'クチコミ公開履歴イベントの記録を追加')
+      assert.equal(legacyVm.perspectives, null)
+      // 旧形式（5観点未評価）は緑色 (success) ではなく accent になること
+      assert.equal(legacyVm.approval.tone, 'accent')
+
+      // 未確認観点 (unverified) や一部差分確認 (diff_partial) が残る場合は緑色にならないこと
+      const partialPres = perspectiveStatusPresentation({
+        status: 'pass',
+        basis: 'diff_partial',
+        summary: '一部確認',
+        checked: ['models'],
+        notChecked: [],
+        source: 'gate'
+      })
+      assert.equal(partialPres.tone, 'neutral')
+
+      const unverifiedApproval = deriveApprovalDisplay(
+        'approvable',
+        enforcePerspectiveHonesty({
+          analystPerspectives: {
+            placement: { status: 'pass', basis: 'diff', checked: ['models'], notChecked: [] },
+            security: { status: 'unverified', basis: 'diff', checked: [], notChecked: ['認可'] },
+            performance: { status: 'pass', basis: 'diff', checked: ['index'], notChecked: [] },
+            conventions: { status: 'pass', basis: 'diff', checked: ['rubocop'], notChecked: [] },
+            spec: { status: 'unverified', basis: 'pr_body', checked: [], notChecked: [] }
+          },
+          geminiPerspectives: null,
+          notionTickets: [],
+          findings: [],
+          hasPrBody: true,
+          hasTruncatedDiff: false
+        }),
+        []
+      )
+      assert.equal(unverifiedApproval.tone, 'accent')
+
+      const v2Analysis: AiPrAnalysisResult = {
+        ...legacyAnalysis,
+        formatVersion: 2,
+        summary: {
+          ...legacyAnalysis.summary,
+          plain: {
+            what: '管理画面の公開操作を履歴テーブルに記録する変更です。',
+            why: ['誰がいつ非公開にしたか追跡できるようにするためです。'],
+            how: ['操作時に履歴レコードを1件追加します。'],
+            impact: ['既存の公開判定ロジックは変わりません。']
+          }
+        },
+        overallVerdict: {
+          ...legacyAnalysis.overallVerdict,
+          reviewPerspectives: enforcePerspectiveHonesty({
+            analystPerspectives: {
+              placement: { status: 'pass', basis: 'diff', checked: ['models'], notChecked: [] },
+              security: { status: 'pass', basis: 'diff', checked: ['params'], notChecked: [] },
+              performance: { status: 'pass', basis: 'diff', checked: ['index'], notChecked: [] },
+              conventions: { status: 'pass', basis: 'diff', checked: ['rubocop'], notChecked: [] },
+              spec: { status: 'pass', basis: 'spec_doc', checked: ['仕様書'], notChecked: [] }
+            },
+            geminiPerspectives: null,
+            notionTickets: [
+              {
+                url: 'https://www.notion.so/acme/Spec-999',
+                title: '公開履歴仕様',
+                docKind: 'spec',
+                summary: '仕様',
+                acceptanceCriteria: [],
+                constraints: [],
+                status: 'fetched',
+                fetchedAt: 1000
+              }
+            ],
+            findings: [],
+            hasPrBody: true,
+            hasTruncatedDiff: false
+          })
+        }
+      }
+
+      const v2Vm = toAnalysisViewModel(v2Analysis, { title: 'feat: history' }, [])
+      assert.equal(v2Vm.format, 'v2')
+      assert.equal(v2Vm.approval.label, '承認可能')
+      assert.ok(v2Vm.perspectives)
+      assert.equal(v2Vm.perspectives.spec.status, 'pass')
     })
   })
 })

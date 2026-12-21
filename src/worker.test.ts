@@ -105,6 +105,23 @@ describe('formatJapanesePrComment', () => {
       assert.ok(formatted.includes('const msg = "エラーです。再試行してください。";'))
     })
   })
+
+  describe('引用行の直後に通常の日本語散文が続く場合や太字・URL・HTMLタグ内に句点を含む場合', () => {
+    test('引用直後の空行を補完しつつ太字マーカーや URL・HTML タグを途中で切断しないこと', () => {
+      const input = [
+        '> 元のコメント',
+        '確認して修正しました。問題ありません。',
+        '**重要です。必ず確認してください。** 補足です。',
+        '参照: https://example.com/a。b です。次の文です。',
+        '<details><summary>詳細です。開きます。</summary>'
+      ].join('\n')
+      const formatted = formatJapanesePrComment(input)
+      assert.ok(formatted.includes('> 元のコメント\n\n確認して修正しました。\n\n問題ありません。'))
+      assert.ok(formatted.includes('**重要です。必ず確認してください。** 補足です。'))
+      assert.ok(formatted.includes('https://example.com/a。b です。\n\n次の文です。'))
+      assert.ok(formatted.includes('<details><summary>詳細です。開きます。</summary>'))
+    })
+  })
 })
 
 describe('chunkTextByLines', () => {
@@ -118,6 +135,18 @@ describe('chunkTextByLines', () => {
       assert.ok(chunks.length >= 4)
       for (const chunk of chunks) {
         assert.ok(utf8ByteLength(chunk) <= 4_000)
+      }
+    })
+  })
+
+  describe('単一行で上限バイト数を超える超長大行を含むパッチを渡した場合', () => {
+    test('改行を注入して偽の diff 行を増やすことなく1行のまま上限バイト以下に切り詰めること', () => {
+      const patch = `@@ -1,1 +1,2 @@\n+${'a'.repeat(1_200)}\n+const after = 1;`
+      const chunks = chunkTextByLines(patch, 400)
+      const joined = chunks.join('\n')
+      assert.equal(joined.split('\n').length, 3)
+      for (const chunk of chunks) {
+        assert.ok(utf8ByteLength(chunk) <= 400)
       }
     })
   })
@@ -801,6 +830,374 @@ describe('worker 統合リクエスト処理', () => {
       )
 
       assert.deepEqual(worker.refusals, [])
+      await worker.deactivate()
+    })
+  })
+
+  describe('コラボレーター検索・レビュアー更新・スタックしたインライン指摘の一括レビュー送信を行った場合', () => {
+    test('assignableUsers 取得とキャッシュ、作成者を除外したレビュアー増減、有効行の threads 一括送信とハンク外指摘の総評統合および GraphQL 更新エラー検知を行うこと', async () => {
+      let assignableCalls = 0
+      let batchReviewCalls = 0
+      let lastReviewMutationVars: Record<string, any> | null = null
+      let lastEditArgs: string[] = []
+      let shouldFailMutation = false
+      let currentRemoteHeadOid = 'oid20'
+      let currentRemotePatch =
+        '@@ -10,2 +10,4 @@\n const a = 1;\n+const b = 2;\n+const c = 3;\n const d = 4;'
+
+      workerModule.__setWorkerTestConfig({
+        disableTimers: true,
+        runner: async (spec) => {
+          if (spec.command === 'gh' && spec.args[0] === 'api' && spec.args[1] === 'graphql') {
+            const payload = JSON.parse(spec.stdin || '{}')
+            const q = String(payload.query || '')
+
+            if (q.includes('query RepoAssignableUsers')) {
+              assignableCalls += 1
+              return {
+                exitCode: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    repository: {
+                      assignableUsers: {
+                        pageInfo: { hasNextPage: false, endCursor: null },
+                        nodes: [
+                          {
+                            login: 'alice',
+                            name: 'Alice Sato',
+                            avatarUrl: 'https://avatars.example/alice.png'
+                          },
+                          {
+                            login: 'bob',
+                            name: 'Bob Suzuki',
+                            avatarUrl: 'https://avatars.example/bob.png'
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }),
+                stderr: '',
+                timedOut: false
+              }
+            }
+
+            if (q.includes('mutation AddPrBatchReview')) {
+              batchReviewCalls += 1
+              lastReviewMutationVars = payload.variables
+              if (shouldFailMutation) {
+                return {
+                  exitCode: 1,
+                  stdout: JSON.stringify({
+                    data: { addPullRequestReview: null },
+                    errors: [{ message: 'User already has a pending review' }]
+                  }),
+                  stderr: '',
+                  timedOut: false
+                }
+              }
+              return {
+                exitCode: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    addPullRequestReview: {
+                      pullRequestReview: { id: 'PRR_1', state: payload.variables.event }
+                    }
+                  }
+                }),
+                stderr: '',
+                timedOut: false
+              }
+            }
+
+            if (q.includes('query PrList')) {
+              return {
+                exitCode: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    viewer: { login: 'axshia' },
+                    authored: { nodes: [] },
+                    assigned: { nodes: [] },
+                    requested: {
+                      nodes: [
+                        {
+                          id: 'PR_20',
+                          number: 20,
+                          title: 'feat: バッチレビュー対象 PR',
+                          body: '',
+                          url: 'https://github.com/acme/app/pull/20',
+                          state: 'OPEN',
+                          isDraft: false,
+                          createdAt: '2026-12-20T00:00:00Z',
+                          updatedAt: '2026-12-21T01:00:00Z',
+                          headRefName: 'feat/batch',
+                          baseRefName: 'main',
+                          headRefOid: 'oid20',
+                          additions: 5,
+                          deletions: 1,
+                          changedFiles: 1,
+                          mergeable: 'MERGEABLE',
+                          reviewDecision: 'REVIEW_REQUIRED',
+                          repository: { nameWithOwner: 'acme/app' },
+                          author: { login: 'ken' },
+                          assignees: { nodes: [] },
+                          reviewRequests: { nodes: [] },
+                          latestReviews: { nodes: [] },
+                          reviews: { totalCount: 0, nodes: [] },
+                          comments: { totalCount: 0, nodes: [] },
+                          reviewThreads: { totalCount: 0, nodes: [] },
+                          commits: { nodes: [] }
+                        }
+                      ]
+                    },
+                    reviewed: { nodes: [] }
+                  }
+                }),
+                stderr: '',
+                timedOut: false
+              }
+            }
+
+            if (q.includes('query PrDetail')) {
+              return {
+                exitCode: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    viewer: { login: 'axshia' },
+                    repository: {
+                      pullRequest: {
+                        id: 'PR_20',
+                        number: 20,
+                        title: 'feat: バッチレビュー対象 PR',
+                        body: '',
+                        url: 'https://github.com/acme/app/pull/20',
+                        state: 'OPEN',
+                        isDraft: false,
+                        createdAt: '2026-12-20T00:00:00Z',
+                        updatedAt: '2026-12-21T01:00:00Z',
+                        headRefName: 'feat/batch',
+                        baseRefName: 'main',
+                        headRefOid: currentRemoteHeadOid,
+                        additions: 5,
+                        deletions: 1,
+                        changedFiles: 1,
+                        mergeable: 'MERGEABLE',
+                        reviewDecision: 'REVIEW_REQUIRED',
+                        repository: { nameWithOwner: 'acme/app' },
+                        author: { login: 'ken' },
+                        assignees: { nodes: [] },
+                        reviewRequests: { nodes: [] },
+                        latestReviews: { nodes: [] },
+                        reviews: { totalCount: 0, nodes: [] },
+                        comments: { totalCount: 0, nodes: [] },
+                        reviewThreads: { totalCount: 0, nodes: [] },
+                        commits: { nodes: [] }
+                      }
+                    }
+                  }
+                }),
+                stderr: '',
+                timedOut: false
+              }
+            }
+          }
+
+          if (
+            spec.command === 'gh' &&
+            spec.args[0] === 'api' &&
+            spec.args.some((a) => a.includes('/files'))
+          ) {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify([
+                [
+                  {
+                    filename: 'src/service.ts',
+                    status: 'modified',
+                    additions: 2,
+                    deletions: 0,
+                    changes: 2,
+                    patch: currentRemotePatch
+                  }
+                ]
+              ]),
+              stderr: '',
+              timedOut: false
+            }
+          }
+
+          if (spec.command === 'gh' && spec.args[0] === 'pr' && spec.args[1] === 'edit') {
+            lastEditArgs = spec.args
+            return { exitCode: 0, stdout: '', stderr: '', timedOut: false }
+          }
+
+          return { exitCode: 0, stdout: '', stderr: '', timedOut: false }
+        }
+      })
+
+      const host = mockHost({
+        settings: { autoAiCheck: false, autoAssignSelf: false },
+        results: {
+          'project.list': { projects: [], truncated: false },
+          'workspace.list': { workspaces: [], truncated: false },
+          'workspace.readContext': null,
+          'statusBar.update': { ok: true },
+          'notifications.show': { delivered: true }
+        }
+      })
+
+      const worker = await mountWorker(workerModule, { host })
+      await worker.request('pr.refresh')
+
+      const dir1 = await worker.request('repo.getReviewerDirectory', { repo: 'acme/app' })
+      assert.equal(dir1.source, 'assignableUsers')
+      assert.equal(dir1.users.length, 2)
+      assert.equal(assignableCalls, 1)
+
+      // 2回目はキャッシュから返り GraphQL を再実行しないこと
+      const dir2 = await worker.request('repo.getReviewerDirectory', { repo: 'acme/app' })
+      assert.equal(dir2.users.length, 2)
+      assert.equal(assignableCalls, 1)
+
+      // PR 作成者 ken は追加対象から自動除外されること
+      const upd = await worker.request('pr.updateReviewRequests', {
+        prKey: 'acme/app#20',
+        add: ['alice', 'ken'],
+        remove: ['bob']
+      })
+      assert.deepEqual(upd.added, ['alice'])
+      assert.deepEqual(upd.removed, ['bob'])
+      assert.ok(lastEditArgs.includes('--add-reviewer'))
+      assert.ok(lastEditArgs.includes('alice'))
+      assert.ok(lastEditArgs.includes('--remove-reviewer'))
+
+      // フレーム間共有スタックの保存と取得が PR 単位で正確に動作すること
+      await worker.request('stack.setForPr', {
+        prKey: 'acme/app#20',
+        items: [
+          {
+            id: 'stk-1',
+            prKey: 'acme/app#20',
+            headOid: 'oid20',
+            sourceKind: 'diff_line',
+            path: 'src/service.ts',
+            line: 11,
+            side: 'RIGHT',
+            body: 'テストコメントです。',
+            codePreview: 'const b = 2;',
+            createdAt: 1000
+          }
+        ],
+        reviewDraft: '総評ドラフト'
+      })
+      const loadedStacks = await worker.request('stack.getAll')
+      assert.equal(loadedStacks.stacksByPr['acme/app#20']?.length, 1)
+      assert.equal(loadedStacks.reviewDraftsByPr['acme/app#20'], '総評ドラフト')
+
+      // 有効行 (L11) は threads に入り、diff 外の行 (L999) は総評 body に句点空行付きで統合されること
+      const submitRes1 = await worker.request('pr.submitReview', {
+        prKey: 'acme/app#20',
+        clientRequestId: 'req-dedupe-1',
+        event: 'COMMENT',
+        body: '全体を確認しました。1点コメントしています。',
+        expectedHeadOid: 'oid20',
+        inlineComments: [
+          {
+            path: 'src/service.ts',
+            line: 11,
+            side: 'RIGHT',
+            body: 'ここの初期値を確認しました。問題なさそうです。',
+            headOid: 'oid20',
+            codePreview: 'const b = 2;'
+          },
+          {
+            path: 'src/service.ts',
+            line: 999,
+            side: 'RIGHT',
+            body: '差分外の呼び出し元も確認お願いします。念のためです。'
+          }
+        ]
+      })
+      assert.equal(submitRes1.submitted, true)
+      assert.equal(batchReviewCalls, 1)
+
+      // 同一 clientRequestId での再送時は GitHub mutation を重複実行しないこと
+      const submitDedupe = await worker.request('pr.submitReview', {
+        prKey: 'acme/app#20',
+        clientRequestId: 'req-dedupe-1',
+        event: 'COMMENT',
+        body: '全体を確認しました。1点コメントしています。'
+      })
+      assert.equal(submitDedupe.submitted, true)
+      assert.equal(batchReviewCalls, 1)
+
+      // リモートで新しいコミットがプッシュされ対象行のコードが別内容に変わった場合は誤行投稿を阻止して headMoved を返すこと
+      currentRemoteHeadOid = 'oid21_new'
+      currentRemotePatch =
+        '@@ -10,2 +10,4 @@\n const a = 1;\n+const completelyDifferentLine = 99;\n+const b = 2;\n const d = 4;'
+      const movedRes = await worker.request('pr.submitReview', {
+        prKey: 'acme/app#20',
+        clientRequestId: 'req-head-moved',
+        event: 'COMMENT',
+        body: '',
+        expectedHeadOid: 'oid20',
+        inlineComments: [
+          {
+            path: 'src/service.ts',
+            line: 11,
+            side: 'RIGHT',
+            body: '旧 L11 への指摘です。',
+            headOid: 'oid20',
+            codePreview: 'const b = 2;'
+          }
+        ]
+      })
+      assert.equal(movedRes.submitted, false)
+      assert.equal(movedRes.headMoved?.currentHeadOid, 'oid21_new')
+      assert.equal(batchReviewCalls, 1)
+
+      // 元に戻して GraphQL mutation エラー検証
+      currentRemoteHeadOid = 'oid20'
+      currentRemotePatch =
+        '@@ -10,2 +10,4 @@\n const a = 1;\n+const b = 2;\n+const c = 3;\n const d = 4;'
+
+      assert.ok(lastReviewMutationVars)
+      assert.equal(lastReviewMutationVars.pullRequestId, 'PR_20')
+      assert.equal(lastReviewMutationVars.commitOID, 'oid20')
+      assert.equal(lastReviewMutationVars.threads.length, 1)
+      assert.equal(lastReviewMutationVars.threads[0].path, 'src/service.ts')
+      assert.equal(lastReviewMutationVars.threads[0].line, 11)
+      assert.equal(
+        lastReviewMutationVars.threads[0].body,
+        'ここの初期値を確認しました。\n\n問題なさそうです。'
+      )
+      assert.ok(lastReviewMutationVars.body.includes('**`src/service.ts:L999`**'))
+      assert.ok(
+        lastReviewMutationVars.body.includes(
+          '差分外の呼び出し元も確認お願いします。\n\n念のためです。'
+        )
+      )
+
+      // GraphQL mutation が data と同時に errors を返した場合は握りつぶさず失敗させること
+      shouldFailMutation = true
+      await assert.rejects(
+        () =>
+          worker.request('pr.submitReview', {
+            prKey: 'acme/app#20',
+            event: 'COMMENT',
+            body: '',
+            inlineComments: [
+              {
+                path: 'src/service.ts',
+                line: 11,
+                side: 'RIGHT',
+                body: '再送テストです。'
+              }
+            ]
+          }),
+        /GitHub GraphQL 更新エラー/
+      )
+
       await worker.deactivate()
     })
   })

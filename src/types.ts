@@ -150,6 +150,11 @@ export type PrReviewThread = {
   path: string
   line: number | null
   originalLine: number | null
+  diffSide?: 'LEFT' | 'RIGHT' | null
+  startLine?: number | null
+  viewerCanReply?: boolean
+  viewerCanResolve?: boolean
+  viewerCanUnresolve?: boolean
   comments: PrThreadComment[]
 }
 
@@ -181,6 +186,7 @@ export type NotionTicketSummary = {
   summary: string
   acceptanceCriteria: string[]
   constraints: string[]
+  docKind?: 'spec' | 'guideline' | 'other'
   status: 'fetched' | 'error'
   error?: string
   fetchedAt: number
@@ -190,6 +196,52 @@ export type AiDriverInvestigationPlan = {
   focusAreas: string[]
   ticketCheckpoints: string[]
   commentTargets: { commentId: string; questionToVerify: string }[]
+}
+
+export type AiPerspectiveKey =
+  | 'placement'
+  | 'security'
+  | 'performance'
+  | 'conventions'
+  | 'spec'
+
+export type AiPerspectiveStatus = 'pass' | 'warn' | 'fail' | 'unverified' | 'na'
+
+export type AiPerspectiveBasis = 'diff' | 'diff_partial' | 'pr_body' | 'spec_doc' | 'none'
+
+export type AiPerspectiveCheck = {
+  status: AiPerspectiveStatus
+  basis: AiPerspectiveBasis
+  summary: string
+  checked: string[]
+  notChecked: string[]
+  source: 'ai' | 'gate'
+}
+
+export type AiReviewPerspectives = Record<AiPerspectiveKey, AiPerspectiveCheck>
+
+export type AiPlainSummary = {
+  what: string
+  why: string[]
+  how: string[]
+  impact: string[]
+}
+
+export type AiInlineNoteAnchor = {
+  side: 'new' | 'old'
+  line: number
+  endLine: number
+  status: 'exact' | 'ambiguous' | 'unresolved'
+}
+
+export type AiInlineNote = {
+  id: string
+  file: string
+  codeQuote: string
+  title: string
+  explanation: string
+  howIndex: number
+  anchor: AiInlineNoteAnchor
 }
 
 export type AiFileExplanation = {
@@ -208,6 +260,8 @@ export type AiFinding = {
   problem?: string
   action?: string
   codeQuote?: string
+  perspective?: AiPerspectiveKey | 'other'
+  suggestedComment?: string
 }
 
 export type AiCommentEvaluation = {
@@ -224,6 +278,7 @@ export type AiCommentEvaluation = {
 }
 
 export type AiPrAnalysisResult = {
+  formatVersion?: 2
   prKey: string
   analyzedHeadOid: string
   analyzedCommentIds: string[]
@@ -232,7 +287,9 @@ export type AiPrAnalysisResult = {
   analystEngine: 'claude' | 'codex'
   notionTickets: NotionTicketSummary[]
   driverPlan: AiDriverInvestigationPlan
+  inlineNotes?: AiInlineNote[]
   summary: {
+    plain?: AiPlainSummary
     overview: string
     intentAndBackground: string
     walkthrough: string[]
@@ -243,12 +300,33 @@ export type AiPrAnalysisResult = {
     headline: string
     rationale: string
     keyPoints?: string[]
+    reviewPerspectives?: AiReviewPerspectives
     ticketAlignment: string
     findings: AiFinding[]
     suggestedReviewEvent: 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT'
     suggestedReviewBody: string
   }
   commentEvaluations: AiCommentEvaluation[]
+}
+
+export type RepoCollaboratorEntry = {
+  login: string
+  name: string | null
+  avatarUrl: string
+}
+
+export type PendingReviewCommentItem = {
+  id: string
+  prKey: string
+  headOid?: string
+  sourceKind: 'finding' | 'diff_line'
+  findingKey?: string
+  path: string | null
+  line: number | null
+  side: 'LEFT' | 'RIGHT'
+  body: string
+  codePreview?: string
+  createdAt: number
 }
 
 export type AiJobState = {

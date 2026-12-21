@@ -171,6 +171,11 @@ query PrDetail($owner: String!, $name: String!, $number: Int!) {
           path
           line
           originalLine
+          diffSide
+          startLine
+          viewerCanReply
+          viewerCanResolve
+          viewerCanUnresolve
           comments(last: 50) {
             nodes {
               id
@@ -213,6 +218,55 @@ const RESOLVE_THREAD_MUTATION = `
 mutation ResolveThread($threadId: ID!) {
   resolveReviewThread(input: { threadId: $threadId }) {
     thread { id isResolved }
+  }
+}
+`
+
+const UNRESOLVE_THREAD_MUTATION = `
+mutation UnresolveThread($threadId: ID!) {
+  unresolveReviewThread(input: { threadId: $threadId }) {
+    thread { id isResolved }
+  }
+}
+`
+
+const REPO_ASSIGNABLE_USERS_QUERY = `
+query RepoAssignableUsers($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    assignableUsers(first: 100, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        login
+        name
+        avatarUrl(size: 64)
+      }
+    }
+  }
+}
+`
+
+const ADD_PR_BATCH_REVIEW_MUTATION = `
+mutation AddPrBatchReview(
+  $pullRequestId: ID!
+  $commitOID: GitObjectID
+  $event: PullRequestReviewEvent!
+  $body: String
+  $threads: [DraftPullRequestReviewThread!]
+) {
+  addPullRequestReview(
+    input: {
+      pullRequestId: $pullRequestId
+      commitOID: $commitOID
+      event: $event
+      body: $body
+      threads: $threads
+    }
+  ) {
+    pullRequestReview {
+      id
+      state
+      url
+    }
   }
 }
 `
@@ -283,7 +337,9 @@ export class GitHubClient {
     }
 
     // Fine-grained PAT で一部 Team レビュアー等が FORBIDDEN になると gh は exitCode 1 を返すが、
-    // stdout に完全な data が含まれている場合はデータを利用して同期を継続する
+    // 読み取り query で stdout に data が含まれている場合はデータを利用して同期を継続する。
+    // 一方、書き込み mutation では errors がある場合に失敗を握りつぶさないよう必ず例外化する。
+    const isMutation = /^\s*mutation\b/i.test(query)
     const trimmedOut = res.stdout.trim()
     if (trimmedOut.startsWith('{')) {
       let parsed: { data?: T; errors?: { message: string }[] } | null = null
@@ -291,6 +347,11 @@ export class GitHubClient {
         parsed = JSON.parse(trimmedOut)
       } catch {
         parsed = null
+      }
+      if (isMutation && parsed?.errors && parsed.errors.length > 0) {
+        throw new Error(
+          `GitHub GraphQL 更新エラー: ${safeShortText(parsed.errors.map((e) => e.message).join('; '))}`
+        )
       }
       if (parsed?.data) {
         return parsed.data
@@ -537,6 +598,12 @@ export class GitHubClient {
         path: String(t.path || ''),
         line: typeof t.line === 'number' ? t.line : null,
         originalLine: typeof t.originalLine === 'number' ? t.originalLine : null,
+        diffSide:
+          t.diffSide === 'LEFT' || t.diffSide === 'RIGHT' ? t.diffSide : null,
+        startLine: typeof t.startLine === 'number' ? t.startLine : null,
+        viewerCanReply: typeof t.viewerCanReply === 'boolean' ? t.viewerCanReply : true,
+        viewerCanResolve: typeof t.viewerCanResolve === 'boolean' ? t.viewerCanResolve : !t.isResolved,
+        viewerCanUnresolve: typeof t.viewerCanUnresolve === 'boolean' ? t.viewerCanUnresolve : Boolean(t.isResolved),
         comments: (t.comments?.nodes ?? []).filter(Boolean).map((c: any) => {
           recordAvatar(c.author?.login, c.author?.avatarUrl)
           return {
@@ -624,17 +691,130 @@ export class GitHubClient {
     return targets
   }
 
+  async fetchRepoAssignableUsers(repo: string): Promise<{
+    users: { login: string; name: string | null; avatarUrl: string }[]
+    avatarUrls: Map<string, string>
+  }> {
+    const [owner, name] = repo.split('/')
+    if (!owner || !name) {
+      return { users: [], avatarUrls: new Map() }
+    }
+
+    const users: { login: string; name: string | null; avatarUrl: string }[] = []
+    const avatarUrls = new Map<string, string>()
+    const seen = new Set<string>()
+    let after: string | null = null
+
+    for (let page = 0; page < 5; page++) {
+      const data: any = await this.graphql(REPO_ASSIGNABLE_USERS_QUERY, {
+        owner,
+        name,
+        after
+      })
+      const conn = data?.repository?.assignableUsers
+      if (!conn) break
+
+      for (const node of conn.nodes ?? []) {
+        const login = typeof node?.login === 'string' ? node.login.trim() : ''
+        if (!login || seen.has(login.toLowerCase())) continue
+        seen.add(login.toLowerCase())
+        const avatarUrl = typeof node?.avatarUrl === 'string' ? node.avatarUrl : ''
+        if (avatarUrl) {
+          avatarUrls.set(login.toLowerCase(), avatarUrl)
+        }
+        users.push({
+          login,
+          name: typeof node?.name === 'string' && node.name.trim() ? node.name.trim() : null,
+          avatarUrl
+        })
+      }
+
+      if (!conn.pageInfo?.hasNextPage || !conn.pageInfo?.endCursor) {
+        break
+      }
+      after = String(conn.pageInfo.endCursor)
+    }
+
+    return { users, avatarUrls }
+  }
+
+  async updateReviewRequests(
+    prKey: string,
+    addLogins: string[],
+    removeLogins: string[],
+    excludeAddLogins: string[] = []
+  ): Promise<{ added: string[]; removed: string[] }> {
+    const { repo, number } = splitPrKey(prKey)
+    const excluded = new Set(excludeAddLogins.filter(Boolean).map((l) => l.toLowerCase()))
+    const added = parseReviewerList(addLogins).filter((r) => !excluded.has(r.toLowerCase()))
+    const removed = parseReviewerList(removeLogins)
+    if (added.length === 0 && removed.length === 0) {
+      return { added: [], removed: [] }
+    }
+
+    const args = ['pr', 'edit', String(number), '-R', repo]
+    if (added.length > 0) {
+      args.push('--add-reviewer', added.join(','))
+    }
+    if (removed.length > 0) {
+      args.push('--remove-reviewer', removed.join(','))
+    }
+
+    const res = await this.runner({
+      command: this.ghBin,
+      args,
+      timeoutMs: 30_000
+    })
+    if (res.exitCode !== 0) {
+      throw new Error(`レビュアー更新失敗 (${prKey}): ${safeShortText(res.stderr || res.stdout)}`)
+    }
+    return { added, removed }
+  }
+
   async submitReview(
     prKey: string,
     event: 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT',
-    body: string
+    body: string,
+    options?: {
+      pullRequestGraphqlId?: string
+      commitOid?: string
+      inlineThreads?: {
+        path: string
+        line: number
+        side: 'LEFT' | 'RIGHT'
+        body: string
+      }[]
+    }
   ): Promise<void> {
-    const { repo, number } = splitPrKey(prKey)
     const trimmedBody = body.trim()
-    if (event !== 'APPROVE' && !trimmedBody) {
-      throw new Error('Request Changes または Comment にはコメント本文が必要')
+    const inlineThreads = (options?.inlineThreads ?? []).filter(
+      (t) => t.path && t.line > 0 && t.body.trim()
+    )
+
+    if (event !== 'APPROVE' && !trimmedBody && inlineThreads.length === 0) {
+      throw new Error('Request Changes または Comment には総評本文またはスタックコメントが必要')
     }
 
+    if (inlineThreads.length > 0) {
+      if (!options?.pullRequestGraphqlId) {
+        throw new Error('インラインコメント一括送信に必要な PullRequest GraphQL ID が取得できていない')
+      }
+      await this.graphql(ADD_PR_BATCH_REVIEW_MUTATION, {
+        pullRequestId: options.pullRequestGraphqlId,
+        ...(options.commitOid ? { commitOID: options.commitOid } : {}),
+        event,
+        ...(trimmedBody ? { body: trimmedBody } : {}),
+        threads: inlineThreads.map((t) => ({
+          path: t.path,
+          line: t.line,
+          side: t.side,
+          body: t.body.trim()
+        }))
+      })
+      return
+    }
+
+    const { repo, number } = splitPrKey(prKey)
     const flag =
       event === 'APPROVE'
         ? '--approve'
@@ -657,6 +837,12 @@ export class GitHubClient {
     if (res.exitCode !== 0) {
       throw new Error(`レビュー送信失敗 (${prKey}): ${safeShortText(res.stderr || res.stdout)}`)
     }
+  }
+
+  async setThreadResolved(threadId: string, resolved: boolean): Promise<void> {
+    await this.graphql(resolved ? RESOLVE_THREAD_MUTATION : UNRESOLVE_THREAD_MUTATION, {
+      threadId
+    })
   }
 
   async postGeneralComment(prKey: string, body: string): Promise<void> {

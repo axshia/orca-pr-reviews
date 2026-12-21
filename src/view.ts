@@ -1,5 +1,10 @@
 import type { OrcaFrameApi } from 'orca/frame'
 import {
+  PERSPECTIVE_ORDER,
+  perspectiveStatusPresentation,
+  toAnalysisViewModel
+} from './analysis-normalizer'
+import {
   baseNameOf,
   buildCompactedFileTree,
   dirNameOf,
@@ -14,69 +19,122 @@ import { renderSafeMarkdownHtml } from './markdown-lite'
 import {
   buildCardReviewerRowModel,
   buildFallbackAvatarDataUri,
+  buildPrActivityTimeline,
   ciBadgeInfo,
   commentValidityBadgeInfo,
   computeTabBadgeStats,
   countHiddenInboxPrs,
   filterInboxPrs,
   filterMyPrs,
+  isAutomatedBotReviewer,
   matchingPresetsForRepo,
   reviewDecisionBadgeInfo,
   reviewerStatusPresentation,
   verdictBadgeInfo
 } from './panel-helpers'
+import './protocol'
 import {
   autoBacktickBareCodeIdentifiers,
+  buildDefaultFindingReplyDraft,
   extractFindingDigest,
-  extractPrimaryFileSnippet,
+  parseUnifiedPatchDisplayItems,
+  parseUnifiedPatchLines,
   resolveFindingSnippet,
   type DiffSnippetWindow
 } from './snippet-anchor'
-import './protocol'
+import {
+  detectSyntaxLanguage,
+  highlightCodeLineHtml,
+  type SyntaxLanguage
+} from './syntax-highlight'
 import type {
   AiCommentEvaluation,
-  AiFileExplanation,
   AiFinding,
+  AiInlineNote,
   AiJobState,
   AiPrAnalysisResult,
   DashboardSnapshot,
+  PendingReviewCommentItem,
   PrChangedFile,
   PrDetailData,
   PrReviewThread,
   PrSummaryCard,
+  RepoCollaboratorEntry,
   RepoReviewerPreset
 } from './types'
 
 const orca = (window as unknown as { orca: OrcaFrameApi }).orca
 
-const COMPACT_BREAKPOINT = 760
-const PREFS_STORAGE_KEY = 'prReviews.uiPrefs.v2'
+const PREFS_STORAGE_KEY = 'prReviews.uiPrefs.v3'
+const STACK_STORAGE_KEY = 'prReviews.pendingStacks.v1'
 
 type LeftTab = 'inbox' | 'mine' | 'presets'
-type DetailTab = 'overview' | 'diff' | 'comments' | 'review'
+type RightSubTab = 'summary' | 'conversation'
+type MediumPaneMode = 'summary' | 'diff'
+type LayoutMode = 'xs' | 'm' | 'l' | 'xl' | 'xxl'
 type FontScale = 'standard' | 'large' | 'xlarge'
 
 type UiPrefs = {
-  leftWidth: number
+  wantLeftWidth: number
+  wantRightWidth: number
   activeTab: LeftTab
   includeApprovedByMe: boolean
   includeDrafts: boolean
   fontScale?: FontScale
+  showAiNotes: boolean
+  wrapDiff: boolean
 }
+
+type PersistedReviewStacks = {
+  stacksByPr: Record<string, PendingReviewCommentItem[]>
+  reviewDraftsByPr: Record<string, string>
+}
+
+type PickerItemEntry =
+  | { kind: 'preset'; key: string; preset: RepoReviewerPreset }
+  | { kind: 'user'; key: string; user: RepoCollaboratorEntry; existingState?: string | null }
 
 const avatarMemoryCache: Record<string, string> = {}
 const requestedAvatars = new Set<string>()
+const scrollMemory = new Map<string, number>()
 let isImeComposing = false
 let pendingBackgroundRender = false
 
+const pickerState = {
+  open: false,
+  mode: 'pr' as 'pr' | 'preset',
+  prKey: '',
+  presetId: '',
+  presetLabel: '',
+  repo: '',
+  query: '',
+  activeKey: '',
+  loading: false,
+  users: [] as RepoCollaboratorEntry[],
+  baselineSet: new Set<string>(),
+  stagedSet: new Set<string>(),
+  anchorRect: { top: 64, left: 240, bottom: 92, right: 340 },
+  triggerSelector: ''
+}
+
 const state = {
   prefs: {
-    leftWidth: 390,
+    wantLeftWidth: 310,
+    wantRightWidth: 425,
     activeTab: 'inbox' as LeftTab,
     includeApprovedByMe: false,
-    includeDrafts: false
+    includeDrafts: false,
+    showAiNotes: true,
+    wrapDiff: true
   } as UiPrefs,
-  compact: window.innerWidth < COMPACT_BREAKPOINT,
+  layoutMode: 'xl' as LayoutMode,
+  leftRailForced: null as boolean | null,
+  treeOpen: false,
+  mediumPane: 'summary' as MediumPaneMode,
+  rightTab: 'summary' as RightSubTab,
+  stackDockExpanded: false,
+  kbdPrIndex: -1,
+
   snapshot: null as DashboardSnapshot | null,
   loading: true,
   busy: false,
@@ -84,28 +142,53 @@ const state = {
   searchQuery: '',
 
   selectedPrKey: null as string | null,
-  detailTab: 'overview' as DetailTab,
   detailLoading: false,
   detail: null as PrDetailData | null,
   analysis: null as AiPrAnalysisResult | null,
   job: null as AiJobState | null,
 
-  selectedDiffFile: '',
-  selectedDiffChunk: 0,
+  activeDiffFile: '',
   loadingPatchFile: null as string | null,
   collapsedDiffDirs: new Set<string>(),
+  collapsedDiffFiles: new Set<string>(),
+  forceExpandedDiffFiles: new Set<string>(),
   expandedOverviewKeys: new Set<string>(),
   unresolvedOnly: false,
 
-  reviewEvent: 'APPROVE' as 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT',
-  reviewDraft: '',
-  generalCommentDraft: '',
+  pendingReveal: null as {
+    file: string
+    side: 'LEFT' | 'RIGHT'
+    line: number | null
+  } | null,
+  linkedTarget: null as {
+    file: string
+    side: 'LEFT' | 'RIGHT'
+    line: number | null
+  } | null,
+
+  reviewEventsByPr: {} as Record<string, 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT'>,
+  reviewEventTouchedByPr: {} as Record<string, boolean>,
+  reviewDraftsByPr: {} as Record<string, string>,
+  generalCommentDraftsByPr: {} as Record<string, string>,
+  pendingStacksByPr: {} as Record<string, PendingReviewCommentItem[]>,
+  findingReplyDrafts: {} as Record<string, string>,
+
+  openLineDraftKey: null as string | null,
+  lineCommentDrafts: {} as Record<string, string>,
+  editingStackId: null as string | null,
+  editingStackDraft: '',
+
   threadReplyDrafts: {} as Record<string, string>,
   threadResolveFlags: {} as Record<string, boolean>,
 
+  timelineAuthorFilter: null as string | null,
+  timelineSortOrder: 'asc' as 'asc' | 'desc',
+  openTimelineReplyThreadId: null as string | null,
+  pendingSubmitRequestIdByPr: {} as Record<string, string>,
+
   presetEditId: '',
   presetRepo: '',
-  presetLabel: '標準レビュアー',
+  presetLabel: 'デフォルトレビュアー',
   presetReviewers: ''
 }
 
@@ -124,6 +207,10 @@ function esc(value: unknown): string {
   )
 }
 
+function isImeKeyEvent(ev: KeyboardEvent): boolean {
+  return ev.isComposing || ev.keyCode === 229 || isImeComposing
+}
+
 function formatRelativeTime(isoOrMs: string | number): string {
   const ms = typeof isoOrMs === 'number' ? isoOrMs : Date.parse(isoOrMs)
   if (!Number.isFinite(ms)) return ''
@@ -135,6 +222,28 @@ function formatRelativeTime(isoOrMs: string | number): string {
   if (hr < 24) return `${hr}時間前`
   const days = Math.floor(hr / 24)
   return `${days}日前`
+}
+
+function dominantPrLanguage(files: PrChangedFile[]): SyntaxLanguage {
+  const counts = new Map<SyntaxLanguage, number>()
+  for (const f of files) {
+    const lang = detectSyntaxLanguage(f.filename)
+    if (lang === 'plain') continue
+    counts.set(lang, (counts.get(lang) || 0) + 1)
+  }
+  let best: SyntaxLanguage = 'ruby'
+  let bestCount = 0
+  for (const [lang, cnt] of counts.entries()) {
+    if (cnt > bestCount) {
+      best = lang
+      bestCount = cnt
+    }
+  }
+  return best
+}
+
+function renderRichAiProseHtml(text: string, hintLang: SyntaxLanguage = 'plain'): string {
+  return renderSafeMarkdownHtml(autoBacktickBareCodeIdentifiers(text), hintLang)
 }
 
 function avatarSrcFor(login: string): string {
@@ -173,8 +282,13 @@ function hydrateMissingAvatarsInDom(): void {
     void orca.plugin
       .request('avatars.get', { logins: batch })
       .then(({ avatars }) => {
-        for (const [login, uri] of Object.entries(avatars)) {
-          if (!uri) continue
+        for (const login of batch) {
+          const uri = avatars[login]
+          if (!uri) {
+            // 未取得だった分は次回再試行できるようロック解除
+            requestedAvatars.delete(login)
+            continue
+          }
           avatarMemoryCache[login] = uri
           for (const el of document.querySelectorAll<HTMLImageElement>(
             `img[data-avatar-login="${CSS.escape(login)}"]`
@@ -183,12 +297,14 @@ function hydrateMissingAvatarsInDom(): void {
           }
         }
       })
-      .catch(() => {})
+      .catch(() => {
+        for (const login of batch) requestedAvatars.delete(login)
+      })
   }
 }
 
 function isUserTypingInField(): boolean {
-  if (isImeComposing) return true
+  if (isImeComposing || pickerState.open) return true
   const active = document.activeElement as HTMLElement | null
   if (!active) return false
   if (active.tagName === 'TEXTAREA') return true
@@ -207,11 +323,69 @@ function requestRenderFromBackground(): void {
   render()
 }
 
+// --------------------------------------------------------------------------- Persistence
+
+const saveDraftTimersByPr = new Map<string, number>()
+
+function syncPrStackToWorker(prKey: string, immediate = true): void {
+  const existingTimer = saveDraftTimersByPr.get(prKey)
+  if (existingTimer) {
+    window.clearTimeout(existingTimer)
+    saveDraftTimersByPr.delete(prKey)
+  }
+
+  const pushNow = () => {
+    saveDraftTimersByPr.delete(prKey)
+    const items = getStackForPr(prKey)
+    const reviewDraft = state.reviewDraftsByPr[prKey] || ''
+    void orca.plugin
+      .request('stack.setForPr', { prKey, items, reviewDraft })
+      .catch(() => {})
+  }
+
+  if (immediate) {
+    pushNow()
+  } else {
+    const t = window.setTimeout(pushNow, 250)
+    saveDraftTimersByPr.set(prKey, t)
+  }
+}
+
+async function loadStacks(): Promise<void> {
+  try {
+    const fromWorker = await orca.plugin.request('stack.getAll')
+    state.pendingStacksByPr = { ...(fromWorker.stacksByPr ?? {}) }
+    state.reviewDraftsByPr = { ...(fromWorker.reviewDraftsByPr ?? {}) }
+    return
+  } catch {
+    // フォールバックでフレーム側 storage を読む
+  }
+  try {
+    const raw = (await orca.storage.get(STACK_STORAGE_KEY)) as Partial<PersistedReviewStacks> | null
+    if (raw && typeof raw === 'object') {
+      if (raw.stacksByPr && typeof raw.stacksByPr === 'object') {
+        state.pendingStacksByPr = raw.stacksByPr
+      }
+      if (raw.reviewDraftsByPr && typeof raw.reviewDraftsByPr === 'object') {
+        state.reviewDraftsByPr = raw.reviewDraftsByPr
+      }
+    }
+  } catch {
+    // 初期状態のまま継続
+  }
+}
+
+function openSafeExternalUrl(url: string | undefined | null): void {
+  if (!url || !orca.shell) return
+  if (!/^https?:\/\//i.test(url.trim())) return
+  void orca.shell.openExternal(url.trim())
+}
+
 async function savePrefs(): Promise<void> {
   try {
     await orca.storage.set(PREFS_STORAGE_KEY, state.prefs)
   } catch {
-    // ストレージ保存失敗時はメモリ状態で継続する
+    // メモリ状態で継続
   }
 }
 
@@ -219,8 +393,11 @@ async function loadPrefs(): Promise<void> {
   try {
     const raw = (await orca.storage.get(PREFS_STORAGE_KEY)) as Partial<UiPrefs> | null
     if (raw && typeof raw === 'object') {
-      if (typeof raw.leftWidth === 'number' && raw.leftWidth >= 260 && raw.leftWidth <= 680) {
-        state.prefs.leftWidth = raw.leftWidth
+      if (typeof raw.wantLeftWidth === 'number' && raw.wantLeftWidth >= 250 && raw.wantLeftWidth <= 500) {
+        state.prefs.wantLeftWidth = raw.wantLeftWidth
+      }
+      if (typeof raw.wantRightWidth === 'number' && raw.wantRightWidth >= 330 && raw.wantRightWidth <= 600) {
+        state.prefs.wantRightWidth = raw.wantRightWidth
       }
       if (raw.activeTab === 'inbox' || raw.activeTab === 'mine' || raw.activeTab === 'presets') {
         state.prefs.activeTab = raw.activeTab
@@ -231,16 +408,18 @@ async function loadPrefs(): Promise<void> {
       if (typeof raw.includeDrafts === 'boolean') {
         state.prefs.includeDrafts = raw.includeDrafts
       }
-      if (
-        raw.fontScale === 'standard' ||
-        raw.fontScale === 'large' ||
-        raw.fontScale === 'xlarge'
-      ) {
+      if (raw.fontScale === 'standard' || raw.fontScale === 'large' || raw.fontScale === 'xlarge') {
         state.prefs.fontScale = raw.fontScale
+      }
+      if (typeof raw.showAiNotes === 'boolean') {
+        state.prefs.showAiNotes = raw.showAiNotes
+      }
+      if (typeof raw.wrapDiff === 'boolean') {
+        state.prefs.wrapDiff = raw.wrapDiff
       }
     }
   } catch {
-    // デフォルト設定を使用する
+    // デフォルトを使用
   }
 }
 
@@ -261,6 +440,68 @@ function fontScaleButtonLabel(scale: FontScale): string {
   return '文字: 標準'
 }
 
+// --------------------------------------------------------------------------- 3-Column Width Solver
+
+function applyLayoutSolver(frameWidth?: number): void {
+  const root = document.getElementById('app')
+  if (!root) return
+  const W = frameWidth ?? root.clientWidth ?? window.innerWidth
+  if (W <= 0) return
+
+  let mode: LayoutMode =
+    W < 760 ? 'xs' : W < 1100 ? 'm' : W < 1340 ? 'l' : W < 1700 ? 'xl' : 'xxl'
+  state.layoutMode = mode
+
+  const hasPr = Boolean(state.selectedPrKey)
+  let useRail =
+    mode !== 'xs' &&
+    (state.leftRailForced === true ||
+      (state.leftRailForced === null && mode === 'l' && hasPr))
+
+  let leftW = useRail ? 44 : Math.min(460, Math.max(260, state.prefs.wantLeftWidth))
+  let rightW = mode === 'xs' || mode === 'm' ? 0 : Math.min(540, Math.max(350, state.prefs.wantRightWidth))
+  let treePinned = mode === 'xxl'
+  let treeW = treePinned ? 220 : 0
+
+  const CODE_FLOOR = 520
+  const OVERHEAD = 128
+
+  const calcCodeW = () =>
+    W - leftW - rightW - treeW - (useRail ? 0 : 5) - (rightW > 0 ? 5 : 0) - OVERHEAD
+
+  if (mode !== 'xs' && mode !== 'm') {
+    if (calcCodeW() < CODE_FLOOR && treePinned) {
+      treePinned = false
+      treeW = 0
+    }
+    if (calcCodeW() < CODE_FLOOR && rightW > 350) {
+      rightW = Math.max(350, rightW - (CODE_FLOOR - calcCodeW()))
+    }
+    if (calcCodeW() < CODE_FLOOR && !useRail && leftW > 260) {
+      leftW = Math.max(260, leftW - (CODE_FLOOR - calcCodeW()))
+    }
+    if (calcCodeW() < CODE_FLOOR && !useRail && state.leftRailForced !== false) {
+      useRail = true
+      leftW = 44
+    }
+  }
+
+  root.dataset.layout = mode
+  root.dataset.leftRail = useRail ? '1' : '0'
+  root.dataset.treeMode = treePinned ? 'pinned' : 'popover'
+  root.dataset.treeOpen = state.treeOpen ? '1' : '0'
+  root.dataset.mpane = state.mediumPane
+  root.dataset.xspane = hasPr ? 'detail' : 'list'
+  root.dataset.notes = state.prefs.showAiNotes ? 'on' : 'off'
+  root.dataset.wrap = state.prefs.wrapDiff ? 'on' : 'off'
+
+  root.style.setProperty('--w-left', `${leftW}px`)
+  root.style.setProperty('--w-right', `${rightW}px`)
+  root.style.setProperty('--w-tree', `${treeW}px`)
+}
+
+// --------------------------------------------------------------------------- State & Actions
+
 function applySnapshot(snap: DashboardSnapshot): void {
   state.snapshot = snap
   state.loading = false
@@ -270,33 +511,106 @@ function applySnapshot(snap: DashboardSnapshot): void {
   }
 }
 
+function getStackForPr(prKey: string): PendingReviewCommentItem[] {
+  return state.pendingStacksByPr[prKey] ?? []
+}
+
+function getReviewEventForPr(
+  pr: PrSummaryCard,
+  _analysis: AiPrAnalysisResult | null
+): 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT' {
+  if (pr.roles.isAuthor) return 'COMMENT'
+  const existing = state.reviewEventsByPr[pr.key]
+  if (existing && state.reviewEventTouchedByPr[pr.key]) return existing
+  // ⌘Enter による意図しないワンキー承認を防ぐため、ユーザーが明示選択するまでは COMMENT を初期値にする
+  return 'COMMENT'
+}
+
+export function computeFindingStableKey(finding: AiFinding): string {
+  const raw = `${finding.severity}|${finding.file || ''}|${finding.title}|${(finding.codeQuote || '').slice(0, 80)}`
+  let h = 2166136261
+  for (let i = 0; i < raw.length; i++) {
+    h ^= raw.charCodeAt(i)
+    h = Math.imul(h, 16777619)
+  }
+  return `fnd-${(h >>> 0).toString(36)}`
+}
+
+function findAnalysisFindingByKey(
+  analysis: AiPrAnalysisResult | null,
+  findingKey: string
+): AiFinding | null {
+  if (!analysis || !findingKey) return null
+  for (const f of analysis.overallVerdict.findings) {
+    if (computeFindingStableKey(f) === findingKey) return f
+  }
+  return null
+}
+
+function findingDraftStateKey(prKey: string, findingKey: string): string {
+  return `${prKey}::${findingKey}`
+}
+
+function getFindingDraftText(prKey: string, findingKey: string, finding: AiFinding): string {
+  const k = findingDraftStateKey(prKey, findingKey)
+  if (Object.hasOwn(state.findingReplyDrafts, k)) {
+    return state.findingReplyDrafts[k]
+  }
+  return buildDefaultFindingReplyDraft(finding)
+}
+
+function lineDraftStateKey(
+  prKey: string,
+  path: string,
+  side: 'LEFT' | 'RIGHT',
+  line: number
+): string {
+  return `${prKey}|${path}::${side}::${line}`
+}
+
 async function openPrDetail(
   prKey: string,
-  options?: { tab?: DetailTab; broadcast?: boolean }
+  options?: {
+    broadcast?: boolean
+    reveal?: { file: string; side?: 'LEFT' | 'RIGHT'; line?: number }
+  }
 ): Promise<void> {
   const changedPr = state.selectedPrKey !== prKey
   state.selectedPrKey = prKey
-  if (options?.tab) {
-    state.detailTab = options.tab
-  } else if (changedPr) {
-    state.detailTab = 'overview'
-  }
   state.detailLoading = true
+
   if (changedPr) {
     state.detail = null
     state.analysis = null
     state.job = null
-    state.selectedDiffFile = ''
-    state.selectedDiffChunk = 0
+    state.activeDiffFile = ''
     state.collapsedDiffDirs.clear()
+    state.collapsedDiffFiles.clear()
+    state.forceExpandedDiffFiles.clear()
     state.expandedOverviewKeys.clear()
-    state.reviewDraft = ''
-    state.generalCommentDraft = ''
+    state.openLineDraftKey = null
+    state.linkedTarget = null
+    state.rightTab = 'summary'
+    state.timelineAuthorFilter = null
+    state.openTimelineReplyThreadId = null
+    state.mediumPane = options?.reveal ? 'diff' : 'summary'
+  }
+  if (options?.reveal) {
+    state.pendingReveal = {
+      file: options.reveal.file,
+      side: options.reveal.side ?? 'RIGHT',
+      line: options.reveal.line ?? null
+    }
   }
   render()
 
   if (options?.broadcast !== false) {
-    void orca.plugin.request('pr.selectInViews', { prKey }).catch(() => {})
+    void orca.plugin
+      .request('pr.selectInViews', {
+        prKey,
+        ...(options?.reveal ? { reveal: options.reveal } : {})
+      })
+      .catch(() => {})
   }
 
   try {
@@ -312,20 +626,26 @@ async function openPrDetail(
     state.analysis = res.analysis
     state.job = res.job
 
-    if (res.detail.files.length > 0 && !state.selectedDiffFile) {
-      const first = res.detail.files[0]
-      state.selectedDiffFile = first.filename
-      if (first.patchDeferred) {
-        void loadDeferredFilePatch(prKey, first)
+    if (res.detail.files.length > 0 && !state.activeDiffFile) {
+      state.activeDiffFile = res.detail.files[0].filename
+    }
+
+    // 超大規模ファイルや大量ファイル PR では初期描画負荷を抑えるため自動折りたたみする（未解決スレッドがあるファイルは隠さない）
+    const filesWithUnresolved = new Set(
+      res.detail.reviewThreads.filter((t) => !t.isResolved && t.path).map((t) => t.path)
+    )
+    for (const f of res.detail.files) {
+      const autoCollapse =
+        !filesWithUnresolved.has(f.filename) &&
+        (f.changes > 450 ||
+          (res.detail.files.length > 35 && res.detail.files.indexOf(f) >= 10))
+      if (autoCollapse && !state.forceExpandedDiffFiles.has(f.filename)) {
+        state.collapsedDiffFiles.add(f.filename)
       }
     }
 
-    if (res.detail.summary.roles.isAuthor) {
-      state.reviewEvent = 'COMMENT'
-    } else if (res.analysis) {
-      state.reviewEvent = res.analysis.overallVerdict.suggestedReviewEvent
-    } else {
-      state.reviewEvent = 'APPROVE'
+    if (!state.reviewEventTouchedByPr[prKey]) {
+      state.reviewEventsByPr[prKey] = getReviewEventForPr(res.detail.summary, res.analysis)
     }
   } catch (err) {
     if (state.selectedPrKey === prKey) {
@@ -338,6 +658,7 @@ async function openPrDetail(
     if (state.selectedPrKey === prKey) {
       state.detailLoading = false
       render()
+      flushPendingDiffReveal()
     }
   }
 }
@@ -378,10 +699,209 @@ async function loadDeferredFilePatch(prKey: string, file: PrChangedFile): Promis
       state.loadingPatchFile = null
     }
     render()
+    flushPendingDiffReveal()
   }
 }
 
+function revealInCenterDiff(params: {
+  file: string
+  side?: 'LEFT' | 'RIGHT'
+  line?: number | null
+}): void {
+  if (!state.detail) return
+  const matched = resolveChangedFileByAiPath(state.detail.files, params.file)
+  if (!matched) return
+
+  state.activeDiffFile = matched.filename
+  state.collapsedDiffFiles.delete(matched.filename)
+  state.forceExpandedDiffFiles.add(matched.filename)
+  for (const dir of Array.from(state.collapsedDiffDirs)) {
+    if (matched.filename.startsWith(`${dir}/`)) {
+      state.collapsedDiffDirs.delete(dir)
+    }
+  }
+
+  if (state.layoutMode === 'm' || state.layoutMode === 'xs') {
+    state.mediumPane = 'diff'
+  }
+  state.treeOpen = false
+
+  const side = params.side ?? 'RIGHT'
+  const line = params.line ?? null
+  state.pendingReveal = { file: matched.filename, side, line }
+  state.linkedTarget = { file: matched.filename, side, line }
+
+  if (matched.patchDeferred) {
+    void loadDeferredFilePatch(state.detail.summary.key, matched)
+    return
+  }
+
+  render()
+  flushPendingDiffReveal()
+}
+
+function flushPendingDiffReveal(): void {
+  const req = state.pendingReveal
+  if (!req || !state.detail) return
+  const fileIdx = state.detail.files.findIndex((f) => f.filename === req.file)
+  if (fileIdx < 0) {
+    state.pendingReveal = null
+    return
+  }
+
+  const rowEl =
+    req.line && req.line > 0
+      ? document.getElementById(`drow-${fileIdx}-${req.side}-${req.line}`)
+      : null
+  const fileEl = document.getElementById(`dfile-${fileIdx}`)
+  const target = rowEl ?? fileEl
+  const scroller = document.getElementById('center-diff-scroll')
+  if (!target || !scroller) return
+
+  state.pendingReveal = null
+  const delta = target.getBoundingClientRect().top - scroller.getBoundingClientRect().top
+  const nextTop = Math.max(0, scroller.scrollTop + delta - Math.round(scroller.clientHeight * 0.25))
+  scroller.scrollTo({
+    top: nextTop,
+    behavior: Math.abs(delta) < scroller.clientHeight * 2 ? 'smooth' : 'auto'
+  })
+
+  target.classList.remove('is-flash')
+  void target.offsetWidth
+  target.classList.add('is-flash')
+}
+
+// --------------------------------------------------------------------------- Stack Operations
+
+function upsertFindingToStack(findingKey: string, finding: AiFinding): void {
+  const det = state.detail
+  if (!det) return
+  const prKey = det.summary.key
+  const rawDraft = getFindingDraftText(prKey, findingKey, finding).trim()
+  if (!rawDraft) {
+    state.banner = { tone: 'warning', message: 'スタックに追加するコメントを入力してください' }
+    render()
+    return
+  }
+
+  const formatted = formatJapanesePrComment(rawDraft)
+  state.findingReplyDrafts[findingDraftStateKey(prKey, findingKey)] = formatted
+
+  const { matchedFile, snippet } = resolveFindingSnippet(det.files, finding)
+  // トークン推定行 (estimated) への誤アンカーを防ぐため、厳密引用一致 (exact) の場合のみインライン行スレッドにする
+  const isExactAnchor = snippet?.source === 'exact'
+  const focusRow = isExactAnchor
+    ? snippet?.rows.find((r) => r.isFocus) ?? snippet?.rows[0] ?? null
+    : null
+  const side: 'LEFT' | 'RIGHT' = focusRow?.kind === 'del' ? 'LEFT' : 'RIGHT'
+  const line =
+    isExactAnchor && focusRow
+      ? side === 'LEFT'
+        ? focusRow.oldLine
+        : focusRow.newLine
+      : null
+
+  const list = [...getStackForPr(prKey)]
+  const existingIdx = list.findIndex(
+    (item) => item.sourceKind === 'finding' && item.findingKey === findingKey
+  )
+
+  const entry: PendingReviewCommentItem = {
+    id: existingIdx >= 0 ? list[existingIdx].id : `stk:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`,
+    prKey,
+    headOid: det.summary.headRefOid,
+    sourceKind: 'finding',
+    findingKey,
+    path: matchedFile?.filename ?? finding.file ?? null,
+    line: line && line > 0 ? line : null,
+    side,
+    body: formatted,
+    codePreview: focusRow?.content.trim() || '',
+    createdAt: Date.now()
+  }
+
+  if (existingIdx >= 0) {
+    list[existingIdx] = entry
+  } else {
+    list.push(entry)
+  }
+
+  state.pendingStacksByPr[prKey] = list
+  state.stackDockExpanded = true
+  syncPrStackToWorker(prKey, true)
+  render()
+}
+
+function addDiffLineCommentToStack(
+  path: string,
+  side: 'LEFT' | 'RIGHT',
+  line: number
+): void {
+  const det = state.detail
+  if (!det) return
+  const prKey = det.summary.key
+  const dKey = lineDraftStateKey(prKey, path, side, line)
+  const raw = (state.lineCommentDrafts[dKey] || '').trim()
+  if (!raw) return
+
+  const fileObj = det.files.find((f) => f.filename === path)
+  const matchedRow =
+    fileObj && fileObj.patchChunks.length > 0
+      ? parseUnifiedPatchLines(fileObj.patchChunks.join('\n')).find((r) =>
+          side === 'LEFT' ? r.oldLine === line : r.newLine === line
+        )
+      : undefined
+
+  const formatted = formatJapanesePrComment(raw)
+  const list = [...getStackForPr(prKey)]
+  list.push({
+    id: `stk:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`,
+    prKey,
+    headOid: det.summary.headRefOid,
+    sourceKind: 'diff_line',
+    path,
+    line,
+    side,
+    body: formatted,
+    ...(matchedRow?.content.trim() ? { codePreview: matchedRow.content.trim() } : {}),
+    createdAt: Date.now()
+  })
+
+  state.pendingStacksByPr[prKey] = list
+  delete state.lineCommentDrafts[dKey]
+  state.openLineDraftKey = null
+  state.stackDockExpanded = true
+  syncPrStackToWorker(prKey, true)
+  render()
+}
+
+function removeStackItem(prKey: string, stackId: string): void {
+  const list = getStackForPr(prKey).filter((item) => item.id !== stackId)
+  state.pendingStacksByPr[prKey] = list
+  if (state.editingStackId === stackId) {
+    state.editingStackId = null
+    state.editingStackDraft = ''
+  }
+  syncPrStackToWorker(prKey, true)
+  render()
+}
+
+function saveEditedStackItem(prKey: string, stackId: string): void {
+  const formatted = formatJapanesePrComment(state.editingStackDraft)
+  if (!formatted) return
+  state.pendingStacksByPr[prKey] = getStackForPr(prKey).map((item) =>
+    item.id === stackId ? { ...item, body: formatted } : item
+  )
+  state.editingStackId = null
+  state.editingStackDraft = ''
+  syncPrStackToWorker(prKey, true)
+  render()
+}
+
+// --------------------------------------------------------------------------- GitHub RPC Handlers
+
 async function handleRefresh(): Promise<void> {
+  if (state.busy) return
   state.busy = true
   state.banner = null
   render()
@@ -445,6 +965,7 @@ async function handleRunAiCheck(prKey: string, refreshNotion = false): Promise<v
 }
 
 async function handleAssignSelf(prKey: string): Promise<void> {
+  if (state.busy) return
   state.busy = true
   render()
   try {
@@ -456,9 +977,7 @@ async function handleAssignSelf(prKey: string): Promise<void> {
         { prKey, forceRefresh: true, markViewed: false },
         { timeoutMs: 90_000 }
       )
-      if (state.selectedPrKey === prKey) {
-        state.detail = det.detail
-      }
+      if (state.selectedPrKey === prKey) state.detail = det.detail
     }
     state.banner = { tone: 'success', message: `${prKey} に自分をアサインしました` }
   } catch (err) {
@@ -473,6 +992,7 @@ async function handleAssignSelf(prKey: string): Promise<void> {
 }
 
 async function handleApplyPreset(prKey: string, presetId: string): Promise<void> {
+  if (state.busy) return
   state.busy = true
   render()
   try {
@@ -503,37 +1023,119 @@ async function handleApplyPreset(prKey: string, presetId: string): Promise<void>
   }
 }
 
-async function handleSubmitReview(): Promise<void> {
+async function handleSubmitBatchReview(): Promise<void> {
+  if (state.busy) return
   const det = state.detail
   if (!det) return
-  const targetKey = det.summary.key
+  const prKey = det.summary.key
   const isAuthor = det.summary.roles.isAuthor
-  const event = isAuthor ? 'COMMENT' : state.reviewEvent
-  const body = state.reviewDraft
-  if (event !== 'APPROVE' && !body.trim()) {
-    state.banner = { tone: 'warning', message: 'コメント本文を入力してください' }
+  const event = isAuthor ? 'COMMENT' : getReviewEventForPr(det.summary, state.analysis)
+  const rawReviewDraft = state.reviewDraftsByPr[prKey] || ''
+  const body = rawReviewDraft.trim()
+  const stackSnapshot = [...getStackForPr(prKey)]
+  const sentStackIds = new Set(stackSnapshot.map((s) => s.id))
+
+  if (event !== 'APPROVE' && !body && stackSnapshot.length === 0) {
+    state.banner = {
+      tone: 'warning',
+      message: 'コメントをスタックに追加するか、総評コメントを入力してください'
+    }
     render()
     return
   }
+
+  const inlineComments: {
+    path: string
+    line: number
+    side: 'LEFT' | 'RIGHT'
+    body: string
+    headOid?: string
+    codePreview?: string
+  }[] = []
+  const generalStackBodies: string[] = []
+
+  for (const item of stackSnapshot) {
+    if (item.path && item.line && item.line > 0) {
+      inlineComments.push({
+        path: item.path,
+        line: item.line,
+        side: item.side,
+        body: item.body,
+        ...(item.headOid ? { headOid: item.headOid } : {}),
+        ...(item.codePreview ? { codePreview: item.codePreview } : {})
+      })
+    } else {
+      const prefix = item.path ? `**\`${item.path}\`**\n\n` : ''
+      generalStackBodies.push(`${prefix}${item.body}`)
+    }
+  }
+
+  const clientRequestId =
+    state.pendingSubmitRequestIdByPr[prKey] ||
+    `sub:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`
+  state.pendingSubmitRequestIdByPr[prKey] = clientRequestId
 
   state.busy = true
   render()
   try {
     const res = await orca.plugin.request(
       'pr.submitReview',
-      { prKey: targetKey, event, body },
+      {
+        prKey,
+        clientRequestId,
+        event,
+        body,
+        expectedHeadOid: det.summary.headRefOid,
+        ...(inlineComments.length > 0 ? { inlineComments } : {}),
+        ...(generalStackBodies.length > 0 ? { generalStackBodies } : {})
+      },
       { timeoutMs: 90_000 }
     )
-    applySnapshot(res.snapshot)
-    if (state.selectedPrKey === targetKey) {
+
+    delete state.pendingSubmitRequestIdByPr[prKey]
+    if (res.snapshot) applySnapshot(res.snapshot)
+    if (res.detail && state.selectedPrKey === prKey) {
       state.detail = res.detail
-      state.reviewDraft = ''
     }
-    state.banner = { tone: 'success', message: `レビュー (${event}) を送信しました` }
+
+    if (!res.submitted && res.headMoved) {
+      state.banner = {
+        tone: 'warning',
+        message: res.headMoved.reason
+      }
+      return
+    }
+
+    // 送信リクエスト中に追加された新しいスタック項目は消さず、送信完了分のみ除去する
+    const remaining = getStackForPr(prKey).filter((s) => !sentStackIds.has(s.id))
+    state.pendingStacksByPr[prKey] = remaining
+    if ((state.reviewDraftsByPr[prKey] || '') === rawReviewDraft) {
+      state.reviewDraftsByPr[prKey] = ''
+    }
+    syncPrStackToWorker(prKey, true)
+
+    if (state.selectedPrKey === prKey && remaining.length === 0) {
+      state.stackDockExpanded = false
+    }
+    const baseMsg =
+      stackSnapshot.length > 0
+        ? `スタック ${stackSnapshot.length} 件を含むレビュー (${event}) をまとめて送信しました`
+        : `レビュー (${event}) を送信しました`
+    state.banner = {
+      tone: 'success',
+      message: res.refreshWarning
+        ? `${baseMsg}（GitHubへの投稿は完了・最新状態の再取得のみ遅延: ${res.refreshWarning}）`
+        : baseMsg
+    }
   } catch (err) {
+    const errText = err instanceof Error ? err.message : String(err)
+    // タイムアウト以外（バリデーションエラー・GraphQLエラー）の場合は次回再送用に新しいリクエスト ID に戻す
+    if (!/timeout|タイムアウト/i.test(errText)) {
+      delete state.pendingSubmitRequestIdByPr[prKey]
+    }
     state.banner = {
       tone: 'danger',
-      message: `レビュー送信失敗: ${err instanceof Error ? err.message : String(err)}`
+      message: `レビュー一括送信失敗: ${errText}`
     }
   } finally {
     state.busy = false
@@ -542,25 +1144,27 @@ async function handleSubmitReview(): Promise<void> {
 }
 
 async function handlePostGeneralComment(): Promise<void> {
+  if (state.busy) return
   const det = state.detail
-  const body = state.generalCommentDraft.trim()
-  if (!det || !body) return
-  const targetKey = det.summary.key
+  if (!det) return
+  const prKey = det.summary.key
+  const body = (state.generalCommentDraftsByPr[prKey] || '').trim()
+  if (!body) return
 
   state.busy = true
   render()
   try {
     const res = await orca.plugin.request(
       'pr.postComment',
-      { prKey: targetKey, body },
+      { prKey, body },
       { timeoutMs: 90_000 }
     )
     applySnapshot(res.snapshot)
-    if (state.selectedPrKey === targetKey) {
+    state.generalCommentDraftsByPr[prKey] = ''
+    if (state.selectedPrKey === prKey) {
       state.detail = res.detail
-      state.generalCommentDraft = ''
     }
-    state.banner = { tone: 'success', message: 'コメントを投稿しました' }
+    state.banner = { tone: 'success', message: '全体コメントを投稿しました' }
   } catch (err) {
     state.banner = {
       tone: 'danger',
@@ -573,6 +1177,7 @@ async function handlePostGeneralComment(): Promise<void> {
 }
 
 async function handleReplyThread(threadId: string): Promise<void> {
+  if (state.busy) return
   const det = state.detail
   const body = (state.threadReplyDrafts[threadId] || '').trim()
   if (!det || !body) return
@@ -588,10 +1193,11 @@ async function handleReplyThread(threadId: string): Promise<void> {
       { timeoutMs: 90_000 }
     )
     applySnapshot(res.snapshot)
-    if (state.selectedPrKey === targetKey) {
-      state.detail = res.detail
-    }
+    if (state.selectedPrKey === targetKey) state.detail = res.detail
     state.threadReplyDrafts[threadId] = ''
+    if (state.openTimelineReplyThreadId === threadId) {
+      state.openTimelineReplyThreadId = null
+    }
     state.banner = {
       tone: 'success',
       message: resolveThread ? 'スレッドに返信し Resolve しました' : 'スレッドに返信しました'
@@ -607,16 +1213,49 @@ async function handleReplyThread(threadId: string): Promise<void> {
   }
 }
 
-async function handleSavePreset(): Promise<void> {
-  const repo = state.presetRepo.trim() || '*'
-  const label = state.presetLabel.trim() || '標準レビュアー'
-  const reviewers = state.presetReviewers
-    .split(/[\n,\s]+/)
-    .map((s) => s.trim().replace(/^@/, ''))
-    .filter(Boolean)
+async function handleToggleThreadResolved(threadId: string, resolved: boolean): Promise<void> {
+  if (state.busy) return
+  const det = state.detail
+  if (!det) return
+  const targetKey = det.summary.key
+  state.busy = true
+  render()
+  try {
+    const res = await orca.plugin.request(
+      'pr.setThreadResolved',
+      { prKey: targetKey, threadId, resolved },
+      { timeoutMs: 60_000 }
+    )
+    applySnapshot(res.snapshot)
+    if (state.selectedPrKey === targetKey) state.detail = res.detail
+  } catch (err) {
+    state.banner = {
+      tone: 'danger',
+      message: `スレッド状態更新失敗: ${err instanceof Error ? err.message : String(err)}`
+    }
+  } finally {
+    state.busy = false
+    render()
+  }
+}
+
+async function handleSavePresetDirect(params?: {
+  id?: string
+  repo: string
+  label: string
+  reviewers: string[]
+}): Promise<void> {
+  const repo = (params?.repo ?? state.presetRepo).trim() || '*'
+  const label = (params?.label ?? state.presetLabel).trim() || 'デフォルトレビュアー'
+  const reviewers =
+    params?.reviewers ??
+    state.presetReviewers
+      .split(/[\n,\s]+/)
+      .map((s) => s.trim().replace(/^@/, ''))
+      .filter(Boolean)
 
   if (reviewers.length === 0) {
-    state.banner = { tone: 'warning', message: 'レビュアーを 1 名以上入力してください' }
+    state.banner = { tone: 'warning', message: 'レビュアーを 1 名以上選択してください' }
     render()
     return
   }
@@ -624,18 +1263,24 @@ async function handleSavePreset(): Promise<void> {
   state.busy = true
   render()
   try {
+    const editId = params ? params.id : state.presetEditId
     const res = await orca.plugin.request('presets.save', {
       preset: {
-        ...(state.presetEditId ? { id: state.presetEditId } : {}),
+        ...(editId ? { id: editId } : {}),
         repo,
         label,
         reviewers
       }
     })
     applySnapshot(res.snapshot)
-    state.presetEditId = ''
-    state.presetReviewers = ''
-    state.banner = { tone: 'success', message: `プリセット「${label}」を保存しました` }
+    if (!params) {
+      state.presetEditId = ''
+      state.presetReviewers = ''
+    }
+    state.banner = {
+      tone: 'success',
+      message: `${repo} の「${label}」(${reviewers.length}名) を保存しました`
+    }
   } catch (err) {
     state.banner = {
       tone: 'danger',
@@ -674,12 +1319,421 @@ async function handleMarkAllRead(): Promise<void> {
   }
 }
 
-// --------------------------------------------------------------------------- HTML Rendering
+// --------------------------------------------------------------------------- GitHub-Style Reviewer Picker (#overlay-root)
 
-function renderCountCircle(count: number, isRed: boolean): string {
-  if (count <= 0) return ''
-  return `<span class="count-circle ${isRed ? 'red' : 'neutral'}">${count}</span>`
+function getFilteredPickerEntries(): PickerItemEntry[] {
+  const q = pickerState.query.trim().replace(/^@/, '').toLowerCase()
+  const entries: PickerItemEntry[] = []
+
+  if (pickerState.mode === 'pr' && state.snapshot) {
+    const presets = matchingPresetsForRepo(state.snapshot.presets, pickerState.repo)
+    for (const p of presets) {
+      if (!q || p.label.toLowerCase().includes(q) || p.reviewers.some((r) => r.toLowerCase().includes(q))) {
+        entries.push({ kind: 'preset', key: `preset:${p.id}`, preset: p })
+      }
+    }
+  }
+
+  const prSummary =
+    pickerState.mode === 'pr'
+      ? state.detail?.summary ?? state.snapshot?.prs.find((p) => p.key === pickerState.prKey)
+      : null
+  const authorLower = (prSummary?.authorLogin || '').toLowerCase()
+  const statusByLower = new Map<string, string>()
+  for (const rs of prSummary?.reviewerStatuses ?? []) {
+    statusByLower.set(rs.login.toLowerCase(), rs.state)
+  }
+
+  const rankedUsers = pickerState.users
+    .filter((u) => {
+      if (authorLower && u.login.toLowerCase() === authorLower) return false
+      if (!q) return true
+      return (
+        u.login.toLowerCase().includes(q) ||
+        (u.name ? u.name.toLowerCase().includes(q) : false)
+      )
+    })
+    .slice()
+    .sort((a, b) => {
+      // トグルごとに行が先頭へ飛んで ↓ Enter 連続操作が壊れないよう、オープン時点の選択状態 (baselineSet) で並びを固定する
+      const aChecked = pickerState.baselineSet.has(a.login.toLowerCase()) ? 0 : 1
+      const bChecked = pickerState.baselineSet.has(b.login.toLowerCase()) ? 0 : 1
+      if (aChecked !== bChecked) return aChecked - bChecked
+      if (q) {
+        const aPref = a.login.toLowerCase().startsWith(q) ? 0 : 1
+        const bPref = b.login.toLowerCase().startsWith(q) ? 0 : 1
+        if (aPref !== bPref) return aPref - bPref
+      }
+      return a.login.localeCompare(b.login)
+    })
+
+  for (const u of rankedUsers) {
+    entries.push({
+      kind: 'user',
+      key: `user:${u.login.toLowerCase()}`,
+      user: u,
+      existingState: statusByLower.get(u.login.toLowerCase()) ?? null
+    })
+  }
+
+  return entries
 }
+
+function openReviewerPicker(params: {
+  mode: 'pr' | 'preset'
+  repo: string
+  prKey?: string
+  presetId?: string
+  presetLabel?: string
+  initialLogins: string[]
+  triggerEl: HTMLElement | null
+  triggerSelector: string
+}): void {
+  const rect = params.triggerEl?.getBoundingClientRect() ?? {
+    top: 64,
+    bottom: 92,
+    left: 260,
+    right: 360
+  }
+
+  const lowerInit = params.initialLogins.map((l) => l.trim().toLowerCase()).filter(Boolean)
+  pickerState.open = true
+  pickerState.mode = params.mode
+  pickerState.repo = params.repo || '*'
+  pickerState.prKey = params.prKey || ''
+  pickerState.presetId = params.presetId || ''
+  pickerState.presetLabel = params.presetLabel || 'デフォルトレビュアー'
+  pickerState.query = ''
+  pickerState.activeKey = ''
+  pickerState.loading = true
+  pickerState.baselineSet = new Set(lowerInit)
+  pickerState.stagedSet = new Set(lowerInit)
+  pickerState.anchorRect = {
+    top: rect.top,
+    bottom: rect.bottom,
+    left: rect.left,
+    right: rect.right
+  }
+  pickerState.triggerSelector = params.triggerSelector
+
+  renderPickerOverlay(true)
+
+  void orca.plugin
+    .request('repo.getReviewerDirectory', { repo: pickerState.repo })
+    .then((res) => {
+      if (!pickerState.open) return
+      // 既存の選択メンバーがディレクトリ外でも落ちないようマージする
+      const map = new Map<string, RepoCollaboratorEntry>()
+      for (const u of res.users) map.set(u.login.toLowerCase(), u)
+      for (const initLogin of params.initialLogins) {
+        const clean = initLogin.trim()
+        if (clean && !map.has(clean.toLowerCase())) {
+          map.set(clean.toLowerCase(), { login: clean, name: null, avatarUrl: '' })
+        }
+      }
+      pickerState.users = Array.from(map.values())
+      pickerState.loading = false
+      const entries = getFilteredPickerEntries()
+      pickerState.activeKey = entries[0]?.key || ''
+      renderPickerListOnly()
+    })
+    .catch(() => {
+      pickerState.loading = false
+      renderPickerListOnly()
+    })
+}
+
+function closeReviewerPicker(restoreFocus = true): void {
+  if (!pickerState.open) return
+  const selector = pickerState.triggerSelector
+  pickerState.open = false
+  const overlay = document.getElementById('overlay-root')
+  if (overlay) overlay.innerHTML = ''
+
+  if (pendingBackgroundRender) {
+    render()
+  }
+  if (restoreFocus && selector) {
+    const el = document.querySelector<HTMLElement>(selector)
+    el?.focus()
+  }
+}
+
+function togglePickerEntryByKey(key: string): void {
+  const entries = getFilteredPickerEntries()
+  const hit = entries.find((e) => e.key === key)
+  if (!hit) return
+
+  if (hit.kind === 'preset') {
+    const presetLowers = hit.preset.reviewers.map((r) => r.toLowerCase())
+    const allAlready = presetLowers.every((l) => pickerState.stagedSet.has(l))
+    for (const l of presetLowers) {
+      if (allAlready) pickerState.stagedSet.delete(l)
+      else pickerState.stagedSet.add(l)
+    }
+  } else {
+    const lower = hit.user.login.toLowerCase()
+    if (pickerState.stagedSet.has(lower)) pickerState.stagedSet.delete(lower)
+    else pickerState.stagedSet.add(lower)
+  }
+  pickerState.activeKey = key
+  renderPickerListOnly()
+}
+
+function resolveCanonicalSelectedLogins(): string[] {
+  const byLower = new Map<string, string>()
+  for (const u of pickerState.users) {
+    byLower.set(u.login.toLowerCase(), u.login)
+  }
+  return Array.from(pickerState.stagedSet).map((l) => byLower.get(l) || l)
+}
+
+async function confirmReviewerPicker(alsoSaveDefault = false): Promise<void> {
+  if (state.busy) return
+  const selectedLogins = resolveCanonicalSelectedLogins()
+  const stagedSnapshot = new Set(pickerState.stagedSet)
+  const mode = pickerState.mode
+  const repo = pickerState.repo
+  const prKey = pickerState.prKey
+  const presetId = pickerState.presetId
+  const presetLabel = pickerState.presetLabel
+  const baseline = new Set(pickerState.baselineSet)
+
+  closeReviewerPicker(true)
+
+  if (mode === 'preset') {
+    state.presetRepo = repo
+    state.presetLabel = presetLabel
+    state.presetReviewers = selectedLogins.join(', ')
+    await handleSavePresetDirect({
+      ...(presetId ? { id: presetId } : {}),
+      repo,
+      label: presetLabel,
+      reviewers: selectedLogins
+    })
+    return
+  }
+
+  if (alsoSaveDefault && selectedLogins.length > 0) {
+    // ユーザーが独自名で作成した別プリセット（「backend」等）を勝手に上書きせず、デフォルトプリセットのみ更新する
+    const defaultPresetId = `preset:default:${repo.toLowerCase()}`
+    const existingDefault = state.snapshot?.presets.find(
+      (p) =>
+        p.id === defaultPresetId ||
+        (p.repo.toLowerCase() === repo.toLowerCase() && p.label === 'デフォルトレビュアー')
+    )
+    await handleSavePresetDirect({
+      id: existingDefault?.id || defaultPresetId,
+      repo,
+      label: 'デフォルトレビュアー',
+      reviewers: selectedLogins
+    })
+  }
+
+  const add = selectedLogins.filter((l) => !baseline.has(l.toLowerCase()))
+  const remove = Array.from(baseline).filter((l) => !stagedSnapshot.has(l))
+  if (add.length === 0 && remove.length === 0) return
+
+  state.busy = true
+  render()
+  try {
+    const res = await orca.plugin.request(
+      'pr.updateReviewRequests',
+      { prKey, add, remove },
+      { timeoutMs: 90_000 }
+    )
+    applySnapshot(res.snapshot)
+    if (res.detail && state.selectedPrKey === prKey) {
+      state.detail = res.detail
+    }
+    state.banner = {
+      tone: 'success',
+      message: `レビュアーを更新しました${res.added.length > 0 ? ` (+${res.added.join(', ')})` : ''}${res.removed.length > 0 ? ` (-${res.removed.join(', ')})` : ''}`
+    }
+  } catch (err) {
+    state.banner = {
+      tone: 'danger',
+      message: `レビュアー更新失敗: ${err instanceof Error ? err.message : String(err)}`
+    }
+  } finally {
+    state.busy = false
+    render()
+  }
+}
+
+function buildPickerListInnerHtml(): string {
+  if (pickerState.loading) {
+    return `<div class="empty-box" style="padding:18px">リポジトリメンバーを取得中...</div>`
+  }
+
+  const entries = getFilteredPickerEntries()
+  if (entries.length === 0) {
+    const manualLogin = pickerState.query.trim().replace(/^@/, '')
+    if (/^[A-Za-z0-9-]+$/.test(manualLogin)) {
+      return `
+        <div class="picker-item active" data-picker-manual="${esc(manualLogin)}">
+          <span class="picker-check">+</span>
+          <span><strong>@${esc(manualLogin)}</strong> を直接追加</span>
+        </div>
+      `
+    }
+    return `<div class="empty-box" style="padding:18px">該当するメンバーが見つかりません（GitHub ID またはローマ字名で検索）</div>`
+  }
+
+  if (!entries.some((e) => e.key === pickerState.activeKey)) {
+    pickerState.activeKey = entries[0].key
+  }
+
+  const presetItems = entries.filter(
+    (e): e is Extract<PickerItemEntry, { kind: 'preset' }> => e.kind === 'preset'
+  )
+  const userItems = entries.filter(
+    (e): e is Extract<PickerItemEntry, { kind: 'user' }> => e.kind === 'user'
+  )
+
+  let html = ''
+  if (presetItems.length > 0) {
+    html += `<div class="picker-group-label">デフォルトプリセット</div>`
+    for (const item of presetItems) {
+      const allSelected =
+        item.preset.reviewers.length > 0 &&
+        item.preset.reviewers.every((r) => pickerState.stagedSet.has(r.toLowerCase()))
+      const isAct = item.key === pickerState.activeKey
+      html += `
+        <div
+          class="picker-item ${allSelected ? 'checked' : ''} ${isAct ? 'active' : ''}"
+          role="option"
+          aria-selected="${allSelected}"
+          data-picker-key="${esc(item.key)}"
+        >
+          <span class="picker-check">✓</span>
+          <div class="picker-user-info">
+            <span class="picker-login">★ ${esc(item.preset.label)}</span>
+            <span class="picker-name">(${item.preset.reviewers.length}名: ${esc(item.preset.reviewers.join(', '))})</span>
+          </div>
+        </div>
+      `
+    }
+  }
+
+  if (userItems.length > 0) {
+    html += `<div class="picker-group-label">リポジトリメンバー (${userItems.length})</div>`
+    for (const item of userItems) {
+      const lower = item.user.login.toLowerCase()
+      const checked = pickerState.stagedSet.has(lower)
+      const isAct = item.key === pickerState.activeKey
+      const stBadge =
+        item.existingState === 'APPROVED'
+          ? `<span class="pill success">承認済</span>`
+          : item.existingState === 'CHANGES_REQUESTED'
+            ? `<span class="pill danger">変更要求</span>`
+            : item.existingState === 'COMMENTED'
+              ? `<span class="pill accent">コメント済</span>`
+              : ''
+      html += `
+        <div
+          class="picker-item ${checked ? 'checked' : ''} ${isAct ? 'active' : ''}"
+          role="option"
+          aria-selected="${checked}"
+          data-picker-key="${esc(item.key)}"
+        >
+          <span class="picker-check">✓</span>
+          ${renderAvatarImg(item.user.login)}
+          <div class="picker-user-info">
+            <span class="picker-login">${esc(item.user.login)}</span>
+            ${item.user.name ? `<span class="picker-name">${esc(item.user.name)}</span>` : ''}
+          </div>
+          ${stBadge}
+        </div>
+      `
+    }
+  }
+
+  return html
+}
+
+function renderPickerListOnly(): void {
+  const listEl = document.getElementById('picker-list')
+  if (listEl) {
+    listEl.innerHTML = buildPickerListInnerHtml()
+    const activeEl = listEl.querySelector<HTMLElement>('.picker-item.active')
+    activeEl?.scrollIntoView({ block: 'nearest' })
+  }
+  const countEl = document.getElementById('picker-selected-count')
+  if (countEl) {
+    countEl.textContent = `選択中 ${pickerState.stagedSet.size} 名`
+  }
+  hydrateMissingAvatarsInDom()
+}
+
+function renderPickerOverlay(focusInput = false): void {
+  const overlay = document.getElementById('overlay-root')
+  if (!overlay) return
+  if (!pickerState.open) {
+    overlay.innerHTML = ''
+    return
+  }
+
+  const vw = window.innerWidth
+  const vh = window.innerHeight
+  const popW = Math.min(350, vw - 16)
+  const left = Math.max(8, Math.min(vw - popW - 8, pickerState.anchorRect.right - popW))
+  const spaceBelow = vh - pickerState.anchorRect.bottom - 12
+  const top =
+    spaceBelow >= 300
+      ? pickerState.anchorRect.bottom + 6
+      : Math.max(10, pickerState.anchorRect.top - Math.min(440, vh - 24))
+
+  const titleText =
+    pickerState.mode === 'preset'
+      ? `デフォルトレビュアー設定 (${pickerState.repo})`
+      : `レビュアーを選択 (${pickerState.repo})`
+
+  overlay.innerHTML = `
+    <div class="picker-backdrop" data-picker-action="cancel"></div>
+    <div class="picker-popover" role="dialog" aria-label="${esc(titleText)}" style="top:${top}px;left:${left}px">
+      <div class="picker-head">
+        <span>${esc(titleText)}</span>
+        <span id="picker-selected-count" class="pr-repo-num">選択中 ${pickerState.stagedSet.size} 名</span>
+      </div>
+      <div class="picker-search-wrap">
+        <input
+          id="picker-search-input"
+          class="search-input"
+          type="search"
+          role="combobox"
+          aria-expanded="true"
+          placeholder="GitHub ID・名前で検索... (↑↓選択 / Enter切替 / ⌘Enter決定)"
+          value="${esc(pickerState.query)}"
+          autocomplete="off"
+        />
+      </div>
+      <div id="picker-list" class="picker-list" role="listbox" aria-multiselectable="true">
+        ${buildPickerListInnerHtml()}
+      </div>
+      <div class="picker-foot">
+        <span class="picker-kbd-hint">↑↓ 移動 · Enter 選択 · ⌘Enter 決定 · Esc 閉じる</span>
+        <div class="badges-row">
+          ${
+            pickerState.mode === 'pr'
+              ? `<button type="button" class="btn xs" data-picker-action="confirm-and-save-default" title="このリポジトリのデフォルトとしても保存">デフォルト保存＋適用</button>`
+              : ''
+          }
+          <button type="button" class="btn xs ghost" data-picker-action="cancel">Esc キャンセル</button>
+          <button type="button" class="btn xs primary" data-picker-action="confirm">決定</button>
+        </div>
+      </div>
+    </div>
+  `
+
+  hydrateMissingAvatarsInDom()
+  if (focusInput) {
+    const inp = document.getElementById('picker-search-input') as HTMLInputElement | null
+    inp?.focus()
+  }
+}
+
+// --------------------------------------------------------------------------- Reviewer 1-Line Fitter
 
 function fitReviewerRowsInDom(): void {
   const rows = document.querySelectorAll<HTMLElement>('[data-reviewer-row="1"]')
@@ -688,9 +1742,7 @@ function fitReviewerRowsInDom(): void {
     const overflowEl = row.querySelector<HTMLElement>('[data-roverflow="1"]')
     const sepEl = row.querySelector<HTMLElement>('.reviewer-pin-sep')
 
-    for (const chip of chips) {
-      chip.hidden = false
-    }
+    for (const chip of chips) chip.hidden = false
 
     const baseOverflow = Number(row.dataset.baseOverflow || '0')
     const baseLogins = (row.dataset.baseOverflowLogins || '')
@@ -704,7 +1756,12 @@ function fitReviewerRowsInDom(): void {
       overflowEl.title = baseLogins.join(', ')
     }
 
-    if (row.clientWidth > 0 && row.scrollWidth > row.clientWidth + 1 && chips.length > 0 && overflowEl) {
+    if (
+      row.clientWidth > 0 &&
+      row.scrollWidth > row.clientWidth + 1 &&
+      chips.length > 0 &&
+      overflowEl
+    ) {
       const extraHidden: string[] = []
       overflowEl.hidden = false
       for (let i = chips.length - 1; i >= 0; i--) {
@@ -724,6 +1781,13 @@ function fitReviewerRowsInDom(): void {
       sepEl.hidden = !anyVisibleChip && !hasOverflow
     }
   }
+}
+
+// --------------------------------------------------------------------------- Left Column Rendering
+
+function renderCountCircle(count: number, isRed: boolean): string {
+  if (count <= 0) return ''
+  return `<span class="count-circle ${isRed ? 'red' : 'neutral'}">${count}</span>`
 }
 
 function renderPrCardReviewerRowHtml(pr: PrSummaryCard, viewerLogin: string | null): string {
@@ -790,7 +1854,25 @@ function renderPrCardReviewerRowHtml(pr: PrSummaryCard, viewerLogin: string | nu
   `
 }
 
-function renderPrCardHtml(pr: PrSummaryCard, presets: RepoReviewerPreset[]): string {
+function getVisibleLeftPrList(snap: DashboardSnapshot): PrSummaryCard[] {
+  if (state.prefs.activeTab === 'inbox') {
+    return filterInboxPrs(snap.prs, {
+      query: state.searchQuery,
+      includeApprovedByMe: state.prefs.includeApprovedByMe,
+      includeDrafts: state.prefs.includeDrafts
+    })
+  }
+  if (state.prefs.activeTab === 'mine') {
+    return filterMyPrs(snap.prs, state.searchQuery)
+  }
+  return []
+}
+
+function renderPrCardHtml(
+  pr: PrSummaryCard,
+  presets: RepoReviewerPreset[],
+  isKbdFocused: boolean
+): string {
   const isSelected = state.selectedPrKey === pr.key
   const verdictBadge = pr.aiVerdict ? verdictBadgeInfo(pr.aiVerdict) : null
   const decisionBadge = reviewDecisionBadgeInfo(pr.reviewDecision)
@@ -799,39 +1881,33 @@ function renderPrCardHtml(pr: PrSummaryCard, presets: RepoReviewerPreset[]): str
   const isSelfAssigned =
     Boolean(viewer) && pr.assignees.some((a) => a.toLowerCase() === viewer!.toLowerCase())
   const aiRunning = pr.aiStatus === 'running' || pr.aiStatus === 'queued'
+  const stackedCount = getStackForPr(pr.key).length
 
   const unreadBadges: string[] = []
-  if (pr.unread.neverViewed) {
-    unreadBadges.push(`<span class="pill unread-label">未読</span>`)
-  }
-  if (pr.unread.hasNewApproval) {
-    unreadBadges.push(`<span class="pill success">新着承認</span>`)
-  }
-  if (pr.unread.hasNewChangesRequested) {
-    unreadBadges.push(`<span class="pill danger">変更要求</span>`)
-  }
-  if (pr.unread.hasNewComment) {
-    unreadBadges.push(`<span class="pill accent">新着コメント</span>`)
-  }
+  if (pr.unread.neverViewed) unreadBadges.push(`<span class="pill unread-label">未読</span>`)
+  if (pr.unread.hasNewApproval) unreadBadges.push(`<span class="pill success">新着承認</span>`)
+  if (pr.unread.hasNewChangesRequested) unreadBadges.push(`<span class="pill danger">変更要求</span>`)
+  if (pr.unread.hasNewComment) unreadBadges.push(`<span class="pill accent">新着コメント</span>`)
   if (!pr.unread.neverViewed && pr.unread.hasNewReviewRequest) {
     unreadBadges.push(`<span class="pill warning">新規依頼</span>`)
   }
-
-  const reviewerRowHtml = renderPrCardReviewerRowHtml(pr, viewer)
+  if (stackedCount > 0) {
+    unreadBadges.push(`<span class="pill warning">送信待ち ${stackedCount}</span>`)
+  }
 
   const presetButtons =
     pr.roles.isAuthor && presets.length > 0
       ? presets
-          .slice(0, 2)
+          .slice(0, 1)
           .map(
             (p) =>
-              `<button type="button" class="btn xs" data-action="apply-preset" data-pr="${esc(pr.key)}" data-preset="${esc(p.id)}" title="${esc(p.reviewers.join(', '))}">${esc(p.label)}を一発セット</button>`
+              `<button type="button" class="btn xs" data-action="apply-preset" data-pr="${esc(pr.key)}" data-preset="${esc(p.id)}" title="${esc(p.reviewers.join(', '))}">${esc(p.label)}をセット</button>`
           )
           .join('')
       : ''
 
   return `
-    <article class="pr-card ${pr.unread.isUnread ? 'unread' : ''} ${isSelected ? 'selected' : ''}">
+    <article class="pr-card ${pr.unread.isUnread ? 'unread' : ''} ${isSelected ? 'selected' : ''} ${isKbdFocused ? 'kbd-focus' : ''}" data-card-pr="${esc(pr.key)}">
       <div class="pr-card-top">
         <div class="badges-row">
           <span class="pr-repo-num">${esc(pr.repo)} #${pr.number}</span>
@@ -845,33 +1921,24 @@ function renderPrCardHtml(pr: PrSummaryCard, presets: RepoReviewerPreset[]): str
 
       <button type="button" class="pr-title-btn" data-action="open-pr" data-pr="${esc(pr.key)}">${esc(pr.title)}</button>
 
-      ${pr.aiVerdictHeadline ? `<div class="pr-repo-num">AI: ${esc(pr.aiVerdictHeadline)}</div>` : ''}
-
       <div class="pr-meta-line">
         <span class="author-inline">${renderAvatarImg(pr.authorLogin)}<span>${esc(pr.authorLogin)}</span></span>
-        <span>${esc(pr.headRefName)} → ${esc(pr.baseRefName)}</span>
-        <span>+${pr.additions} / -${pr.deletions} (${pr.changedFiles} files)</span>
+        <span>+${pr.additions} / -${pr.deletions} (${pr.changedFiles})</span>
         ${pr.unresolvedThreadCount > 0 ? `<span class="pill warning">未解決 ${pr.unresolvedThreadCount}</span>` : ''}
-        ${pr.notionUrls.length > 0 ? `<span class="pill accent">Notion連携</span>` : ''}
         ${decisionBadge ? `<span class="pill ${decisionBadge.tone}">${esc(decisionBadge.label)}</span>` : ''}
         ${ciBadge ? `<span class="pill ${ciBadge.tone}">${esc(ciBadge.label)}</span>` : ''}
       </div>
 
-      ${reviewerRowHtml}
+      ${renderPrCardReviewerRowHtml(pr, viewer)}
 
       <div class="pr-card-top">
         <div class="badges-row">
           <button type="button" class="btn xs ghost" data-action="run-ai" data-pr="${esc(pr.key)}" ${aiRunning ? 'disabled' : ''}>${aiRunning ? 'AI実行中' : 'AIチェック'}</button>
-          ${
-            pr.roles.isAuthor && pr.unresolvedThreadCount > 0
-              ? `<button type="button" class="btn xs" data-action="open-pr-comments" data-pr="${esc(pr.key)}">コメント妥当性 (${pr.unresolvedThreadCount})</button>`
-              : ''
-          }
         </div>
         <div class="badges-row">
           ${
             pr.roles.isAuthor && !isSelfAssigned
-              ? `<button type="button" class="btn xs" data-action="assign-self" data-pr="${esc(pr.key)}">自分をアサイン</button>`
+              ? `<button type="button" class="btn xs" data-action="assign-self" data-pr="${esc(pr.key)}">自分アサイン</button>`
               : ''
           }
           ${presetButtons}
@@ -885,115 +1952,46 @@ function buildLeftListContentHtml(snap: DashboardSnapshot): string {
   const hiddenCounts = countHiddenInboxPrs(snap.prs)
 
   if (state.prefs.activeTab === 'inbox') {
-    const inboxList = filterInboxPrs(snap.prs, {
-      query: state.searchQuery,
-      includeApprovedByMe: state.prefs.includeApprovedByMe,
-      includeDrafts: state.prefs.includeDrafts
-    })
+    const inboxList = getVisibleLeftPrList(snap)
     return inboxList.length === 0
       ? `<div class="empty-box">
           <div>表示対象のレビュー依頼 PR はありません</div>
           <div class="pr-repo-num">承認済み (${hiddenCounts.approvedByMeCount}件) や下書き (${hiddenCounts.draftCount}件) は上のトグルから表示できます。</div>
         </div>`
       : inboxList
-          .map((pr) => renderPrCardHtml(pr, matchingPresetsForRepo(snap.presets, pr.repo)))
+          .map((pr, idx) =>
+            renderPrCardHtml(
+              pr,
+              matchingPresetsForRepo(snap.presets, pr.repo),
+              idx === state.kbdPrIndex
+            )
+          )
           .join('')
   }
 
   if (state.prefs.activeTab === 'mine') {
-    const myPrs = filterMyPrs(snap.prs, state.searchQuery)
+    const myPrs = getVisibleLeftPrList(snap)
     return myPrs.length === 0
       ? `<div class="empty-box"><div>自分が作成した Open PR はありません</div></div>`
       : myPrs
-          .map((pr) => renderPrCardHtml(pr, matchingPresetsForRepo(snap.presets, pr.repo)))
+          .map((pr, idx) =>
+            renderPrCardHtml(
+              pr,
+              matchingPresetsForRepo(snap.presets, pr.repo),
+              idx === state.kbdPrIndex
+            )
+          )
           .join('')
   }
 
   return renderPresetsAndNotificationsHtml(snap)
 }
 
-function renderLeftPaneHtml(snap: DashboardSnapshot): string {
-  const badgeStats = computeTabBadgeStats(snap.prs)
-  const hiddenCounts = countHiddenInboxPrs(snap.prs)
-
-  const inboxBadgeHtml = renderCountCircle(
-    badgeStats.inboxUnapprovedCount,
-    badgeStats.inboxHasUnread && badgeStats.inboxUnapprovedCount > 0
-  )
-
-  const myBadgeHtml =
-    badgeStats.myUnreadOrNewCount > 0
-      ? renderCountCircle(badgeStats.myUnreadOrNewCount, true)
-      : badgeStats.myTotalCount > 0
-        ? renderCountCircle(badgeStats.myTotalCount, false)
-        : ''
-
-  const notifBadgeHtml =
-    snap.unreadTotal > 0 ? renderCountCircle(snap.unreadTotal, true) : ''
-
-  const filterBar =
-    state.prefs.activeTab === 'inbox'
-      ? `
-      <div class="filter-bar">
-        <button type="button" class="filter-toggle ${state.prefs.includeApprovedByMe ? 'active' : ''}" data-action="toggle-approved">
-          ${state.prefs.includeApprovedByMe ? '✓ 承認済みを含める' : '承認済みを含める'} (${hiddenCounts.approvedByMeCount})
-        </button>
-        <button type="button" class="filter-toggle ${state.prefs.includeDrafts ? 'active' : ''}" data-action="toggle-drafts">
-          ${state.prefs.includeDrafts ? '✓ 下書きを含める' : '下書きを含める'} (${hiddenCounts.draftCount})
-        </button>
-      </div>
-    `
-      : ''
-
-  const listContent = buildLeftListContentHtml(snap)
-  const pollMin = Math.round((snap.settings.pollIntervalSeconds || 180) / 60)
-  const rateText =
-    typeof snap.rateLimitRemaining === 'number' ? ` · API残枠 ${snap.rateLimitRemaining}` : ''
-
-  return `
-    <aside class="left-pane" id="left-pane" style="width: ${state.prefs.leftWidth}px">
-      <div class="left-controls">
-        <input
-          id="search-input"
-          class="search-input"
-          type="search"
-          placeholder="タイトル・リポジトリ・#番号・ブランチ名で絞り込み..."
-          value="${esc(state.searchQuery)}"
-        />
-      </div>
-
-      <nav class="nav-tabs" aria-label="PR メニュー">
-        <button type="button" class="nav-tab ${state.prefs.activeTab === 'inbox' ? 'active' : ''}" data-action="switch-tab" data-tab="inbox">
-          <span>レビュー依頼</span>${inboxBadgeHtml}
-        </button>
-        <button type="button" class="nav-tab ${state.prefs.activeTab === 'mine' ? 'active' : ''}" data-action="switch-tab" data-tab="mine">
-          <span>自分の PR</span>${myBadgeHtml}
-        </button>
-        <button type="button" class="nav-tab ${state.prefs.activeTab === 'presets' ? 'active' : ''}" data-action="switch-tab" data-tab="presets">
-          <span>設定・通知</span>${notifBadgeHtml}
-        </button>
-      </nav>
-
-      ${filterBar}
-
-      <div class="left-scroll" id="left-scroll">
-        ${listContent}
-      </div>
-
-      <footer class="left-footer">
-        <div>自動監視: ${pollMin}分間隔 · リポジトリ ${snap.monitoredRepos.length}件${rateText}${snap.lastSyncedAt ? ` · 更新 ${esc(formatRelativeTime(snap.lastSyncedAt))}` : ''}</div>
-        ${state.compact ? `<div>ヒント: 中央タブバーの「＋ → PR Reviews」で左一覧＋中央詳細の2ペインで開けます</div>` : ''}
-      </footer>
-    </aside>
-  `
-}
-
 function renderPresetsAndNotificationsHtml(snap: DashboardSnapshot): string {
-  const repoChips = snap.monitoredRepos
-    .slice(0, 8)
+  const repoOptions = snap.monitoredRepos
     .map(
       (r) =>
-        `<button type="button" class="btn xs ghost" data-action="pick-preset-repo" data-repo="${esc(r)}">${esc(r)}</button>`
+        `<option value="${esc(r)}" ${state.presetRepo === r ? 'selected' : ''}>${esc(r)}</option>`
     )
     .join('')
 
@@ -1007,7 +2005,12 @@ function renderPresetsAndNotificationsHtml(snap: DashboardSnapshot): string {
             <strong>${esc(p.label)}</strong>
           </div>
           <div class="badges-row">
-            <button type="button" class="btn xs ghost" data-action="edit-preset" data-preset="${esc(p.id)}">編集</button>
+            <button
+              type="button"
+              class="btn xs"
+              data-action="open-preset-member-picker"
+              data-preset="${esc(p.id)}"
+            >メンバー検索で編集</button>
             <button type="button" class="btn xs ghost" data-action="delete-preset" data-preset="${esc(p.id)}">削除</button>
           </div>
         </div>
@@ -1023,7 +2026,7 @@ function renderPresetsAndNotificationsHtml(snap: DashboardSnapshot): string {
     snap.notifications.length === 0
       ? `<div class="pr-repo-num">通知履歴はまだありません。</div>`
       : snap.notifications
-          .slice(0, 35)
+          .slice(0, 30)
           .map(
             (n) => `
           <div class="pr-card ${!n.read ? 'unread' : ''}">
@@ -1043,24 +2046,25 @@ function renderPresetsAndNotificationsHtml(snap: DashboardSnapshot): string {
 
   return `
     <div class="section-card">
-      <h3 class="section-card-title">リポジトリ別ワンクリック・レビュアー登録</h3>
-      <div class="pr-repo-num">自分の PR で複数メンバーをワンクリック設定するボタンを追加します。</div>
-      ${repoChips ? `<div class="badges-row">${repoChips}<button type="button" class="btn xs ghost" data-action="pick-preset-repo" data-repo="*">* (共通)</button></div>` : ''}
+      <h3 class="section-card-title">リポジトリ別デフォルトレビュアー設定</h3>
+      <div class="pr-repo-num">GitHub と同じメンバー検索 UI（キーボード ↑↓ / Enter / Esc 対応）でリポジトリのデフォルトレビュアーを設定できます。</div>
       <div class="form-field">
-        <label class="form-label">対象リポジトリ (owner/repo または *)</label>
-        <input id="preset-repo-input" class="text-input" type="text" value="${esc(state.presetRepo)}" placeholder="owner/repo" />
+        <label class="form-label">対象リポジトリ</label>
+        <select id="preset-repo-select" class="select-input">
+          ${repoOptions}
+          <option value="*" ${state.presetRepo === '*' ? 'selected' : ''}>* (全リポジトリ共通)</option>
+        </select>
       </div>
       <div class="form-field">
-        <label class="form-label">ボタン名</label>
-        <input id="preset-label-input" class="text-input" type="text" value="${esc(state.presetLabel)}" placeholder="チーム標準レビュアー" />
-      </div>
-      <div class="form-field">
-        <label class="form-label">レビュアー（カンマ区切りの GitHub ID）</label>
-        <input id="preset-reviewers-input" class="text-input" type="text" value="${esc(state.presetReviewers)}" placeholder="alice, bob, charlie" />
+        <label class="form-label">プリセット名</label>
+        <input id="preset-label-input" class="text-input" type="text" value="${esc(state.presetLabel)}" placeholder="デフォルトレビュアー" />
       </div>
       <div class="badges-row">
-        <button type="button" class="btn primary" data-action="save-preset" ${state.busy ? 'disabled' : ''}>${state.presetEditId ? 'プリセットを更新' : 'プリセットを登録'}</button>
-        ${state.presetEditId ? `<button type="button" class="btn ghost" data-action="cancel-preset-edit">キャンセル</button>` : ''}
+        <button
+          type="button"
+          class="btn primary"
+          data-action="open-new-preset-picker"
+        >メンバーを検索して設定 ⚙</button>
       </div>
       ${presetRows}
     </div>
@@ -1075,723 +2079,95 @@ function renderPresetsAndNotificationsHtml(snap: DashboardSnapshot): string {
   `
 }
 
-function renderDetailPaneHtml(snap: DashboardSnapshot): string {
-  if (!state.selectedPrKey) {
-    return `
-      <main class="detail-pane">
-        <div class="detail-empty">
-          <strong>PR が選択されていません</strong>
-          <div>左の一覧から PR のタイトルをクリックすると、ここに詳細・差分・AI 要約解説が表示されます。</div>
-        </div>
-      </main>
-    `
-  }
+function renderLeftColumnHtml(snap: DashboardSnapshot): string {
+  const badgeStats = computeTabBadgeStats(snap.prs)
+  const hiddenCounts = countHiddenInboxPrs(snap.prs)
 
-  const summary =
-    state.detail?.summary ?? snap.prs.find((p) => p.key === state.selectedPrKey) ?? null
-
-  if (!summary) {
-    return `
-      <main class="detail-pane">
-        <div class="detail-empty"><div>PR 情報を読み込んでいます...</div></div>
-      </main>
-    `
-  }
-
-  const repoPresets = matchingPresetsForRepo(snap.presets, summary.repo)
-  const isSelfAssigned =
-    Boolean(snap.viewerLogin) &&
-    summary.assignees.some((a) => a.toLowerCase() === snap.viewerLogin!.toLowerCase())
-  const ciBadge = ciBadgeInfo(summary.ciState)
-
-  const reviewerChips = summary.reviewerStatuses
-    .filter((rs) => !rs.isBot && rs.login.toLowerCase() !== 'github-actions')
-    .map((rs) => {
-      const pres = reviewerStatusPresentation(rs)
-      return `<span class="reviewer-chip ${pres.tone}" data-rchip="1" data-login="${esc(rs.login)}" title="${esc(rs.login)}: ${esc(pres.statusText)}">${renderAvatarImg(rs.login)}<span>${esc(pres.symbol)} ${esc(rs.login)}</span></span>`
-    })
-    .join('')
-
-  const detail = state.detail
-  const commentTotal = detail ? detail.reviewThreads.length + detail.issueComments.length : 0
-
-  const activeJobForPr =
-    state.job && state.job.prKey === summary.key
-      ? state.job
-      : snap.activeJobs.find((j) => j.prKey === summary.key) ?? null
-  const aiRunningHere = Boolean(
-    (activeJobForPr && activeJobForPr.stage !== 'completed' && activeJobForPr.stage !== 'failed') ||
-      summary.aiStatus === 'running' ||
-      summary.aiStatus === 'queued'
+  const inboxBadgeHtml = renderCountCircle(
+    badgeStats.inboxUnapprovedCount,
+    badgeStats.inboxHasUnread && badgeStats.inboxUnapprovedCount > 0
   )
+  const myBadgeHtml =
+    badgeStats.myUnreadOrNewCount > 0
+      ? renderCountCircle(badgeStats.myUnreadOrNewCount, true)
+      : badgeStats.myTotalCount > 0
+        ? renderCountCircle(badgeStats.myTotalCount, false)
+        : ''
+  const notifBadgeHtml = snap.unreadTotal > 0 ? renderCountCircle(snap.unreadTotal, true) : ''
 
-  let bodyHtml = ''
-  if (state.detailLoading && !detail) {
-    bodyHtml = `<div class="empty-box"><div>詳細・ファイル差分・スレッドを取得しています...</div></div>`
-  } else if (detail) {
-    if (state.detailTab === 'overview')
-      bodyHtml = renderDetailOverviewHtml(detail, state.analysis)
-    else if (state.detailTab === 'diff') bodyHtml = renderDetailDiffHtml(detail, state.analysis)
-    else if (state.detailTab === 'comments')
-      bodyHtml = renderDetailCommentsHtml(detail, state.analysis)
-    else bodyHtml = renderDetailReviewHtml(detail, state.analysis)
-  }
-
-  const errorBanner =
-    state.job && state.job.stage === 'failed'
-      ? `<div class="callout-box danger">
-          <strong>AI チェックエラー</strong>
-          <div>${esc(state.job.stageLabel)}</div>
-        </div>`
-      : ''
-
-  return `
-    <main class="detail-pane">
-      <header class="detail-header">
-        <div class="pr-card-top">
-          <div class="badges-row">
-            ${state.compact ? `<button type="button" class="btn xs" data-action="back-to-list">← 一覧へ戻る</button>` : ''}
-            <span class="pr-repo-num">${esc(summary.repo)} #${summary.number}</span>
-            ${summary.isDraft ? `<span class="pill neutral">Draft</span>` : ''}
-            ${summary.mergeable ? `<span class="pill neutral">${esc(summary.mergeable)}</span>` : ''}
-            ${ciBadge ? `<span class="pill ${ciBadge.tone}">${esc(ciBadge.label)}</span>` : ''}
-          </div>
-          <div class="badges-row">
-            <button
-              type="button"
-              class="btn xs"
-              data-action="run-ai"
-              data-pr="${esc(summary.key)}"
-              data-refresh-notion="1"
-              ${aiRunningHere ? 'disabled' : ''}
-              title="${esc(activeJobForPr?.stageLabel || '')}"
-            >
-              ${aiRunningHere ? 'AI 解析中...' : state.analysis ? 'AI 再チェック' : 'AI チェック実行'}
-            </button>
-            <a href="#" role="link" tabindex="0" class="ext-link" data-external-url="${esc(summary.url)}">GitHub で開く ↗</a>
-          </div>
-        </div>
-
-        <h2 class="detail-title">${esc(summary.title)}</h2>
-
-        <div class="pr-meta-line">
-          <span class="author-inline">${renderAvatarImg(summary.authorLogin, 'md')}<span>${esc(summary.authorLogin)}</span></span>
-          <span>${esc(summary.headRefName)} → ${esc(summary.baseRefName)}</span>
-          <span>+${summary.additions} / -${summary.deletions} (${summary.changedFiles} files)</span>
-        </div>
-
-        <div class="reviewer-row-1line" data-reviewer-row="1" data-base-overflow="0" data-base-overflow-logins="">
-          ${reviewerChips || `<span class="pr-repo-num">レビュアー未設定</span>`}
-          <span class="reviewer-overflow-pill" data-roverflow="1" hidden>+0人</span>
-        </div>
-
-        ${
-          summary.roles.isAuthor
-            ? `<div class="badges-row">
-                ${
-                  !isSelfAssigned
-                    ? `<button type="button" class="btn xs" data-action="assign-self" data-pr="${esc(summary.key)}">自分をアサイン</button>`
-                    : `<span class="pill neutral">自分アサイン済</span>`
-                }
-                ${repoPresets
-                  .map(
-                    (p) =>
-                      `<button type="button" class="btn xs primary" data-action="apply-preset" data-pr="${esc(summary.key)}" data-preset="${esc(p.id)}">${esc(p.label)}を一発セット (${p.reviewers.length}名)</button>`
-                  )
-                  .join('')}
-                ${
-                  repoPresets.length === 0
-                    ? `<button type="button" class="btn xs" data-action="jump-preset-setup" data-repo="${esc(summary.repo)}">＋ 指定レビュアーを登録</button>`
-                    : ''
-                }
-              </div>`
-            : ''
-        }
-
-        <div class="detail-subtabs">
-          <button type="button" class="nav-tab ${state.detailTab === 'overview' ? 'active' : ''}" data-action="switch-detail-tab" data-dtab="overview">要約・AI判定</button>
-          <button type="button" class="nav-tab ${state.detailTab === 'diff' ? 'active' : ''}" data-action="switch-detail-tab" data-dtab="diff">差分 (${detail ? detail.files.length : summary.changedFiles})</button>
-          <button type="button" class="nav-tab ${state.detailTab === 'comments' ? 'active' : ''}" data-action="switch-detail-tab" data-dtab="comments">コメント (${commentTotal})</button>
-          <button type="button" class="nav-tab ${state.detailTab === 'review' ? 'active' : ''}" data-action="switch-detail-tab" data-dtab="review">レビュー送信</button>
-        </div>
-      </header>
-
-      <div class="detail-body" id="detail-body">
-        ${errorBanner}
-        ${bodyHtml}
-      </div>
-    </main>
-  `
-}
-
-function riskBadgePresentation(risk: 'low' | 'medium' | 'high'): {
-  label: string
-  tone: 'danger' | 'warning' | 'neutral'
-} {
-  if (risk === 'high') return { label: '高リスク', tone: 'danger' }
-  if (risk === 'medium') return { label: '中リスク', tone: 'warning' }
-  return { label: '低リスク', tone: 'neutral' }
-}
-
-function findingSeverityPresentation(severity: 'critical' | 'warning' | 'info'): {
-  label: string
-  tone: 'danger' | 'warning' | 'neutral'
-} {
-  if (severity === 'critical') return { label: '重大', tone: 'danger' }
-  if (severity === 'warning') return { label: '要確認', tone: 'warning' }
-  return { label: '参考', tone: 'neutral' }
-}
-
-function renderRichAiProseHtml(text: string): string {
-  return renderSafeMarkdownHtml(autoBacktickBareCodeIdentifiers(text))
-}
-
-function renderDiffSnippetHtml(snippet: DiffSnippetWindow): string {
-  const rowsHtml = snippet.rows
-    .map((r) => {
-      const lineNo = r.newLine ?? r.oldLine ?? ''
-      const sign = r.kind === 'add' ? '+' : r.kind === 'del' ? '-' : ' '
-      const kindCls = r.kind === 'add' ? 'add' : r.kind === 'del' ? 'del' : ''
-      const focusCls = r.isFocus ? 'is-focus' : ''
-      return `<div class="ov-snippet-row ${kindCls} ${focusCls}"><span class="ov-snippet-gutter">${lineNo}</span><span class="ov-snippet-sign">${sign}</span><span>${esc(r.content)}</span></div>`
-    })
-    .join('')
-  return `<div class="ov-snippet-box">${rowsHtml}</div>`
-}
-
-function renderFindingCardHtml(params: {
-  finding: AiFinding
-  indexKey: string
-  domId?: string
-  files: PrChangedFile[]
-  loadingPatchFile: string | null
-}): string {
-  const { finding: f, indexKey, domId, files, loadingPatchFile } = params
-  const sev = findingSeverityPresentation(f.severity)
-  const { matchedFile, snippet } = resolveFindingSnippet(files, f)
-  const digest = extractFindingDigest(f)
-  const extraKey = `finding-extra:${indexKey}`
-  const isExtraOpen = state.expandedOverviewKeys.has(extraKey)
-
-  const lineBadge = snippet
-    ? `<span class="ov-loc-lines">L${snippet.startLine}${snippet.endLine > snippet.startLine ? `–${snippet.endLine}` : ''}</span>${
-        snippet.source === 'estimated'
-          ? `<span class="ov-loc-est">周辺コード（自動抽出）</span>`
-          : ''
-      }`
-    : ''
-
-  const locationBar =
-    matchedFile || f.file
-      ? `<div class="ov-loc-bar">
-          <span class="ov-loc-file" title="${esc(matchedFile?.filename ?? f.file)}">
-            ${renderFileTypeIconSvg(matchedFile?.filename ?? f.file ?? '')}
-            <span class="ov-loc-path-text">${esc(matchedFile?.filename ?? f.file)}</span>
-            ${lineBadge}
-          </span>
-          ${
-            matchedFile
-              ? `<button type="button" class="btn xs" style="flex-shrink:0" data-action="jump-diff-file" data-file="${esc(matchedFile.filename)}">差分タブで開く →</button>`
-              : ''
-          }
-        </div>`
-      : ''
-
-  let snippetBlock = ''
-  if (snippet) {
-    snippetBlock = renderDiffSnippetHtml(snippet)
-  } else if (matchedFile?.patchDeferred) {
-    snippetBlock = `<div>${
-      loadingPatchFile === matchedFile.filename
-        ? `<span class="pr-repo-num">周辺コードを読み込んでいます...</span>`
-        : `<button type="button" class="btn xs" data-action="load-deferred-patch" data-file="${esc(matchedFile.filename)}">周辺コードを読み込む</button>`
-    }</div>`
-  }
-
-  const extraToggle = digest.extraDetail
-    ? `
-      <button type="button" class="ov-inline-toggle" data-action="toggle-ov-expand" data-ov-key="${esc(extraKey)}">
-        <span>${isExtraOpen ? '▾ 補足説明を閉じる' : '▸ 補足説明を読む'}</span>
-      </button>
-      ${
-        isExtraOpen
-          ? `<div class="ov-inline-drawer"><div class="md-prose muted">${renderRichAiProseHtml(digest.extraDetail)}</div></div>`
-          : ''
-      }
-    `
-    : ''
-
-  return `
-    <article class="ov-finding-card ${sev.tone}" ${domId ? `id="${esc(domId)}"` : ''}>
-      <div class="ov-finding-head">
-        <div class="badges-row">
-          <span class="pill ${sev.tone}">${esc(sev.label)}</span>
-          <h4 class="ov-finding-title">${esc(f.title)}</h4>
-        </div>
-      </div>
-      ${locationBar}
-      ${snippetBlock}
-      <div class="ov-digest-rows">
-        ${
-          digest.problem
-            ? `<div class="ov-digest-row">
-                <span class="ov-digest-tag problem">問題</span>
-                <div class="ov-digest-text">${renderRichAiProseHtml(digest.problem)}</div>
-              </div>`
-            : ''
-        }
-        ${
-          digest.action
-            ? `<div class="ov-digest-row">
-                <span class="ov-digest-tag action">対応</span>
-                <div class="ov-digest-text">${renderRichAiProseHtml(digest.action)}</div>
-              </div>`
-            : ''
-        }
-      </div>
-      ${extraToggle}
-    </article>
-  `
-}
-
-function renderFileTableRowHtml(
-  fe: AiFileExplanation,
-  allFiles: PrChangedFile[],
-  loadingPatchFile: string | null
-): string {
-  const risk = riskBadgePresentation(fe.riskLevel)
-  const matchedFile = resolveChangedFileByAiPath(allFiles, fe.path)
-  const displayPath = matchedFile?.filename ?? fe.path
-  const dir = dirNameOf(displayPath)
-  const base = baseNameOf(displayPath)
-  const rowKey = `file-row:${displayPath}`
-  const isOpen = state.expandedOverviewKeys.has(rowKey)
-
-  let expandedHtml = ''
-  if (isOpen) {
-    const snippet = matchedFile
-      ? extractPrimaryFileSnippet(
-          allFiles,
-          matchedFile,
-          `${fe.changeSummary}\n${fe.technicalDetail}`,
-          fe.codeQuote
-        )
-      : null
-    expandedHtml = `
-      <div class="ov-file-expanded">
-        <div class="md-prose">${renderRichAiProseHtml(fe.changeSummary)}</div>
-        ${
-          fe.technicalDetail
-            ? `<div class="md-prose muted">${renderRichAiProseHtml(fe.technicalDetail)}</div>`
-            : ''
-        }
-        ${
-          snippet
-            ? renderDiffSnippetHtml(snippet)
-            : matchedFile?.patchDeferred
-              ? `<div>${
-                  loadingPatchFile === matchedFile.filename
-                    ? `<span class="pr-repo-num">コードを読み込み中...</span>`
-                    : `<button type="button" class="btn xs" data-action="load-deferred-patch" data-file="${esc(matchedFile.filename)}">変更コードを表示</button>`
-                }</div>`
-              : ''
-        }
+  const filterBar =
+    state.prefs.activeTab === 'inbox'
+      ? `
+      <div class="filter-bar">
+        <button type="button" class="filter-toggle ${state.prefs.includeApprovedByMe ? 'active' : ''}" data-action="toggle-approved">
+          ${state.prefs.includeApprovedByMe ? '✓ 承認済' : '承認済'} (${hiddenCounts.approvedByMeCount})
+        </button>
+        <button type="button" class="filter-toggle ${state.prefs.includeDrafts ? 'active' : ''}" data-action="toggle-drafts">
+          ${state.prefs.includeDrafts ? '✓ 下書き' : '下書き'} (${hiddenCounts.draftCount})
+        </button>
       </div>
     `
-  }
+      : ''
+
+  const pollMin = Math.round((snap.settings.pollIntervalSeconds || 180) / 60)
+  const rateText =
+    typeof snap.rateLimitRemaining === 'number' ? ` · API残 ${snap.rateLimitRemaining}` : ''
 
   return `
-    <div class="ov-file-row-wrap">
-      <div class="ov-file-row" data-action="toggle-ov-expand" data-ov-key="${esc(rowKey)}" title="クリックして詳細と周辺コードを開閉">
-        <span class="ft-chevron">${isOpen ? '▾' : '▸'}</span>
-        <div class="ov-file-row-main" title="${esc(displayPath)}">
-          ${renderFileTypeIconSvg(displayPath)}
-          <span class="ov-file-base">${esc(base)}</span>
-          ${dir ? `<span class="ov-file-dir">${esc(dir)}</span>` : ''}
-        </div>
-        <div class="ov-file-row-summary">${esc(fe.changeSummary)}</div>
-        <div class="ov-file-row-right">
-          ${
-            matchedFile
-              ? `<span class="ft-file-stat"><span class="ft-add">+${matchedFile.additions}</span><span class="ft-del">-${matchedFile.deletions}</span></span>`
-              : ''
-          }
-          <span class="pill ${risk.tone}">${esc(risk.label)}</span>
-          ${
-            matchedFile
-              ? `<button type="button" class="btn xs" data-action="jump-diff-file" data-file="${esc(matchedFile.filename)}">差分 →</button>`
-              : ''
-          }
-        </div>
+    <aside class="col-left" id="left-pane">
+      <div class="rail-bar">
+        <button type="button" class="btn xs" data-action="toggle-left-rail" title="PR 一覧を展開">»</button>
+        ${inboxBadgeHtml}
       </div>
-      ${expandedHtml}
-    </div>
+
+      <div class="left-controls">
+        <input
+          id="search-input"
+          class="search-input"
+          type="search"
+          placeholder="絞り込み... (↑↓ / Enter で選択)"
+          value="${esc(state.searchQuery)}"
+        />
+        ${
+          state.layoutMode !== 'xs'
+            ? `<button type="button" class="btn xs ghost" data-action="toggle-left-rail" title="左リストを折りたたむ">«</button>`
+            : ''
+        }
+      </div>
+
+      <nav class="nav-tabs" aria-label="PR メニュー">
+        <button type="button" class="nav-tab ${state.prefs.activeTab === 'inbox' ? 'active' : ''}" data-action="switch-tab" data-tab="inbox">
+          <span>レビュー依頼</span>${inboxBadgeHtml}
+        </button>
+        <button type="button" class="nav-tab ${state.prefs.activeTab === 'mine' ? 'active' : ''}" data-action="switch-tab" data-tab="mine">
+          <span>自分の PR</span>${myBadgeHtml}
+        </button>
+        <button type="button" class="nav-tab ${state.prefs.activeTab === 'presets' ? 'active' : ''}" data-action="switch-tab" data-tab="presets">
+          <span>設定・通知</span>${notifBadgeHtml}
+        </button>
+      </nav>
+
+      ${filterBar}
+
+      <div class="left-scroll" id="left-scroll">
+        ${buildLeftListContentHtml(snap)}
+      </div>
+
+      <footer class="left-footer">
+        <div>監視 ${pollMin}分間隔 · ${snap.monitoredRepos.length} repos${rateText}${snap.lastSyncedAt ? ` · ${esc(formatRelativeTime(snap.lastSyncedAt))}` : ''}</div>
+      </footer>
+    </aside>
   `
 }
 
-function buildPlainTextPreview(markdown: string, maxLen = 70): string {
-  const plain = (markdown || '')
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/[#*`>\-[\]()]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-  if (!plain) return '本文なし'
-  return plain.length > maxLen ? `${plain.slice(0, maxLen)}…` : plain
-}
+// --------------------------------------------------------------------------- Center Column (Tree + Continuous Syntax-Highlighted Diff)
 
-function renderDetailOverviewHtml(
-  detail: PrDetailData,
-  analysis: AiPrAnalysisResult | null
-): string {
-  const renderedBody = renderSafeMarkdownHtml(detail.body)
-
-  if (!analysis) {
-    return `
-      <div class="ov-container">
-        <div class="callout-box accent">
-          <strong>AI 自動チェック未実行</strong>
-          <div>右上の「AI チェック実行」を押すと、Gemini ドライバーと Claude（Notion MCP 連携）が関連チケットとコード差分を分析し、判定・周辺コード付き指摘・要約を表示します。</div>
-        </div>
-        <section class="ov-summary-card">
-          <h3 class="ov-section-title">PR 本文 (Description)</h3>
-          ${renderedBody ? `<div class="md-prose">${renderedBody}</div>` : '<div class="pr-repo-num">(本文なし)</div>'}
-        </section>
-      </div>
-    `
+function flattenFilesInTreeOrder(nodes: FileTreeNode[], out: PrChangedFile[] = []): PrChangedFile[] {
+  for (const n of nodes) {
+    if (n.kind === 'file') out.push(n.file)
+    else flattenFilesInTreeOrder(n.children, out)
   }
-
-  const vb = verdictBadgeInfo(analysis.overallVerdict.verdict)
-  const analystName = analysis.analystEngine === 'codex' ? 'Codex' : 'Claude'
-  const shortSha = analysis.analyzedHeadOid ? analysis.analyzedHeadOid.slice(0, 7) : ''
-  const analyzedAgo = analysis.analyzedAt ? formatRelativeTime(analysis.analyzedAt) : ''
-
-  const mustLookFindings = analysis.overallVerdict.findings.filter(
-    (f) => f.severity === 'critical' || f.severity === 'warning'
-  )
-  const infoFindings = analysis.overallVerdict.findings.filter((f) => f.severity === 'info')
-
-  const allExplains = analysis.summary.fileExplanations
-  const highMedFiles = allExplains.filter(
-    (f) => f.riskLevel === 'high' || f.riskLevel === 'medium'
-  )
-  const lowFiles = allExplains.filter((f) => f.riskLevel === 'low')
-  const showAllFilesDirectly = highMedFiles.length === 0 && lowFiles.length <= 4
-  const primaryTableFiles = showAllFilesDirectly ? lowFiles : highMedFiles
-  const collapsedLowFiles = showAllFilesDirectly ? [] : lowFiles
-
-  const mustLookIndexHtml =
-    mustLookFindings.length > 0
-      ? `
-        <div class="ov-mustlook-index">
-          ${mustLookFindings
-            .map((f, idx) => {
-              const { matchedFile, snippet } = resolveFindingSnippet(detail.files, f)
-              const base = baseNameOf(matchedFile?.filename ?? f.file ?? '')
-              const locLabel = snippet ? `${base}:L${snippet.startLine}` : base || ''
-              const dotTone = f.severity === 'critical' ? 'danger' : 'warning'
-              return `
-                <button
-                  type="button"
-                  class="ov-mustlook-row"
-                  data-action="scroll-to-finding"
-                  data-target-id="ov-must-finding-${idx}"
-                >
-                  <span class="ov-mustlook-left">
-                    <span class="ov-sev-dot ${dotTone}">▲</span>
-                    <span class="ov-mustlook-title">${esc(f.title)}</span>
-                  </span>
-                  ${locLabel ? `<span class="ov-mustlook-loc">${esc(locLabel)}</span>` : ''}
-                </button>
-              `
-            })
-            .join('')}
-        </div>
-      `
-      : ''
-
-  const keyPointsHtml =
-    analysis.overallVerdict.keyPoints && analysis.overallVerdict.keyPoints.length > 0
-      ? `<ul class="md-list">${analysis.overallVerdict.keyPoints.map((kp) => `<li>${renderRichAiProseHtml(kp)}</li>`).join('')}</ul>`
-      : ''
-
-  const isRationaleOpen = state.expandedOverviewKeys.has('rationale')
-  const rationaleToggleHtml = analysis.overallVerdict.rationale
-    ? `
-      <button type="button" class="ov-inline-toggle" data-action="toggle-ov-expand" data-ov-key="rationale">
-        <span>${isRationaleOpen ? '▾ 判定の詳しい根拠を閉じる' : '▸ 判定の詳しい根拠を読む'}</span>
-      </button>
-      ${
-        isRationaleOpen
-          ? `<div class="ov-inline-drawer"><div class="md-prose">${renderRichAiProseHtml(analysis.overallVerdict.rationale)}</div></div>`
-          : ''
-      }
-    `
-    : ''
-
-  const hasCritical = mustLookFindings.some((f) => f.severity === 'critical')
-
-  const mustLookSectionHtml =
-    mustLookFindings.length > 0
-      ? `
-        <section class="ov-section">
-          <div class="ov-section-head">
-            <h3 class="ov-section-title">
-              <span>見るべき指摘</span>
-              <span class="pill ${hasCritical ? 'danger' : 'warning'}">${mustLookFindings.length}件</span>
-            </h3>
-          </div>
-          <div class="ov-finding-list">
-            ${mustLookFindings
-              .map((f, idx) =>
-                renderFindingCardHtml({
-                  finding: f,
-                  indexKey: `must-${idx}`,
-                  domId: `ov-must-finding-${idx}`,
-                  files: detail.files,
-                  loadingPatchFile: state.loadingPatchFile
-                })
-              )
-              .join('')}
-          </div>
-        </section>
-      `
-      : ''
-
-  const isBgOpen = state.expandedOverviewKeys.has('intent-bg')
-  const summarySectionHtml = `
-    <section class="ov-section">
-      <div class="ov-section-head">
-        <h3 class="ov-section-title">この PR がやること</h3>
-      </div>
-      <div class="ov-summary-card">
-        <div class="ov-lead md-prose">${renderRichAiProseHtml(analysis.summary.overview)}</div>
-        ${
-          analysis.summary.walkthrough.length > 0
-            ? `<ol class="ov-steps">
-                ${analysis.summary.walkthrough
-                  .map(
-                    (s, i) => `
-                  <li class="ov-step">
-                    <span class="ov-step-num">${i + 1}</span>
-                    <div class="ov-step-body md-prose">${renderRichAiProseHtml(s)}</div>
-                  </li>
-                `
-                  )
-                  .join('')}
-              </ol>`
-            : ''
-        }
-        ${
-          analysis.summary.intentAndBackground
-            ? `
-              <button type="button" class="ov-inline-toggle" data-action="toggle-ov-expand" data-ov-key="intent-bg">
-                <span>${isBgOpen ? '▾ 背景・設計意図を閉じる' : '▸ 背景・設計意図を表示'}</span>
-              </button>
-              ${
-                isBgOpen
-                  ? `<div class="ov-inline-drawer"><div class="md-prose muted">${renderRichAiProseHtml(analysis.summary.intentAndBackground)}</div></div>`
-                  : ''
-              }
-            `
-            : ''
-        }
-      </div>
-    </section>
-  `
-
-  const notionSectionHtml =
-    analysis.notionTickets.length > 0
-      ? `
-        <section class="ov-section">
-          <div class="ov-section-head">
-            <h3 class="ov-section-title">
-              <span>関連 Notion チケット</span>
-              <span class="pill accent">${analysis.notionTickets.length}件</span>
-            </h3>
-          </div>
-          ${
-            analysis.overallVerdict.ticketAlignment
-              ? `<div class="ov-inline-drawer"><div class="md-prose">${renderRichAiProseHtml(analysis.overallVerdict.ticketAlignment)}</div></div>`
-              : ''
-          }
-          ${analysis.notionTickets
-            .map((t) => {
-              const criteriaHtml =
-                t.acceptanceCriteria.length > 0
-                  ? `<ul class="md-list">${t.acceptanceCriteria.map((c) => `<li>${esc(c)}</li>`).join('')}</ul>`
-                  : ''
-              return `
-                <div class="ov-ticket-item">
-                  <div class="pr-card-top">
-                    <div class="badges-row">
-                      <span class="pill ${t.status === 'fetched' ? 'success' : 'warning'}">${t.status === 'fetched' ? 'Notion取得済' : '未取得'}</span>
-                      <strong>${esc(t.title)}</strong>
-                    </div>
-                    <a href="#" role="link" tabindex="0" class="ext-link" data-external-url="${esc(t.url)}">Notion で開く ↗</a>
-                  </div>
-                  ${t.summary ? `<div class="md-prose muted">${renderSafeMarkdownHtml(t.summary)}</div>` : ''}
-                  ${criteriaHtml ? `<div class="md-prose muted">${criteriaHtml}</div>` : ''}
-                </div>
-              `
-            })
-            .join('')}
-        </section>
-      `
-      : ''
-
-  const isLowFilesOpen = state.expandedOverviewKeys.has('low-risk-files')
-  const filesSectionHtml =
-    allExplains.length > 0
-      ? `
-        <section class="ov-section">
-          <div class="ov-section-head">
-            <h3 class="ov-section-title">
-              <span>ファイルの変更要点</span>
-              <span class="pill neutral">${allExplains.length} files</span>
-            </h3>
-          </div>
-          <div class="ov-files-table">
-            ${primaryTableFiles
-              .map((fe) => renderFileTableRowHtml(fe, detail.files, state.loadingPatchFile))
-              .join('')}
-            ${
-              collapsedLowFiles.length > 0
-                ? `
-                  <div class="ov-file-row-wrap">
-                    <div class="ov-file-row" data-action="toggle-ov-expand" data-ov-key="low-risk-files">
-                      <span class="ft-chevron">${isLowFilesOpen ? '▾' : '▸'}</span>
-                      <span class="pr-repo-num" style="font-weight:600">
-                        ${isLowFilesOpen ? '低リスク・定型変更のファイルを隠す' : `低リスク・定型変更のファイルを表示 (${collapsedLowFiles.length} files)`}
-                      </span>
-                    </div>
-                  </div>
-                  ${
-                    isLowFilesOpen
-                      ? collapsedLowFiles
-                          .map((fe) =>
-                            renderFileTableRowHtml(fe, detail.files, state.loadingPatchFile)
-                          )
-                          .join('')
-                      : ''
-                  }
-                `
-                : ''
-            }
-          </div>
-        </section>
-      `
-      : ''
-
-  const isInfoOpen = state.expandedOverviewKeys.has('info-findings')
-  const isPrBodyOpen = state.expandedOverviewKeys.has('pr-body')
-
-  return `
-    <div class="ov-container">
-      <section class="ov-cockpit ${vb.tone}">
-        <div class="ov-cockpit-top">
-          <span class="ov-verdict-badge ${vb.tone}">${esc(vb.label)}</span>
-          <div class="badges-row">
-            <button type="button" class="btn xs primary" data-action="jump-write-review">レビューを書く →</button>
-            <button type="button" class="btn xs" data-action="switch-detail-tab" data-dtab="diff">全差分を見る</button>
-          </div>
-        </div>
-
-        <h3 class="ov-verdict-headline">${esc(analysis.overallVerdict.headline)}</h3>
-
-        <div class="ov-kpi-bar">
-          <div class="ov-kpi-chips">
-            ${
-              mustLookFindings.length > 0
-                ? `<span class="ov-kpi-chip ${hasCritical ? 'danger' : 'warning'}">▲ 見るべき指摘 ${mustLookFindings.length}件</span>`
-                : `<span class="ov-kpi-chip success">✓ 要修正の指摘なし</span>`
-            }
-            ${
-              infoFindings.length > 0
-                ? `<span class="ov-kpi-chip">参考メモ ${infoFindings.length}件</span>`
-                : ''
-            }
-            ${
-              highMedFiles.length > 0
-                ? `<span class="ov-kpi-chip">注目ファイル ${highMedFiles.length}件</span>`
-                : ''
-            }
-          </div>
-          <span class="ov-verdict-meta">
-            <span>Gemini × ${esc(analystName)}</span>
-            ${shortSha ? `<span>· ${esc(shortSha)}</span>` : ''}
-            ${analyzedAgo ? `<span>· ${esc(analyzedAgo)}</span>` : ''}
-          </span>
-        </div>
-
-        ${keyPointsHtml}
-        ${mustLookIndexHtml}
-        ${rationaleToggleHtml}
-      </section>
-
-      ${mustLookSectionHtml}
-      ${summarySectionHtml}
-      ${notionSectionHtml}
-      ${filesSectionHtml}
-
-      <section class="ov-tier3-stack">
-        ${
-          infoFindings.length > 0
-            ? `
-              <div>
-                <button type="button" class="ov-disclosure-bar" data-action="toggle-ov-expand" data-ov-key="info-findings">
-                  <span>${isInfoOpen ? '▾' : '▸'} 参考メモ・軽微な確認事項 (${infoFindings.length}件)</span>
-                  <span class="ov-disclosure-preview">${esc(infoFindings.map((f) => f.title).join(' / '))}</span>
-                </button>
-                ${
-                  isInfoOpen
-                    ? `<div class="ov-disclosure-body">
-                        ${infoFindings
-                          .map((f, idx) =>
-                            renderFindingCardHtml({
-                              finding: f,
-                              indexKey: `info-${idx}`,
-                              files: detail.files,
-                              loadingPatchFile: state.loadingPatchFile
-                            })
-                          )
-                          .join('')}
-                      </div>`
-                    : ''
-                }
-              </div>
-            `
-            : ''
-        }
-
-        <div>
-          <button type="button" class="ov-disclosure-bar" data-action="toggle-ov-expand" data-ov-key="pr-body">
-            <span>${isPrBodyOpen ? '▾' : '▸'} PR 本文 (Description)</span>
-            <span class="ov-disclosure-preview">${esc(buildPlainTextPreview(detail.body))}</span>
-          </button>
-          ${
-            isPrBodyOpen
-              ? `<div class="ov-disclosure-body">
-                  ${renderedBody ? `<div class="md-prose">${renderedBody}</div>` : '<div class="pr-repo-num">(本文なし)</div>'}
-                </div>`
-              : ''
-          }
-        </div>
-      </section>
-    </div>
-  `
-}
-
-function renderUnifiedDiffLinesHtml(patch: string): string {
-  const lines = patch.split('\n')
-  return lines
-    .map((line, idx) => {
-      let cls = ''
-      if (line.startsWith('@@')) cls = 'hunk'
-      else if (line.startsWith('+') && !line.startsWith('+++')) cls = 'add'
-      else if (line.startsWith('-') && !line.startsWith('---')) cls = 'del'
-      return `<div class="diff-line ${cls}"><span class="diff-lineno">${idx + 1}</span><span>${esc(line)}</span></div>`
-    })
-    .join('')
+  return out
 }
 
 function collectAllDirPaths(nodes: FileTreeNode[], out: string[] = []): string[] {
@@ -1821,7 +2197,7 @@ function renderDiffTreeNodesHtml(
     .map((node) => {
       if (node.kind === 'dir') {
         const isCollapsed = state.collapsedDiffDirs.has(node.fullPath)
-        const padLeft = 6 + depth * 12
+        const padLeft = 6 + depth * 11
         return `
           <button
             type="button"
@@ -1842,13 +2218,13 @@ function renderDiffTreeNodesHtml(
 
       const f = node.file
       const isActive = f.filename === activeFilename
-      const padLeft = 16 + depth * 12
+      const padLeft = 14 + depth * 11
       return `
         <button
           type="button"
           class="ft-file-btn ${isActive ? 'active' : ''}"
           style="padding-left: ${padLeft}px"
-          data-action="select-diff-file"
+          data-action="jump-diff-file"
           data-file="${esc(f.filename)}"
           title="${esc(f.filename)} (+${f.additions} / -${f.deletions})"
         >
@@ -1865,254 +2241,1424 @@ function renderDiffTreeNodesHtml(
     .join('')
 }
 
-function renderDetailDiffHtml(
-  detail: PrDetailData,
-  analysis: AiPrAnalysisResult | null
+function renderInlineThreadHtml(
+  thread: PrReviewThread,
+  evalMap: Map<string, AiCommentEvaluation>,
+  lang: SyntaxLanguage
 ): string {
-  if (detail.files.length === 0) {
-    return `<div class="empty-box"><div>変更ファイルがありません</div></div>`
-  }
+  const draft = state.threadReplyDrafts[thread.id] ?? ''
+  const resolveChecked = Boolean(state.threadResolveFlags[thread.id])
+  const isCollapsedResolved =
+    thread.isResolved && !state.expandedOverviewKeys.has(`thread:${thread.id}`)
 
-  const activeFile =
-    detail.files.find((f) => f.filename === state.selectedDiffFile) ?? detail.files[0]
-  const safeChunk = Math.min(
-    Math.max(0, state.selectedDiffChunk),
-    Math.max(0, activeFile.patchChunks.length - 1)
-  )
-  const fileExplain = analysis?.summary.fileExplanations.find(
-    (e) => e.path === activeFile.filename
-  )
-
-  const treeNodes = buildCompactedFileTree(detail.files)
-  const allDirs = collectAllDirPaths(treeNodes)
-  const allCollapsed =
-    allDirs.length > 0 && allDirs.every((d) => state.collapsedDiffDirs.has(d))
-
-  const treeHtml = `
-    <div class="ft-header">
-      <span>ファイル (${detail.files.length})</span>
-      ${
-        allDirs.length > 0
-          ? `<button type="button" class="btn xs ghost" data-action="toggle-all-diff-dirs">${allCollapsed ? '展開' : '折りたたむ'}</button>`
-          : ''
-      }
-    </div>
-    ${renderDiffTreeNodesHtml(treeNodes, activeFile.filename)}
-  `
-
-  let patchBody = ''
-  if (activeFile.patchDeferred) {
-    patchBody = `<div class="section-card"><div>${state.loadingPatchFile === activeFile.filename ? '差分を読み込んでいます...' : `<button type="button" class="btn xs" data-action="load-deferred-patch" data-file="${esc(activeFile.filename)}">差分を読み込む</button>`}</div></div>`
-  } else if (activeFile.patchChunks.length > 0) {
-    const pager =
-      activeFile.patchChunks.length > 1
-        ? `<div class="pr-card-top">
-            <span class="pr-repo-num">パート ${safeChunk + 1} / ${activeFile.patchChunks.length}</span>
-            <div class="badges-row">
-              <button type="button" class="btn xs" data-action="diff-chunk-prev" ${safeChunk <= 0 ? 'disabled' : ''}>← 前パート</button>
-              <button type="button" class="btn xs" data-action="diff-chunk-next" ${safeChunk >= activeFile.patchChunks.length - 1 ? 'disabled' : ''}>次パート →</button>
-            </div>
-          </div>`
-        : ''
-    patchBody = `
-      ${pager}
-      <div class="diff-code-box">${renderUnifiedDiffLinesHtml(activeFile.patchChunks[safeChunk])}</div>
-    `
-  } else {
-    patchBody = `<div class="section-card"><div class="pr-repo-num">バイナリファイルまたは差分なしのファイルです。</div></div>`
-  }
-
-  const activeDir = dirNameOf(activeFile.filename)
-  const activeBase = baseNameOf(activeFile.filename)
-
-  return `
-    <div class="diff-layout">
-      <div class="diff-file-list" id="diff-file-list">${treeHtml}</div>
-      <div class="diff-viewer">
+  if (isCollapsedResolved) {
+    const firstAuthor = thread.comments[0]?.authorLogin || 'reviewer'
+    return `
+      <div class="d-inter">
         <div class="pr-card-top">
+          <span class="pr-repo-num">✓ 解決済みスレッド (@${esc(firstAuthor)} ほか ${thread.comments.length}件)</span>
           <div class="badges-row">
-            ${renderFileTypeIconSvg(activeFile.filename)}
-            <span class="ov-file-path-wrap">
-              ${activeDir ? `<span class="ov-file-dir">${esc(activeDir)}/</span>` : ''}
-              <span class="ov-file-base">${esc(activeBase)}</span>
-            </span>
-            <span class="pill neutral">${esc(activeFile.status)}</span>
-            <span class="ft-file-stat">
-              <span class="ft-add">+${activeFile.additions}</span>
-              <span class="ft-del">-${activeFile.deletions}</span>
-            </span>
+            <button type="button" class="btn xs ghost" data-action="toggle-ov-expand" data-ov-key="thread:${esc(thread.id)}">開く</button>
+            ${
+              thread.viewerCanUnresolve !== false
+                ? `<button type="button" class="btn xs ghost" data-action="set-thread-resolved" data-thread="${esc(thread.id)}" data-resolved="0">Unresolve</button>`
+                : ''
+            }
           </div>
         </div>
-        ${
-          fileExplain
-            ? `<div class="callout-box accent">
-                <strong>AI コード解説: ${esc(fileExplain.changeSummary)}</strong>
-                <div class="md-prose">${renderSafeMarkdownHtml(fileExplain.technicalDetail)}</div>
-              </div>`
-            : ''
-        }
-        ${patchBody}
       </div>
-    </div>
-  `
-}
+    `
+  }
 
-function renderAiCommentEvalHtml(ev: AiCommentEvaluation, targetAttr: string): string {
-  const badge = commentValidityBadgeInfo(ev.validity)
-  return `
-    <div class="callout-box ${badge.tone}">
-      <div class="pr-card-top">
-        <span class="pill ${badge.tone}">AI妥当性: ${esc(badge.label)}</span>
-        ${
-          ev.draftReply
-            ? `<button type="button" class="btn xs" data-action="insert-comment-reply" ${targetAttr} data-comment-id="${esc(ev.commentId)}">AI 返信案をセット</button>`
-            : ''
-        }
-      </div>
-      <div class="md-prose">${renderSafeMarkdownHtml(ev.rationale)}</div>
-      ${ev.suggestedAction ? `<div class="pr-repo-num">推奨対応: ${esc(ev.suggestedAction)}</div>` : ''}
-    </div>
-  `
-}
-
-function renderDetailCommentsHtml(
-  detail: PrDetailData,
-  analysis: AiPrAnalysisResult | null
-): string {
-  const evalMap = new Map<string, AiCommentEvaluation>(
-    (analysis?.commentEvaluations ?? []).map((e) => [e.commentId, e])
-  )
-
-  const threads = state.unresolvedOnly
-    ? detail.reviewThreads.filter((t) => !t.isResolved)
-    : detail.reviewThreads
-
-  const threadsHtml =
-    threads.length === 0
-      ? `<div class="pr-repo-num">該当するインラインスレッドはありません。</div>`
-      : threads
-          .map((thread: PrReviewThread) => {
-            const draft = state.threadReplyDrafts[thread.id] ?? ''
-            const resolveChecked = Boolean(state.threadResolveFlags[thread.id])
-            const lineNo = thread.line ?? thread.originalLine
-            const hunk = thread.comments[0]?.diffHunk || ''
-
-            const commentsHtml = thread.comments
-              .map((c) => {
-                const ev = evalMap.get(c.id)
-                return `
-                  <div class="pr-card">
-                    <div class="pr-card-top">
-                      <span class="author-inline">${renderAvatarImg(c.authorLogin)}<span>${esc(c.authorLogin)}</span></span>
-                      <span class="pr-repo-num">${esc(formatRelativeTime(c.createdAt))}</span>
-                    </div>
-                    <div class="md-prose">${renderSafeMarkdownHtml(c.body)}</div>
-                    ${ev ? renderAiCommentEvalHtml(ev, `data-thread="${esc(thread.id)}"`) : ''}
-                  </div>
-                `
-              })
-              .join('')
-
-            return `
-              <section class="section-card">
-                <div class="pr-card-top">
-                  <span class="ov-file-path-wrap">
-                    ${renderFileTypeIconSvg(thread.path)}
-                    <strong>${esc(thread.path)}${lineNo ? ` : L${lineNo}` : ''}</strong>
-                  </span>
-                  <span class="pill ${thread.isResolved ? 'success' : 'warning'}">${thread.isResolved ? 'Resolved' : '未解決'}</span>
-                </div>
-                ${hunk ? `<div class="diff-code-box">${renderUnifiedDiffLinesHtml(hunk)}</div>` : ''}
-                ${commentsHtml}
-                <textarea class="textarea-input" rows="3" data-thread-input="${esc(thread.id)}" placeholder="スレッドへの返信を入力...">${esc(draft)}</textarea>
-                <div class="pr-card-top">
-                  <label class="author-inline">
-                    <input type="checkbox" data-thread-resolve="${esc(thread.id)}" ${resolveChecked ? 'checked' : ''} />
-                    <span class="pr-repo-num">返信と同時に Resolve する</span>
-                  </label>
-                  <div class="badges-row">
-                    <button type="button" class="btn xs ghost" data-action="format-thread-draft" data-thread="${esc(thread.id)}">句点ごとに空行整形</button>
-                    <button type="button" class="btn xs primary" data-action="send-thread-reply" data-thread="${esc(thread.id)}" ${state.busy ? 'disabled' : ''}>返信を送信</button>
-                  </div>
-                </div>
-              </section>
-            `
-          })
-          .join('')
-
-  const generalHtml = detail.issueComments
+  const commentsHtml = thread.comments
     .map((c) => {
       const ev = evalMap.get(c.id)
+      const validityBadge = ev ? commentValidityBadgeInfo(ev.validity) : null
       return `
-        <div class="section-card">
+        <div style="display:flex;flex-direction:column;gap:5px;padding-bottom:6px;border-bottom:1px solid var(--border-subtle)">
           <div class="pr-card-top">
             <span class="author-inline">${renderAvatarImg(c.authorLogin)}<span>${esc(c.authorLogin)}</span></span>
             <span class="pr-repo-num">${esc(formatRelativeTime(c.createdAt))}</span>
           </div>
-          <div class="md-prose">${renderSafeMarkdownHtml(c.body)}</div>
-          ${ev ? renderAiCommentEvalHtml(ev, `data-general="1"`) : ''}
+          <div class="md-prose">${renderSafeMarkdownHtml(c.body, lang)}</div>
+          ${
+            ev && validityBadge
+              ? `<div class="callout-box ${validityBadge.tone}">
+                  <div class="pr-card-top">
+                    <span class="pill ${validityBadge.tone}">AI妥当性: ${esc(validityBadge.label)}</span>
+                    ${
+                      ev.draftReply
+                        ? `<button type="button" class="btn xs" data-action="insert-comment-reply" data-thread="${esc(thread.id)}" data-comment-id="${esc(ev.commentId)}">AI 返信案をセット</button>`
+                        : ''
+                    }
+                  </div>
+                  <div class="md-prose muted">${renderRichAiProseHtml(ev.rationale, lang)}</div>
+                </div>`
+              : ''
+          }
         </div>
       `
     })
     .join('')
 
   return `
-    <div class="pr-card-top">
-      <button type="button" class="filter-toggle ${state.unresolvedOnly ? 'active' : ''}" data-action="toggle-unresolved">
-        ${state.unresolvedOnly ? '✓ 未解決スレッドのみ表示中' : '未解決スレッドのみに絞る'} (${detail.summary.unresolvedThreadCount}/${detail.reviewThreads.length})
-      </button>
-    </div>
-    ${threadsHtml}
-    <section class="section-card">
-      <h3 class="section-card-title">全体コメント (${detail.issueComments.length})</h3>
-      ${generalHtml || `<div class="pr-repo-num">全体コメントはありません。</div>`}
-      <textarea id="general-comment-input" class="textarea-input" rows="4" placeholder="PR 全体へのコメントを入力...">${esc(state.generalCommentDraft)}</textarea>
+    <div class="d-inter thread-box">
       <div class="pr-card-top">
-        <button type="button" class="btn xs ghost" data-action="format-general-draft">句点ごとに空行整形</button>
-        <button type="button" class="btn primary" data-action="send-general-comment" ${state.busy ? 'disabled' : ''}>コメントを投稿</button>
+        <span class="pill ${thread.isResolved ? 'success' : 'warning'}">${thread.isResolved ? 'Resolved' : '未解決スレッド'}${thread.isOutdated ? ' (旧コード行)' : ''}</span>
+        <div class="badges-row">
+          ${
+            thread.isResolved
+              ? thread.viewerCanUnresolve !== false
+                ? `<button type="button" class="btn xs ghost" data-action="set-thread-resolved" data-thread="${esc(thread.id)}" data-resolved="0">Unresolve</button>`
+                : ''
+              : thread.viewerCanResolve !== false
+                ? `<button type="button" class="btn xs ghost" data-action="set-thread-resolved" data-thread="${esc(thread.id)}" data-resolved="1">Resolve のみ実行</button>`
+                : ''
+          }
+        </div>
+      </div>
+      ${commentsHtml}
+      ${
+        thread.viewerCanReply !== false
+          ? `
+            <textarea class="textarea-input" rows="2" data-thread-input="${esc(thread.id)}" placeholder="スレッドへ返信...">${esc(draft)}</textarea>
+            <div class="pr-card-top">
+              ${
+                !thread.isResolved && thread.viewerCanResolve !== false
+                  ? `<label class="author-inline">
+                      <input type="checkbox" data-thread-resolve="${esc(thread.id)}" ${resolveChecked ? 'checked' : ''} />
+                      <span class="pr-repo-num">返信と同時に Resolve</span>
+                    </label>`
+                  : `<span></span>`
+              }
+              <div class="badges-row">
+                <button type="button" class="btn xs ghost" data-action="format-thread-draft" data-thread="${esc(thread.id)}">句点整形</button>
+                <button type="button" class="btn xs primary" data-action="send-thread-reply" data-thread="${esc(thread.id)}" ${state.busy ? 'disabled' : ''}>返信</button>
+              </div>
+            </div>
+          `
+          : ''
+      }
+    </div>
+  `
+}
+
+function renderCenterDiffColumnHtml(
+  detail: PrDetailData,
+  analysis: AiPrAnalysisResult | null,
+  inlineNotes: AiInlineNote[]
+): string {
+  const treeNodes = buildCompactedFileTree(detail.files)
+  const orderedFiles = flattenFilesInTreeOrder(treeNodes)
+  const allDirs = collectAllDirPaths(treeNodes)
+  const allDirsCollapsed =
+    allDirs.length > 0 && allDirs.every((d) => state.collapsedDiffDirs.has(d))
+
+  const activeFile =
+    orderedFiles.find((f) => f.filename === state.activeDiffFile) ?? orderedFiles[0]
+
+  const prKey = detail.summary.key
+  const stackItems = getStackForPr(prKey)
+  const evalMap = new Map<string, AiCommentEvaluation>(
+    (analysis?.commentEvaluations ?? []).map((e) => [e.commentId, e])
+  )
+
+  const notesByRowKey = new Map<string, AiInlineNote[]>()
+  for (const n of inlineNotes) {
+    if (n.anchor.status === 'unresolved' || n.anchor.line <= 0) continue
+    const side: 'LEFT' | 'RIGHT' = n.anchor.side === 'old' ? 'LEFT' : 'RIGHT'
+    const rk = `${n.file}::${side}::${n.anchor.line}`
+    const arr = notesByRowKey.get(rk) ?? []
+    arr.push(n)
+    notesByRowKey.set(rk, arr)
+  }
+
+  const knownFileSet = new Set(detail.files.map((f) => f.filename))
+  const threadsByRowKey = new Map<string, PrReviewThread[]>()
+  const outdatedThreadsByFile = new Map<string, PrReviewThread[]>()
+  const allThreadsByFile = new Map<string, PrReviewThread[]>()
+  const orphanThreads: PrReviewThread[] = []
+
+  for (const t of detail.reviewThreads) {
+    if (state.unresolvedOnly && t.isResolved) continue
+    if (!t.path || !knownFileSet.has(t.path)) {
+      orphanThreads.push(t)
+      continue
+    }
+    const perFile = allThreadsByFile.get(t.path) ?? []
+    perFile.push(t)
+    allThreadsByFile.set(t.path, perFile)
+
+    if (!t.line || t.line <= 0 || t.isOutdated) {
+      const arr = outdatedThreadsByFile.get(t.path) ?? []
+      arr.push(t)
+      outdatedThreadsByFile.set(t.path, arr)
+      continue
+    }
+    const side: 'LEFT' | 'RIGHT' = t.diffSide === 'LEFT' ? 'LEFT' : 'RIGHT'
+    const rk = `${t.path}::${side}::${t.line}`
+    const arr = threadsByRowKey.get(rk) ?? []
+    arr.push(t)
+    threadsByRowKey.set(rk, arr)
+  }
+
+  const stackByRowKey = new Map<string, PendingReviewCommentItem[]>()
+  for (const s of stackItems) {
+    if (!s.path || !s.line || s.line <= 0) continue
+    const rk = `${s.path}::${s.side}::${s.line}`
+    const arr = stackByRowKey.get(rk) ?? []
+    arr.push(s)
+    stackByRowKey.set(rk, arr)
+  }
+
+  const fileExplainByPath = new Map<string, string>()
+  for (const fe of analysis?.summary.fileExplanations ?? []) {
+    const matched = resolveChangedFileByAiPath(detail.files, fe.path)
+    if (matched) fileExplainByPath.set(matched.filename, fe.changeSummary)
+  }
+
+  const fileCardsHtml = orderedFiles
+    .map((file) => {
+      const realFileIdx = detail.files.indexOf(file)
+      const isCollapsed = state.collapsedDiffFiles.has(file.filename)
+      const lang = detectSyntaxLanguage(file.filename)
+      const dir = dirNameOf(file.filename)
+      const base = baseNameOf(file.filename)
+      const aiOneLiner = fileExplainByPath.get(file.filename) || ''
+
+      const fileThreads = allThreadsByFile.get(file.filename) ?? []
+      let bodyHtml = ''
+      if (isCollapsed) {
+        const unresolvedHere = fileThreads.filter((t) => !t.isResolved)
+        if (unresolvedHere.length > 0) {
+          bodyHtml = `<div class="d-table">${unresolvedHere.map((t) => renderInlineThreadHtml(t, evalMap, lang)).join('')}</div>`
+        }
+      } else {
+        if (file.patchDeferred) {
+          const threadsOnDeferred = fileThreads
+            .map((t) => renderInlineThreadHtml(t, evalMap, lang))
+            .join('')
+          bodyHtml = `
+            <div style="padding:14px">
+              ${
+                state.loadingPatchFile === file.filename
+                  ? `<span class="pr-repo-num">差分を読み込んでいます...</span>`
+                  : `<button type="button" class="btn xs" data-action="load-deferred-patch" data-file="${esc(file.filename)}">差分を読み込む (+${file.additions} / -${file.deletions})</button>`
+              }
+            </div>
+            ${threadsOnDeferred ? `<div class="d-table">${threadsOnDeferred}</div>` : ''}
+          `
+        } else if (file.patchChunks.length === 0) {
+          const threadsOnBinary = fileThreads
+            .map((t) => renderInlineThreadHtml(t, evalMap, lang))
+            .join('')
+          bodyHtml = `
+            <div style="padding:12px 14px" class="pr-repo-num">バイナリファイルまたは差分表示なしのファイルです。</div>
+            ${threadsOnBinary ? `<div class="d-table">${threadsOnBinary}</div>` : ''}
+          `
+        } else {
+          const displayItems = parseUnifiedPatchDisplayItems(file.patchChunks.join('\n'))
+          const placedThreadIds = new Set<string>()
+
+          const rowsHtml = displayItems
+            .map((item) => {
+              if (item.itemKind === 'hunk') {
+                return `<div class="d-hunk-row">${esc(item.header)}</div>`
+              }
+
+              const side: 'LEFT' | 'RIGHT' = item.kind === 'del' ? 'LEFT' : 'RIGHT'
+              const lineNo = side === 'LEFT' ? item.oldLine : item.newLine
+              const rowLookupKey = `${file.filename}::${side}::${lineNo ?? 0}`
+              const rowDomId =
+                lineNo && lineNo > 0 ? `drow-${realFileIdx}-${side}-${lineNo}` : ''
+
+              const isLinked = Boolean(
+                state.linkedTarget &&
+                  state.linkedTarget.file === file.filename &&
+                  state.linkedTarget.side === side &&
+                  state.linkedTarget.line === lineNo
+              )
+
+              // 1. コード行の直前に出す AI インラインロジック解説
+              const notesHere = notesByRowKey.get(rowLookupKey) ?? []
+              const notesHtml = notesHere
+                .map(
+                  (n) => `
+                  <div class="d-inter ai-note">
+                    <div class="d-note-title">
+                      <span class="pill accent">AI解説</span>
+                      <span>${esc(n.title)}</span>
+                    </div>
+                    <div class="md-prose">${renderRichAiProseHtml(n.explanation, lang)}</div>
+                  </div>
+                `
+                )
+                .join('')
+
+              // 2. シンタックスハイライト済みコード行本体
+              const sign = item.kind === 'add' ? '+' : item.kind === 'del' ? '-' : ' '
+              const kindCls = item.kind === 'add' ? 'add' : item.kind === 'del' ? 'del' : ''
+              const addCommentBtn =
+                lineNo && lineNo > 0
+                  ? `<button
+                      type="button"
+                      class="d-add-btn"
+                      data-action="open-line-comment"
+                      data-file="${esc(file.filename)}"
+                      data-side="${side}"
+                      data-line="${lineNo}"
+                      title="この行へのレビューコメントをスタックに追加"
+                    >+</button>`
+                  : ''
+
+              const codeRowHtml = `
+                <div
+                  class="d-row ${kindCls} ${isLinked ? 'is-linked' : ''}"
+                  ${rowDomId ? `id="${rowDomId}"` : ''}
+                >
+                  <span class="d-ln">${item.oldLine ?? ''}</span>
+                  <span class="d-ln">${addCommentBtn}${item.newLine ?? ''}</span>
+                  <span class="d-sign">${sign}</span>
+                  <span class="d-code">${highlightCodeLineHtml(item.content, lang)}</span>
+                </div>
+              `
+
+              // 3. 既存スレッド（重複配置防止）
+              const threadsHere = (threadsByRowKey.get(rowLookupKey) ?? []).filter((t) => {
+                if (placedThreadIds.has(t.id)) return false
+                placedThreadIds.add(t.id)
+                return true
+              })
+              const threadsHtml = threadsHere
+                .map((t) => renderInlineThreadHtml(t, evalMap, lang))
+                .join('')
+
+              // 4. 送信待ちスタックコメント
+              const stackedHere = stackByRowKey.get(rowLookupKey) ?? []
+              const stackedHtml = stackedHere
+                .map((st) => {
+                  const isEditing = state.editingStackId === st.id
+                  return `
+                    <div class="d-inter pending-stack">
+                      <div class="pr-card-top">
+                        <span class="pill warning">送信待ち（スタック中）</span>
+                        <div class="badges-row">
+                          <button type="button" class="btn xs ghost" data-action="edit-stack-item" data-stack-id="${esc(st.id)}">編集</button>
+                          <button type="button" class="btn xs ghost" data-action="remove-stack-item" data-stack-id="${esc(st.id)}">取り消す</button>
+                        </div>
+                      </div>
+                      ${
+                        isEditing
+                          ? `
+                            <textarea class="textarea-input" rows="3" data-stack-edit="${esc(st.id)}">${esc(state.editingStackDraft)}</textarea>
+                            <div class="badges-row" style="margin-top:6px;justify-content:flex-end">
+                              <button type="button" class="btn xs ghost" data-action="cancel-stack-edit">キャンセル</button>
+                              <button type="button" class="btn xs primary" data-action="save-stack-edit" data-stack-id="${esc(st.id)}">更新</button>
+                            </div>
+                          `
+                          : `<div class="md-prose" style="margin-top:4px">${renderSafeMarkdownHtml(st.body, lang)}</div>`
+                      }
+                    </div>
+                  `
+                })
+                .join('')
+
+              // 5. 新規インラインコメント入力フォーム
+              const draftKey =
+                lineNo && lineNo > 0
+                  ? lineDraftStateKey(prKey, file.filename, side, lineNo)
+                  : ''
+              const draftHtml =
+                draftKey && state.openLineDraftKey === draftKey
+                  ? `
+                    <div class="d-inter pending-stack">
+                      <div class="pr-card-top" style="margin-bottom:6px">
+                        <strong>${esc(base)} : L${lineNo} (${side === 'LEFT' ? '削除行' : '変更後'}) へのコメント</strong>
+                        <span class="pr-repo-num">※即時送信されず送信スタックに入ります</span>
+                      </div>
+                      <textarea
+                        class="textarea-input"
+                        rows="3"
+                        data-line-draft="${esc(draftKey)}"
+                        placeholder="指摘や質問を入力... (⌘Enter でスタックに追加 / Esc で閉じる)"
+                      >${esc(state.lineCommentDrafts[draftKey] || '')}</textarea>
+                      <div class="pr-card-top" style="margin-top:6px">
+                        <button type="button" class="btn xs ghost" data-action="format-line-draft" data-draft-key="${esc(draftKey)}">句点ごとに空行整形</button>
+                        <div class="badges-row">
+                          <button type="button" class="btn xs ghost" data-action="close-line-comment">キャンセル</button>
+                          <button
+                            type="button"
+                            class="btn xs primary"
+                            data-action="stack-line-comment"
+                            data-file="${esc(file.filename)}"
+                            data-side="${side}"
+                            data-line="${lineNo}"
+                          >＋ レビュー送信スタックに追加</button>
+                        </div>
+                      </div>
+                    </div>
+                  `
+                  : ''
+
+              return `${notesHtml}${codeRowHtml}${threadsHtml}${stackedHtml}${draftHtml}`
+            })
+            .join('')
+
+          // パッチ内に行一致しなかったスレッド（旧コミット行・ハンク外行）も漏れなくファイル末尾に表示する
+          const unplacedList = fileThreads.filter((t) => !placedThreadIds.has(t.id))
+          const outdatedHtml =
+            unplacedList.length > 0
+              ? unplacedList.map((t) => renderInlineThreadHtml(t, evalMap, lang)).join('')
+              : ''
+
+          bodyHtml = `<div class="d-table">${rowsHtml}${outdatedHtml}</div>`
+        }
+      }
+
+      return `
+        <section class="d-file-card" id="dfile-${realFileIdx}">
+          <header class="d-file-head ${isCollapsed ? 'collapsed' : ''}">
+            <div class="d-file-head-left" data-action="toggle-diff-file" data-file="${esc(file.filename)}">
+              <span class="ft-chevron">${isCollapsed ? '▸' : '▾'}</span>
+              ${renderFileTypeIconSvg(file.filename)}
+              <span style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+                ${dir ? `<span style="color:var(--fg-faint)">${esc(dir)}/</span>` : ''}<strong style="color:var(--fg-strong)">${esc(base)}</strong>
+              </span>
+              ${renderFileStatusMiniTag(file.status)}
+              <span class="ft-file-stat">
+                <span class="ft-add">+${file.additions}</span>
+                <span class="ft-del">-${file.deletions}</span>
+              </span>
+            </div>
+            <div class="badges-row">
+              ${aiOneLiner ? `<span class="d-file-ai-summary" title="${esc(aiOneLiner)}">${esc(aiOneLiner)}</span>` : ''}
+              ${
+                isCollapsed
+                  ? `<button type="button" class="btn xs" data-action="toggle-diff-file" data-file="${esc(file.filename)}">差分を展開</button>`
+                  : ''
+              }
+            </div>
+          </header>
+          ${bodyHtml}
+        </section>
+      `
+    })
+    .join('')
+
+  return `
+    <section class="col-center">
+      <div class="center-toolbar">
+        <div class="center-toolbar-left">
+          <button type="button" class="btn xs" data-action="toggle-tree-popover">
+            ☰ ファイル (${detail.files.length}) ${state.treeOpen ? '▴' : '▾'}
+          </button>
+          <button type="button" class="filter-toggle ${state.unresolvedOnly ? 'active' : ''}" data-action="toggle-unresolved">
+            ${state.unresolvedOnly ? '✓ 未解決スレッドのみ' : '未解決のみ'} (${detail.summary.unresolvedThreadCount})
+          </button>
+        </div>
+        <div class="center-toolbar-right">
+          <button type="button" class="filter-toggle ${state.prefs.showAiNotes ? 'active' : ''}" data-action="toggle-ai-notes">
+            ${state.prefs.showAiNotes ? '✓ AIインライン解説' : 'AIインライン解説'}
+          </button>
+          <button type="button" class="filter-toggle ${state.prefs.wrapDiff ? 'active' : ''}" data-action="toggle-diff-wrap">
+            ${state.prefs.wrapDiff ? '✓ 折り返し' : '折り返し'}
+          </button>
+        </div>
+      </div>
+
+      <div class="center-body">
+        <nav class="center-tree-pane">
+          <div class="ft-header">
+            <span>ディレクトリ構造</span>
+            ${
+              allDirs.length > 0
+                ? `<button type="button" class="btn xs ghost" data-action="toggle-all-diff-dirs">${allDirsCollapsed ? '展開' : '折りたたむ'}</button>`
+                : ''
+            }
+          </div>
+          <div class="center-tree-scroll" id="center-tree-scroll">
+            ${renderDiffTreeNodesHtml(treeNodes, activeFile?.filename || '')}
+          </div>
+        </nav>
+
+        <div class="center-diff-scroll" id="center-diff-scroll">
+          ${
+            orphanThreads.length > 0
+              ? `<section class="d-file-card">
+                  <header class="d-file-head"><strong>旧ファイルパス・差分外のスレッド (${orphanThreads.length}件)</strong></header>
+                  <div class="d-table">${orphanThreads.map((t) => renderInlineThreadHtml(t, evalMap, 'ruby')).join('')}</div>
+                </section>`
+              : ''
+          }
+          ${fileCardsHtml || `<div class="empty-box">変更ファイルがありません</div>`}
+        </div>
       </div>
     </section>
   `
 }
 
-function renderDetailReviewHtml(
+// --------------------------------------------------------------------------- Right Column (2-Min Summary + Verdict/5-Axes/Findings + Stack Submit)
+
+function renderDiffSnippetHtml(snippet: DiffSnippetWindow, lang: SyntaxLanguage): string {
+  const rowsHtml = snippet.rows
+    .map((r) => {
+      const lineNo = r.newLine ?? r.oldLine ?? ''
+      const sign = r.kind === 'add' ? '+' : r.kind === 'del' ? '-' : ' '
+      const kindCls = r.kind === 'add' ? 'add' : r.kind === 'del' ? 'del' : ''
+      const focusCls = r.isFocus ? 'is-focus' : ''
+      return `<div class="ov-snippet-row ${kindCls} ${focusCls}"><span class="ov-snippet-gutter">${lineNo}</span><span class="ov-snippet-sign">${sign}</span><span>${highlightCodeLineHtml(r.content, lang)}</span></div>`
+    })
+    .join('')
+  return `<div class="ov-snippet-box">${rowsHtml}</div>`
+}
+
+function renderRightSummaryTabHtml(
   detail: PrDetailData,
-  analysis: AiPrAnalysisResult | null
+  analysis: AiPrAnalysisResult | null,
+  dominantLang: SyntaxLanguage
 ): string {
-  const isAuthor = detail.summary.roles.isAuthor
-  const ev = isAuthor ? 'COMMENT' : state.reviewEvent
+  const prKey = detail.summary.key
+  const renderedPrBody = renderSafeMarkdownHtml(detail.body, dominantLang)
+
+  if (!analysis) {
+    return `
+      <div class="rbox">
+        <div class="rbox-eyebrow"><span>この PR で何をやったのか</span></div>
+        <h3 class="what-lead">${esc(detail.summary.title)}</h3>
+        <div class="callout-box accent">
+          <strong>AI 自動チェック未実行</strong>
+          <div>上の「AI チェック実行」を押すと、2分で読める要約・5観点チェック・見るべき指摘（返信文自動生成つき）・コード上のインライン解説を生成します。</div>
+        </div>
+      </div>
+      <div class="rbox">
+        <div class="rbox-eyebrow"><span>PR 本文 (Description)</span></div>
+        ${renderedPrBody ? `<div class="md-prose">${renderedPrBody}</div>` : '<div class="pr-repo-num">(本文なし)</div>'}
+      </div>
+    `
+  }
+
+  const vm = toAnalysisViewModel(analysis, detail.summary, detail.files)
+  const stack = getStackForPr(prKey)
+
+  const mustLookFindings = analysis.overallVerdict.findings.filter(
+    (f) => f.severity === 'critical' || f.severity === 'warning'
+  )
+  const infoFindings = analysis.overallVerdict.findings.filter((f) => f.severity === 'info')
+
+  // how の各ステップに対応するインラインノートがあれば「コードで見る →」リンクを添える
+  const noteByHowIdx = new Map<number, AiInlineNote>()
+  for (const n of vm.inlineNotes) {
+    if (n.howIndex >= 0 && n.anchor.status !== 'unresolved' && !noteByHowIdx.has(n.howIndex)) {
+      noteByHowIdx.set(n.howIndex, n)
+    }
+  }
+
+  // 枠1（最上部）: この PR でそもそも何をやったのか
+  const whatBoxHtml = `
+    <section class="rbox">
+      <div class="rbox-eyebrow">
+        <span>この PR でそもそも何をやったのか</span>
+        ${
+          vm.format === 'legacy'
+            ? `<button type="button" class="btn xs ghost" data-action="run-ai" data-pr="${esc(prKey)}" title="新しい簡潔形式と5観点チェックで再生成">新形式で再生成 ↻</button>`
+            : ''
+        }
+      </div>
+      <h3 class="what-lead">${esc(vm.plain.what)}</h3>
+
+      ${
+        vm.plain.why.length > 0
+          ? `
+            <div class="what-sec">
+              <span class="what-sec-label">背景・なぜやるのか</span>
+              <ul class="what-sentences plain-ul ${vm.clampProse ? 'is-clamped' : ''}">
+                ${vm.plain.why.map((s) => `<li>${renderRichAiProseHtml(s, dominantLang)}</li>`).join('')}
+              </ul>
+            </div>
+          `
+          : ''
+      }
+
+      ${
+        vm.plain.how.length > 0
+          ? `
+            <div class="what-sec">
+              <span class="what-sec-label">やったこと（仕組みの流れ）</span>
+              <ol class="what-sentences ${vm.clampProse ? 'is-clamped' : ''}">
+                ${vm.plain.how
+                  .map((s, idx) => {
+                    const linkedNote = noteByHowIdx.get(idx)
+                    const jumpBtn = linkedNote
+                      ? ` <button type="button" class="btn xs ghost" data-action="reveal-diff-line" data-file="${esc(linkedNote.file)}" data-side="${linkedNote.anchor.side === 'old' ? 'LEFT' : 'RIGHT'}" data-line="${linkedNote.anchor.line}">コードで見る →</button>`
+                      : ''
+                    return `<li>${renderRichAiProseHtml(s, dominantLang)}${jumpBtn}</li>`
+                  })
+                  .join('')}
+              </ol>
+            </div>
+          `
+          : ''
+      }
+
+      ${
+        vm.plain.impact.length > 0
+          ? `
+            <div class="what-sec">
+              <span class="what-sec-label">影響範囲</span>
+              <ul class="what-sentences plain-ul ${vm.clampProse ? 'is-clamped' : ''}">
+                ${vm.plain.impact.map((s) => `<li>${renderRichAiProseHtml(s, dominantLang)}</li>`).join('')}
+              </ul>
+            </div>
+          `
+          : ''
+      }
+    </section>
+  `
+
+  // 5観点マトリクス
+  const perspectivesHtml = vm.perspectives
+    ? `
+      <div class="persp-table">
+        ${PERSPECTIVE_ORDER.map(({ key, shortLabel, label }) => {
+          const check = vm.perspectives![key]
+          const pres = perspectiveStatusPresentation(check)
+          const pKey = `persp:${key}`
+          const isOpen = state.expandedOverviewKeys.has(pKey)
+          return `
+            <div class="persp-row-wrap">
+              <button type="button" class="persp-row" data-action="toggle-ov-expand" data-ov-key="${pKey}" title="${esc(label)}">
+                <span class="persp-name">
+                  <span class="ft-chevron">${isOpen ? '▾' : '▸'}</span>
+                  <span>${esc(shortLabel)}</span>
+                </span>
+                <span class="pill ${pres.tone}">${esc(pres.icon)} ${esc(pres.badgeText)}</span>
+              </button>
+              ${
+                isOpen
+                  ? `<div class="persp-detail">
+                      <div>${renderRichAiProseHtml(check.summary, dominantLang)}</div>
+                      ${
+                        check.checked.length > 0
+                          ? `<div><strong>確認済:</strong> ${esc(check.checked.join(' / '))}</div>`
+                          : ''
+                      }
+                      ${
+                        check.notChecked.length > 0
+                          ? `<div><strong>人間が要確認（差分外）:</strong> ${esc(check.notChecked.join(' / '))}</div>`
+                          : ''
+                      }
+                    </div>`
+                  : ''
+              }
+            </div>
+          `
+        }).join('')}
+      </div>
+    `
+    : `<div class="pr-repo-num">※ 5観点チェック（実装場所・セキュリティ・パフォーマンス・既存準拠・仕様整合）は「AI 再チェック」を実行すると表示されます。</div>`
+
+  // 見るべき指摘カード（AI自動生成コメント欄 ＋ スタック追加ボタンつき）
+  const showInlineSnippetInRight =
+    state.layoutMode === 'xs' || (state.layoutMode === 'm' && state.mediumPane === 'summary')
+
+  const renderRightFindingCard = (f: AiFinding, findingKey: string) => {
+    const isCrit = f.severity === 'critical'
+    const { matchedFile, snippet } = resolveFindingSnippet(detail.files, f)
+    const fileLang = detectSyntaxLanguage(matchedFile?.filename ?? f.file) || dominantLang
+    const digest = extractFindingDigest(f)
+    const focusRow = snippet?.rows.find((r) => r.isFocus) ?? snippet?.rows[0] ?? null
+    const jumpSide: 'LEFT' | 'RIGHT' = focusRow?.kind === 'del' ? 'LEFT' : 'RIGHT'
+    const jumpLine =
+      focusRow
+        ? jumpSide === 'LEFT'
+          ? focusRow.oldLine
+          : focusRow.newLine
+        : snippet?.startLine ?? null
+
+    const isExactAnchor = snippet?.source === 'exact'
+    const locText = matchedFile
+      ? `${baseNameOf(matchedFile.filename)}${jumpLine ? `:L${jumpLine}${isExactAnchor ? '' : ' (推定箇所)'}` : ''}`
+      : f.file || ''
+    const sendDestLabel =
+      matchedFile && isExactAnchor && jumpLine
+        ? `送信先: ${baseNameOf(matchedFile.filename)}:L${jumpLine}（インライン）`
+        : matchedFile
+          ? `送信先: レビュー総評（${baseNameOf(matchedFile.filename)} 言及）`
+          : '送信先: レビュー総評'
+
+    const draftText = getFindingDraftText(prKey, findingKey, f)
+    const stackedEntry = stack.find(
+      (s) => s.sourceKind === 'finding' && s.findingKey === findingKey
+    )
+
+    return `
+      <article class="finding-card-v5 ${isCrit ? 'danger' : ''}">
+        <button
+          type="button"
+          class="finding-jump-head"
+          ${
+            matchedFile
+              ? `data-action="reveal-diff-line" data-file="${esc(matchedFile.filename)}" data-side="${jumpSide}" data-line="${jumpLine ?? ''}"`
+              : ''
+          }
+          title="クリックして中央の該当差分コードへジャンプ"
+        >
+          <div class="badges-row">
+            <span class="pill ${isCrit ? 'danger' : 'warning'}">${isCrit ? '重大' : '要確認'}</span>
+            <span class="finding-v5-title">${esc(f.title)}</span>
+          </div>
+          ${
+            locText
+              ? `<span class="finding-v5-loc">${renderFileTypeIconSvg(matchedFile?.filename ?? f.file ?? '')}<span>${esc(locText)} を差分で表示 →</span></span>`
+              : ''
+          }
+        </button>
+
+        ${showInlineSnippetInRight && snippet ? renderDiffSnippetHtml(snippet, fileLang) : ''}
+
+        <div class="finding-mini-digest">
+          ${
+            digest.problem
+              ? `<div class="finding-digest-line">
+                  <span class="finding-tag prob">問題</span>
+                  <div>${renderRichAiProseHtml(digest.problem, fileLang)}</div>
+                </div>`
+              : ''
+          }
+          ${
+            digest.action
+              ? `<div class="finding-digest-line">
+                  <span class="finding-tag act">対応</span>
+                  <div>${renderRichAiProseHtml(digest.action, fileLang)}</div>
+                </div>`
+              : ''
+          }
+        </div>
+
+        <div class="finding-reply-box">
+          <div class="finding-reply-head">
+            <span>AI 自動生成レビューコメント案（編集可・即送信されません）</span>
+            <button type="button" class="btn xs ghost" data-action="format-finding-draft" data-finding-key="${esc(findingKey)}">句点整形</button>
+          </div>
+          <textarea
+            class="textarea-input"
+            rows="3"
+            data-finding-draft="${esc(findingKey)}"
+          >${esc(draftText)}</textarea>
+          <div class="pr-card-top">
+            ${
+              stackedEntry
+                ? `
+                  <span class="pill warning">✓ スタック追加済</span>
+                  <div class="badges-row">
+                    <button type="button" class="btn xs ghost" data-action="remove-stack-item" data-stack-id="${esc(stackedEntry.id)}">外す</button>
+                    <button type="button" class="btn xs" data-action="stack-finding-comment" data-finding-key="${esc(findingKey)}">文面を更新</button>
+                  </div>
+                `
+                : `
+                  <span class="pr-repo-num">${esc(sendDestLabel)}</span>
+                  <button type="button" class="btn xs primary" data-action="stack-finding-comment" data-finding-key="${esc(findingKey)}">＋ スタックに追加</button>
+                `
+            }
+          </div>
+        </div>
+      </article>
+    `
+  }
+
+  // 枠2（別枠）: 承認可否ステータス ＋ 5観点 ＋ 見るべき指摘
+  const verdictBoxHtml = `
+    <section class="rbox verdict ${vm.approval.tone}">
+      <div class="rbox-eyebrow">
+        <span>承認可否の結論・レビュー観点</span>
+        <span>${esc(vm.specNote)}</span>
+      </div>
+
+      <div class="verdict-status-banner">
+        <span class="verdict-big-pill ${vm.approval.tone}">${esc(vm.approval.label)}</span>
+        <span class="pr-repo-num">${esc(vm.approval.subLabel)}</span>
+      </div>
+
+      <h3 class="verdict-headline">${esc(analysis.overallVerdict.headline)}</h3>
+
+      ${perspectivesHtml}
+      ${
+        vm.otherFindingCount > 0
+          ? `<div class="pr-repo-num">※ 5観点以外の運用・デプロイ順序等に関する指摘が ${vm.otherFindingCount} 件あります。</div>`
+          : ''
+      }
+
+      ${
+        mustLookFindings.length > 0
+          ? `
+            <div style="display:flex;flex-direction:column;gap:8px;padding-top:4px">
+              <div class="rbox-eyebrow">
+                <span>見るべき指摘 (${mustLookFindings.length}件)</span>
+                <span>クリックで中央コードへ移動</span>
+              </div>
+              <div class="finding-stack-list">
+                ${mustLookFindings.map((f) => renderRightFindingCard(f, computeFindingStableKey(f))).join('')}
+              </div>
+            </div>
+          `
+          : vm.approval.tone === 'success'
+            ? `<div class="callout-box success"><strong>✓ ブロッカーや要修正の指摘は見当たりません</strong></div>`
+            : `<div class="callout-box accent"><strong>ブロッカー指摘はありません（未確認の観点を確認してください）</strong></div>`
+      }
+    </section>
+  `
+
+  // 折りたたみ補足（参考メモ・Notion・PR本文）
+  const isInfoOpen = state.expandedOverviewKeys.has('tier3-info')
+  const isNotionOpen = state.expandedOverviewKeys.has('tier3-notion')
+  const isPrBodyOpen = state.expandedOverviewKeys.has('tier3-prbody')
 
   return `
+    ${whatBoxHtml}
+    ${verdictBoxHtml}
+
     ${
-      isAuthor
-        ? `<div class="callout-box warning"><div>自分が作成した PR のため、送信可能な種別は Comment のみです。</div></div>`
+      infoFindings.length > 0
+        ? `
+          <div>
+            <button type="button" class="ov-disclosure-bar" data-action="toggle-ov-expand" data-ov-key="tier3-info">
+              <span>${isInfoOpen ? '▾' : '▸'} 参考メモ・軽微な確認事項 (${infoFindings.length}件)</span>
+            </button>
+            ${
+              isInfoOpen
+                ? `<div class="ov-disclosure-body">
+                    ${infoFindings.map((f) => renderRightFindingCard(f, computeFindingStableKey(f))).join('')}
+                  </div>`
+                : ''
+            }
+          </div>
+        `
         : ''
     }
+
     ${
-      analysis?.overallVerdict.suggestedReviewBody
-        ? `<div class="callout-box ${verdictBadgeInfo(analysis.overallVerdict.verdict).tone}">
-            <div class="pr-card-top">
-              <strong>AI 推奨: ${esc(verdictBadgeInfo(analysis.overallVerdict.verdict).label)}</strong>
-              <button type="button" class="btn xs" data-action="insert-ai-review">AI 下書きを挿入</button>
-            </div>
-            <div>${esc(analysis.overallVerdict.headline)}</div>
-          </div>`
+      analysis.notionTickets.length > 0
+        ? `
+          <div>
+            <button type="button" class="ov-disclosure-bar" data-action="toggle-ov-expand" data-ov-key="tier3-notion">
+              <span>${isNotionOpen ? '▾' : '▸'} 関連 Notion チケット (${analysis.notionTickets.length}件)</span>
+            </button>
+            ${
+              isNotionOpen
+                ? `<div class="ov-disclosure-body">
+                    ${analysis.notionTickets
+                      .map(
+                        (t) => `
+                        <div style="display:flex;flex-direction:column;gap:5px">
+                          <div class="pr-card-top">
+                            <strong>${esc(t.title)}</strong>
+                            <a href="#" role="link" tabindex="0" class="ext-link" data-external-url="${esc(t.url)}">開く ↗</a>
+                          </div>
+                          ${t.summary ? `<div class="md-prose muted">${renderSafeMarkdownHtml(t.summary, dominantLang)}</div>` : ''}
+                        </div>
+                      `
+                      )
+                      .join('')}
+                  </div>`
+                : ''
+            }
+          </div>
+        `
         : ''
+    }
+
+    <div>
+      <button type="button" class="ov-disclosure-bar" data-action="toggle-ov-expand" data-ov-key="tier3-prbody">
+        <span>${isPrBodyOpen ? '▾' : '▸'} PR 本文 (Description)</span>
+      </button>
+      ${
+        isPrBodyOpen
+          ? `<div class="ov-disclosure-body">
+              ${renderedPrBody ? `<div class="md-prose">${renderedPrBody}</div>` : '<div class="pr-repo-num">(本文なし)</div>'}
+            </div>`
+          : ''
+      }
+    </div>
+  `
+}
+
+function renderRightConversationTabHtml(
+  detail: PrDetailData,
+  analysis: AiPrAnalysisResult | null,
+  dominantLang: SyntaxLanguage
+): string {
+  const prKey = detail.summary.key
+  const evalMap = new Map<string, AiCommentEvaluation>(
+    (analysis?.commentEvaluations ?? []).map((e) => [e.commentId, e])
+  )
+  const draft = state.generalCommentDraftsByPr[prKey] || ''
+
+  const timeline = buildPrActivityTimeline(detail, {
+    authorFilter: state.timelineAuthorFilter,
+    sortOrder: state.timelineSortOrder
+  })
+
+  const participantChipsHtml = timeline.participants
+    .map((p) => {
+      const isAct =
+        Boolean(timeline.activeAuthorFilter) &&
+        timeline.activeAuthorFilter!.toLowerCase() === p.login.toLowerCase()
+      const stMark =
+        p.reviewState === 'APPROVED'
+          ? `<span class="tl-actor-status approved" title="承認済み">✓</span>`
+          : p.reviewState === 'CHANGES_REQUESTED'
+            ? `<span class="tl-actor-status changes" title="変更要求">!</span>`
+            : ''
+      return `
+        <button
+          type="button"
+          class="tl-actor-btn ${isAct ? 'active' : ''}"
+          data-action="filter-timeline-author"
+          data-author="${esc(p.login)}"
+          title="@${esc(p.login)} のレビュー・コメントに絞り込む (${p.eventCount}件)"
+        >
+          ${renderAvatarImg(p.login)}
+          <span>${esc(p.login)}</span>
+          ${stMark}
+          <span class="tl-actor-count">${p.eventCount}</span>
+        </button>
+      `
+    })
+    .join('')
+
+  const filterBarHtml = `
+    <section class="tl-filter-card">
+      <div class="tl-filter-head">
+        <span>コメント・レビュー参加者（アイコンクリックで絞り込み）</span>
+        <button
+          type="button"
+          class="btn xs ghost"
+          data-action="toggle-timeline-sort"
+          title="時系列の並び順を切り替え"
+        >${state.timelineSortOrder === 'asc' ? '古い順 ↑' : '新しい順 ↓'}</button>
+      </div>
+      ${
+        timeline.participants.length > 0
+          ? `
+            <div class="tl-participants">
+              <button
+                type="button"
+                class="tl-actor-btn all-btn ${!timeline.activeAuthorFilter ? 'active' : ''}"
+                data-action="filter-timeline-author"
+                data-author=""
+              >
+                <span>すべて</span>
+                <span class="tl-actor-count">${timeline.totalCount}</span>
+              </button>
+              ${participantChipsHtml}
+            </div>
+          `
+          : `<div class="pr-repo-num">まだコメントやレビューはありません。</div>`
+      }
+      ${
+        timeline.activeAuthorFilter
+          ? `<div class="pr-card-top" style="padding-top:4px;border-top:1px solid var(--border-subtle)">
+              <span class="pr-repo-num"><strong>@${esc(timeline.activeAuthorFilter)}</strong> のアクティビティを表示中 (${timeline.items.length} / ${timeline.totalCount}件)</span>
+              <button type="button" class="btn xs ghost" data-action="filter-timeline-author" data-author="">絞り込み解除</button>
+            </div>`
+          : ''
+      }
+    </section>
+  `
+
+  const feedItemsHtml = timeline.items
+    .map((item) => {
+      const ev = item.commentId ? evalMap.get(item.commentId) : undefined
+      const badge = ev ? commentValidityBadgeInfo(ev.validity) : null
+      const itemLang = item.path ? detectSyntaxLanguage(item.path) || dominantLang : dominantLang
+      const locLabel = item.path
+        ? `${baseNameOf(item.path)}${item.line ? `:L${item.line}` : ''}`
+        : ''
+      const isReplyOpen =
+        Boolean(item.threadId) && state.openTimelineReplyThreadId === item.threadId
+      const threadDraft = item.threadId ? state.threadReplyDrafts[item.threadId] ?? '' : ''
+      const resolveChecked = item.threadId ? Boolean(state.threadResolveFlags[item.threadId]) : false
+
+      const statusPill =
+        item.kind === 'review'
+          ? `<span class="pill ${item.tone}">${
+              item.reviewState === 'APPROVED'
+                ? '✓ Approved'
+                : item.reviewState === 'CHANGES_REQUESTED'
+                  ? '! Changes Requested'
+                  : 'Review'
+            }</span>`
+          : item.kind === 'thread_comment'
+            ? `<span class="pill ${item.isResolved ? 'success' : 'warning'}">${
+                item.isResolved ? 'Resolved' : '未解決'
+              }${item.isOutdated ? ' (旧行)' : ''}</span>`
+            : `<span class="pill neutral">全体</span>`
+
+      return `
+        <article class="tl-item">
+          <button
+            type="button"
+            class="tl-node ${item.tone}"
+            data-action="filter-timeline-author"
+            data-author="${esc(item.authorLogin)}"
+            title="@${esc(item.authorLogin)} で絞り込む"
+          >
+            ${renderAvatarImg(item.authorLogin)}
+          </button>
+          <div class="tl-card ${item.tone}">
+            <div class="tl-card-head">
+              <div class="badges-row">
+                <strong style="color:var(--fg-strong);font-size:12.5px">${esc(item.authorLogin)}</strong>
+                <span class="pr-repo-num">${esc(item.actionLabel)}</span>
+                ${statusPill}
+              </div>
+              <span class="pr-repo-num">${esc(formatRelativeTime(item.timestampIso))}</span>
+            </div>
+
+            ${
+              item.kind === 'thread_comment' && item.path
+                ? `<div>
+                    <button
+                      type="button"
+                      class="tl-loc-btn"
+                      data-action="reveal-diff-line"
+                      data-file="${esc(item.path)}"
+                      data-side="${item.side ?? 'RIGHT'}"
+                      data-line="${item.line ?? ''}"
+                      title="${esc(item.path)} の該当コード行を中央ペインで開く"
+                    >
+                      ${renderFileTypeIconSvg(item.path)}
+                      <span>${esc(locLabel)} をコードで見る →</span>
+                    </button>
+                  </div>`
+                : ''
+            }
+
+            ${
+              item.body.trim()
+                ? `<div class="md-prose">${renderSafeMarkdownHtml(item.body, itemLang)}</div>`
+                : ''
+            }
+
+            ${
+              ev && badge
+                ? `<div class="callout-box ${badge.tone}">
+                    <div class="pr-card-top">
+                      <span class="pill ${badge.tone}">AI妥当性: ${esc(badge.label)}</span>
+                      ${
+                        ev.draftReply
+                          ? item.threadId
+                            ? `<button type="button" class="btn xs" data-action="insert-comment-reply" data-thread="${esc(item.threadId)}" data-open-tl-reply="1" data-comment-id="${esc(ev.commentId)}">返信案をセット</button>`
+                            : `<button type="button" class="btn xs" data-action="insert-comment-reply" data-general="1" data-comment-id="${esc(ev.commentId)}">返信案をセット</button>`
+                          : ''
+                      }
+                    </div>
+                    <div class="md-prose muted">${renderRichAiProseHtml(ev.rationale, itemLang)}</div>
+                  </div>`
+                : ''
+            }
+
+            ${
+              item.kind === 'thread_comment' && item.threadId
+                ? `
+                  <div class="pr-card-top" style="padding-top:2px">
+                    <div class="badges-row">
+                      ${
+                        item.viewerCanReply !== false
+                          ? `<button type="button" class="btn xs ghost" data-action="toggle-tl-thread-reply" data-thread="${esc(item.threadId)}">${isReplyOpen ? '返信欄を閉じる' : '↩ スレッドに返信'}</button>`
+                          : ''
+                      }
+                    </div>
+                    <div class="badges-row">
+                      ${
+                        item.isResolved
+                          ? item.viewerCanUnresolve !== false
+                            ? `<button type="button" class="btn xs ghost" data-action="set-thread-resolved" data-thread="${esc(item.threadId)}" data-resolved="0">Unresolve</button>`
+                            : ''
+                          : item.viewerCanResolve !== false
+                            ? `<button type="button" class="btn xs ghost" data-action="set-thread-resolved" data-thread="${esc(item.threadId)}" data-resolved="1">Resolve</button>`
+                            : ''
+                      }
+                    </div>
+                  </div>
+                  ${
+                    isReplyOpen && item.viewerCanReply !== false
+                      ? `
+                        <div style="display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:1px dashed var(--border)">
+                          <textarea class="textarea-input" rows="2" data-thread-input="${esc(item.threadId)}" placeholder="このスレッドへ返信...">${esc(threadDraft)}</textarea>
+                          <div class="pr-card-top">
+                            ${
+                              !item.isResolved && item.viewerCanResolve !== false
+                                ? `<label class="author-inline">
+                                    <input type="checkbox" data-thread-resolve="${esc(item.threadId)}" ${resolveChecked ? 'checked' : ''} />
+                                    <span class="pr-repo-num">返信と同時に Resolve</span>
+                                  </label>`
+                                : `<span></span>`
+                            }
+                            <div class="badges-row">
+                              <button type="button" class="btn xs ghost" data-action="format-thread-draft" data-thread="${esc(item.threadId)}">句点整形</button>
+                              <button type="button" class="btn xs primary" data-action="send-thread-reply" data-thread="${esc(item.threadId)}" ${state.busy ? 'disabled' : ''}>返信</button>
+                            </div>
+                          </div>
+                        </div>
+                      `
+                      : ''
+                  }
+                `
+                : ''
+            }
+          </div>
+        </article>
+      `
+    })
+    .join('')
+
+  return `
+    ${filterBarHtml}
+    ${
+      timeline.items.length > 0
+        ? `<div class="tl-feed">${feedItemsHtml}</div>`
+        : `<div class="empty-box">表示対象のコメントやレビューはありません</div>`
     }
     <section class="section-card">
-      <h3 class="section-card-title">GitHub レビューを送信</h3>
-      <div class="badges-row">
-        <button type="button" class="filter-toggle ${ev === 'APPROVE' ? 'active' : ''}" data-action="pick-review-event" data-event="APPROVE" ${isAuthor ? 'disabled' : ''}>Approve (承認)</button>
-        <button type="button" class="filter-toggle ${ev === 'REQUEST_CHANGES' ? 'active' : ''}" data-action="pick-review-event" data-event="REQUEST_CHANGES" ${isAuthor ? 'disabled' : ''}>Request Changes (修正依頼)</button>
-        <button type="button" class="filter-toggle ${ev === 'COMMENT' ? 'active' : ''}" data-action="pick-review-event" data-event="COMMENT">Comment (コメント)</button>
-      </div>
-      <textarea id="review-body-input" class="textarea-input" rows="6" placeholder="レビューコメントを入力（送信時に日本語複数文は句点ごとに空行が入ります）...">${esc(state.reviewDraft)}</textarea>
+      <h3 class="section-card-title">単発の全体コメントを投稿</h3>
+      <textarea id="general-comment-input" class="textarea-input" rows="3" placeholder="PR 全体へのコメントを入力...">${esc(draft)}</textarea>
       <div class="pr-card-top">
-        <button type="button" class="btn xs ghost" data-action="format-review-draft">整形プレビュー</button>
-        <button type="button" class="btn ${ev === 'APPROVE' ? 'success' : ev === 'REQUEST_CHANGES' ? 'danger' : 'primary'}" data-action="submit-review" ${state.busy ? 'disabled' : ''}>レビューを送信 (${ev})</button>
+        <button type="button" class="btn xs ghost" data-action="format-general-draft">句点整形</button>
+        <button type="button" class="btn primary" data-action="send-general-comment" ${state.busy ? 'disabled' : ''}>コメントのみ投稿</button>
       </div>
     </section>
   `
+}
+
+function renderReviewStackDockHtml(
+  detail: PrDetailData,
+  analysis: AiPrAnalysisResult | null
+): string {
+  const prKey = detail.summary.key
+  const isAuthor = detail.summary.roles.isAuthor
+  const ev = getReviewEventForPr(detail.summary, analysis)
+  const stack = getStackForPr(prKey)
+  const reviewDraft = state.reviewDraftsByPr[prKey] || ''
+  const isOpen = state.stackDockExpanded
+
+  const stackedCards = stack
+    .map((item) => {
+      const locLabel = item.path
+        ? `${baseNameOf(item.path)}${item.line ? `:L${item.line}` : ''}`
+        : '総評への追加項目'
+      return `
+        <div class="stacked-item-card">
+          <div class="pr-card-top">
+            ${
+              item.path
+                ? `<button type="button" class="btn xs ghost" data-action="reveal-diff-line" data-file="${esc(item.path)}" data-side="${item.side}" data-line="${item.line ?? ''}">${esc(locLabel)} →</button>`
+                : `<strong>${esc(locLabel)}</strong>`
+            }
+            <button type="button" class="btn xs ghost" data-action="remove-stack-item" data-stack-id="${esc(item.id)}">✕ 外す</button>
+          </div>
+          <div style="white-space:pre-wrap;color:var(--fg);line-height:1.5">${esc(item.body)}</div>
+        </div>
+      `
+    })
+    .join('')
+
+  return `
+    <footer class="review-stack-dock" id="review-stack-dock">
+      <div class="stack-dock-bar" data-action="toggle-stack-dock">
+        <div class="badges-row">
+          <span class="ft-chevron">${isOpen ? '▾' : '▸'}</span>
+          <strong style="color:var(--fg-strong);font-size:12.5px">まとめてレビュー送信</strong>
+          ${
+            stack.length > 0
+              ? `<span class="count-circle red">${stack.length}</span><span class="pill warning">スタック中 ${stack.length}件</span>`
+              : `<span class="pr-repo-num">スタック 0件</span>`
+          }
+        </div>
+        <span class="btn xs ${stack.length > 0 ? 'primary' : ''}">${isOpen ? '閉じる' : '開いて送信'}</span>
+      </div>
+
+      ${
+        isOpen
+          ? `
+            <div class="stack-dock-body">
+              ${
+                stack.length > 0
+                  ? `<div style="display:flex;flex-direction:column;gap:6px">${stackedCards}</div>`
+                  : `<div class="pr-repo-num">「見るべき指摘」や差分コード行の「＋」から追加したコメントがここにスタックされ、下のボタンで一度にまとめて送信されます。</div>`
+              }
+
+              <div class="badges-row">
+                <button type="button" class="filter-toggle ${ev === 'APPROVE' ? 'active' : ''}" data-action="pick-review-event" data-event="APPROVE" ${isAuthor ? 'disabled' : ''}>承認 (Approve)</button>
+                <button type="button" class="filter-toggle ${ev === 'REQUEST_CHANGES' ? 'active' : ''}" data-action="pick-review-event" data-event="REQUEST_CHANGES" ${isAuthor ? 'disabled' : ''}>修正依頼</button>
+                <button type="button" class="filter-toggle ${ev === 'COMMENT' ? 'active' : ''}" data-action="pick-review-event" data-event="COMMENT">コメント</button>
+              </div>
+
+              <textarea
+                id="review-body-input"
+                class="textarea-input"
+                rows="3"
+                placeholder="全体の総評コメント（任意・承認のみの場合は空欄可）..."
+              >${esc(reviewDraft)}</textarea>
+
+              <div class="pr-card-top">
+                <div class="badges-row">
+                  ${
+                    analysis?.overallVerdict.suggestedReviewBody
+                      ? `<button type="button" class="btn xs" data-action="insert-ai-review">AI 総評案を挿入</button>`
+                      : ''
+                  }
+                  <button type="button" class="btn xs ghost" data-action="format-review-draft">句点整形</button>
+                </div>
+                <button
+                  type="button"
+                  class="btn ${ev === 'APPROVE' ? 'success' : ev === 'REQUEST_CHANGES' ? 'danger' : 'primary'}"
+                  data-action="submit-batch-review"
+                  ${state.busy ? 'disabled' : ''}
+                >
+                  ${
+                    stack.length > 0
+                      ? `まとめて送信（スタック${stack.length}件＋${ev === 'APPROVE' ? '承認' : ev === 'REQUEST_CHANGES' ? '修正依頼' : 'コメント'}）`
+                      : `レビューを送信 (${ev === 'APPROVE' ? '承認' : ev === 'REQUEST_CHANGES' ? '修正依頼' : 'コメント'})`
+                  }
+                </button>
+              </div>
+            </div>
+          `
+          : ''
+      }
+    </footer>
+  `
+}
+
+function renderPrMainShellHtml(snap: DashboardSnapshot): string {
+  if (!state.selectedPrKey) {
+    return `
+      <main class="pr-main-shell">
+        <div class="detail-empty">
+          <strong>PR が選択されていません</strong>
+          <div>左のリストから PR タイトルをクリック（または ↑↓ キーと Enter）すると、中央にコード差分、右に2分サマリー・承認判定・コメントスタックが表示されます。</div>
+        </div>
+      </main>
+    `
+  }
+
+  const summary =
+    state.detail?.summary ?? snap.prs.find((p) => p.key === state.selectedPrKey) ?? null
+  if (!summary) {
+    return `<main class="pr-main-shell"><div class="detail-empty">PR を読み込んでいます...</div></main>`
+  }
+
+  const detail = state.detail
+  const ciBadge = ciBadgeInfo(summary.ciState)
+  const activeJobForPr =
+    state.job && state.job.prKey === summary.key
+      ? state.job
+      : snap.activeJobs.find((j) => j.prKey === summary.key) ?? null
+  const aiRunningHere = Boolean(
+    (activeJobForPr && activeJobForPr.stage !== 'completed' && activeJobForPr.stage !== 'failed') ||
+      summary.aiStatus === 'running' ||
+      summary.aiStatus === 'queued'
+  )
+
+  const stackCount = getStackForPr(summary.key).length
+  const headerReviewerModel = buildCardReviewerRowModel({
+    pr: summary,
+    viewerLogin: snap.viewerLogin,
+    maxVisibleOthers: 14
+  })
+  const headerSelfHtml = headerReviewerModel.selfEntry
+    ? (() => {
+        const se = headerReviewerModel.selfEntry
+        const pinTone = se.isUnreviewedRedRing
+          ? 'unreviewed'
+          : se.state === 'APPROVED'
+            ? 'approved'
+            : se.state === 'CHANGES_REQUESTED'
+              ? 'changes'
+              : 'commented'
+        const pinBadge = se.isUnreviewedRedRing
+          ? ''
+          : se.state === 'APPROVED'
+            ? '<span class="self-pin-badge">✓</span>'
+            : se.state === 'CHANGES_REQUESTED'
+              ? '<span class="self-pin-badge">!</span>'
+              : '<span class="self-pin-badge">#</span>'
+        const hasOthers =
+          headerReviewerModel.visibleReviewers.length > 0 ||
+          headerReviewerModel.overflowCount > 0
+        return `
+          <span class="self-reviewer-pin ${pinTone}" title="${esc(se.tooltip)}">
+            ${renderAvatarImg(se.login)}
+            ${pinBadge}
+          </span>
+          <span class="reviewer-pin-sep" aria-hidden="true" ${hasOthers ? '' : 'hidden'}></span>
+        `
+      })()
+    : ''
+  const reviewerChips = headerReviewerModel.visibleReviewers
+    .filter((rs) => !isAutomatedBotReviewer(rs))
+    .map((rs) => {
+      const pres = reviewerStatusPresentation(rs)
+      return `<span class="reviewer-chip ${pres.tone}" data-rchip="1" data-login="${esc(rs.login)}" title="${esc(rs.login)}: ${esc(pres.statusText)}">${renderAvatarImg(rs.login)}<span>${esc(pres.symbol)} ${esc(rs.login)}</span></span>`
+    })
+    .join('')
+
+  const emptyReviewerText = summary.roles.isAuthor ? '承認者まだなし' : '承認者なし'
+
+  const headerHtml = `
+    <header class="pr-top-header">
+      <div class="pr-top-title-row">
+        <div class="pr-top-title-left">
+          ${state.layoutMode === 'xs' ? `<button type="button" class="btn xs" data-action="back-to-list">← 一覧</button>` : ''}
+          <span class="pr-repo-num" style="flex-shrink:0">${esc(summary.repo)} #${summary.number}</span>
+          ${state.layoutMode === 'xs' ? `<a href="#" role="link" tabindex="0" class="ext-link" style="margin-left:auto" data-external-url="${esc(summary.url)}">GitHub ↗</a>` : ''}
+          <h2 class="pr-top-title" title="${esc(summary.title)}">${esc(summary.title)}</h2>
+        </div>
+        <div class="pr-top-actions">
+          <div class="pane-mode-switch">
+            <button type="button" class="filter-toggle ${state.mediumPane === 'summary' ? 'active' : ''}" data-action="set-mpane" data-mpane="summary">サマリー・判定${stackCount > 0 ? ` (${stackCount})` : ''}</button>
+            <button type="button" class="filter-toggle ${state.mediumPane === 'diff' ? 'active' : ''}" data-action="set-mpane" data-mpane="diff">差分 (${detail ? detail.files.length : summary.changedFiles})</button>
+          </div>
+          <button
+            type="button"
+            class="btn xs"
+            data-action="open-pr-reviewer-picker"
+            data-pr="${esc(summary.key)}"
+            title="リポジトリメンバーを検索してレビュアーを設定 (ショートカット: q)"
+          >レビュアー ⚙</button>
+          <button
+            type="button"
+            class="btn xs"
+            data-action="run-ai"
+            data-pr="${esc(summary.key)}"
+            data-refresh-notion="1"
+            ${aiRunningHere ? 'disabled' : ''}
+            title="${esc(activeJobForPr?.stageLabel || '')}"
+          >${aiRunningHere ? 'AI 解析中...' : state.analysis ? 'AI 再チェック' : 'AI チェック実行'}</button>
+          ${state.layoutMode !== 'xs' ? `<a href="#" role="link" tabindex="0" class="ext-link" data-external-url="${esc(summary.url)}">GitHub ↗</a>` : ''}
+        </div>
+      </div>
+
+      <div class="pr-top-meta-row">
+        <div class="pr-meta-line">
+          <span class="author-inline">${renderAvatarImg(summary.authorLogin)}<span>${esc(summary.authorLogin)}</span></span>
+          <span>${esc(summary.headRefName)} → ${esc(summary.baseRefName)}</span>
+          <span>+${summary.additions} / -${summary.deletions}</span>
+          ${ciBadge ? `<span class="pill ${ciBadge.tone}">${esc(ciBadge.label)}</span>` : ''}
+        </div>
+        <div class="pr-top-reviewers">
+          <div
+            class="reviewer-row-1line"
+            style="justify-content:flex-end;width:auto;max-width:100%"
+            data-reviewer-row="1"
+            data-base-overflow="${headerReviewerModel.overflowCount}"
+            data-base-overflow-logins="${esc(headerReviewerModel.overflowLogins.join(', '))}"
+          >
+            ${headerSelfHtml}
+            ${reviewerChips || (!headerSelfHtml ? `<span class="pr-repo-num">${emptyReviewerText}</span>` : '')}
+            <span class="reviewer-overflow-pill" data-roverflow="1" ${headerReviewerModel.overflowCount > 0 ? '' : 'hidden'}>+${headerReviewerModel.overflowCount}人</span>
+          </div>
+        </div>
+      </div>
+    </header>
+  `
+
+  if (state.detailLoading && !detail) {
+    return `
+      <main class="pr-main-shell">
+        ${headerHtml}
+        <div class="detail-empty">詳細・差分・コメントを取得しています...</div>
+      </main>
+    `
+  }
+  if (!detail) {
+    return `<main class="pr-main-shell">${headerHtml}</main>`
+  }
+
+  const dominantLang = dominantPrLanguage(detail.files)
+  const vm = state.analysis ? toAnalysisViewModel(state.analysis, detail.summary, detail.files) : null
+  const inlineNotes = vm?.inlineNotes ?? []
+  const timelineCount = buildPrActivityTimeline(detail).totalCount
+
+  return `
+    <main class="pr-main-shell">
+      ${headerHtml}
+      ${
+        state.job && state.job.stage === 'failed'
+          ? `<div class="status-strip danger"><span>AI チェックエラー: ${esc(state.job.stageLabel)}</span></div>`
+          : ''
+      }
+      <div class="pr-columns-body">
+        ${renderCenterDiffColumnHtml(detail, state.analysis, inlineNotes)}
+        <div class="splitter-v splitter-right" data-splitter="right" title="ドラッグして右カラム幅を調整"></div>
+        <aside class="col-right">
+          <nav class="right-tabs">
+            <button type="button" class="nav-tab ${state.rightTab === 'summary' ? 'active' : ''}" data-action="set-right-tab" data-rtab="summary">サマリー・判定</button>
+            <button type="button" class="nav-tab ${state.rightTab === 'conversation' ? 'active' : ''}" data-action="set-right-tab" data-rtab="conversation">コメント・履歴 (${timelineCount})</button>
+          </nav>
+          <div class="right-scroll" id="right-summary-scroll">
+            ${
+              state.rightTab === 'summary'
+                ? renderRightSummaryTabHtml(detail, state.analysis, dominantLang)
+                : renderRightConversationTabHtml(detail, state.analysis, dominantLang)
+            }
+          </div>
+          ${renderReviewStackDockHtml(detail, state.analysis)}
+        </aside>
+      </div>
+    </main>
+  `
+}
+
+// --------------------------------------------------------------------------- Root Render with Scroll & Focus Preservation
+
+type FocusedInputSnapshot = {
+  selector: string
+  selStart: number | null
+  selEnd: number | null
+}
+
+function captureFocusedInput(): FocusedInputSnapshot | null {
+  const active = document.activeElement as HTMLInputElement | HTMLTextAreaElement | null
+  if (!active || !document.getElementById('app')?.contains(active)) return null
+
+  let selector = ''
+  if (active.id) selector = `#${CSS.escape(active.id)}`
+  else if (active.dataset.findingDraft) {
+    selector = `[data-finding-draft="${CSS.escape(active.dataset.findingDraft)}"]`
+  } else if (active.dataset.lineDraft) {
+    selector = `[data-line-draft="${CSS.escape(active.dataset.lineDraft)}"]`
+  } else if (active.dataset.threadInput) {
+    selector = `[data-thread-input="${CSS.escape(active.dataset.threadInput)}"]`
+  } else if (active.dataset.stackEdit) {
+    selector = `[data-stack-edit="${CSS.escape(active.dataset.stackEdit)}"]`
+  }
+  if (!selector) return null
+
+  let selStart: number | null = null
+  let selEnd: number | null = null
+  try {
+    selStart = active.selectionStart
+    selEnd = active.selectionEnd
+  } catch {
+    // selection 非対応型は無視
+  }
+  return { selector, selStart, selEnd }
+}
+
+function restoreFocusedInput(snap: FocusedInputSnapshot | null): void {
+  if (!snap) return
+  const el = document.querySelector<HTMLInputElement | HTMLTextAreaElement>(snap.selector)
+  if (!el) return
+  el.focus()
+  if (snap.selStart !== null && snap.selEnd !== null) {
+    try {
+      el.setSelectionRange(snap.selStart, snap.selEnd)
+    } catch {
+      // 無視
+    }
+  }
 }
 
 function renderListSlotOnly(): void {
@@ -2134,19 +3680,28 @@ function render(): void {
 
   const snap = state.snapshot
   if (state.loading && !snap) {
-    root.innerHTML = `<div class="detail-empty"><div>PR 監視データを読み込んでいます...</div></div>`
+    root.innerHTML = `<div class="detail-empty">PR 監視データを読み込んでいます...</div>`
     return
   }
   if (!snap) return
 
-  // 再描画前後でスクロール位置を退避・復元する
-  const prevLeftScroll = document.getElementById('left-scroll')?.scrollTop ?? 0
-  const prevDetailScroll = document.getElementById('detail-body')?.scrollTop ?? 0
-  const prevDiffFileScroll = document.getElementById('diff-file-list')?.scrollTop ?? 0
+  const prScope = state.selectedPrKey || '__none__'
+  const leftEl = document.getElementById('left-scroll')
+  if (leftEl) scrollMemory.set(`left:${state.prefs.activeTab}`, leftEl.scrollTop)
+  const diffEl = document.getElementById('center-diff-scroll')
+  if (diffEl && diffEl.dataset.prScope) {
+    scrollMemory.set(`diff:${diffEl.dataset.prScope}`, diffEl.scrollTop)
+  }
+  const treeEl = document.getElementById('center-tree-scroll')
+  if (treeEl && treeEl.dataset.prScope) {
+    scrollMemory.set(`tree:${treeEl.dataset.prScope}`, treeEl.scrollTop)
+  }
+  const rightEl = document.getElementById('right-summary-scroll')
+  if (rightEl && rightEl.dataset.prScope) {
+    scrollMemory.set(`right:${rightEl.dataset.prScope}:${state.rightTab}`, rightEl.scrollTop)
+  }
 
-  const compactClass = state.compact
-    ? `compact ${state.selectedPrKey ? 'showing-detail' : 'showing-list'}`
-    : ''
+  const focusSnap = captureFocusedInput()
 
   root.innerHTML = `
     <header class="topbar">
@@ -2182,68 +3737,310 @@ function render(): void {
         : ''
     }
 
-    <div class="workspace-split ${compactClass}">
-      ${renderLeftPaneHtml(snap)}
-      <div class="splitter-v" id="splitter-v" title="ドラッグして幅を調整"></div>
-      ${renderDetailPaneHtml(snap)}
+    <div class="workspace-3col">
+      ${renderLeftColumnHtml(snap)}
+      <div class="splitter-v splitter-left" data-splitter="left" title="ドラッグして左カラム幅を調整"></div>
+      ${renderPrMainShellHtml(snap)}
     </div>
   `
 
-  const nextLeftScroll = document.getElementById('left-scroll')
-  if (nextLeftScroll) nextLeftScroll.scrollTop = prevLeftScroll
-  const nextDetailScroll = document.getElementById('detail-body')
-  if (nextDetailScroll) nextDetailScroll.scrollTop = prevDetailScroll
-  const nextDiffFileScroll = document.getElementById('diff-file-list')
-  if (nextDiffFileScroll) nextDiffFileScroll.scrollTop = prevDiffFileScroll
+  applyLayoutSolver()
 
+  const nextLeft = document.getElementById('left-scroll')
+  if (nextLeft) nextLeft.scrollTop = scrollMemory.get(`left:${state.prefs.activeTab}`) ?? 0
+
+  const nextDiff = document.getElementById('center-diff-scroll')
+  if (nextDiff) {
+    nextDiff.dataset.prScope = prScope
+    nextDiff.scrollTop = scrollMemory.get(`diff:${prScope}`) ?? 0
+  }
+  const nextTree = document.getElementById('center-tree-scroll')
+  if (nextTree) {
+    nextTree.dataset.prScope = prScope
+    nextTree.scrollTop = scrollMemory.get(`tree:${prScope}`) ?? 0
+  }
+  const nextRight = document.getElementById('right-summary-scroll')
+  if (nextRight) {
+    nextRight.dataset.prScope = prScope
+    nextRight.scrollTop = scrollMemory.get(`right:${prScope}:${state.rightTab}`) ?? 0
+  }
+
+  restoreFocusedInput(focusSnap)
   fitReviewerRowsInDom()
   hydrateMissingAvatarsInDom()
 }
 
-// --------------------------------------------------------------------------- Event Delegation
+// --------------------------------------------------------------------------- Event Delegation & Full Keyboard Handling
 
 function wireDomEvents(): void {
   const root = document.getElementById('app')
-  if (!root) return
+  const overlay = document.getElementById('overlay-root')
+  if (!root || !overlay) return
 
-  root.addEventListener('compositionstart', () => {
+  document.addEventListener('compositionstart', () => {
     isImeComposing = true
   })
 
-  root.addEventListener('compositionend', (ev) => {
+  document.addEventListener('compositionend', (ev) => {
     isImeComposing = false
     const el = ev.target as HTMLInputElement | null
-    if (el && el.id === 'search-input') {
+    if (el?.id === 'search-input') {
       state.searchQuery = el.value
+      state.kbdPrIndex = 0
       renderListSlotOnly()
+    } else if (el?.id === 'picker-search-input') {
+      pickerState.query = el.value
+      renderPickerListOnly()
     }
     if (pendingBackgroundRender && !isUserTypingInField()) {
       render()
     }
   })
 
-  root.addEventListener('focusout', () => {
-    setTimeout(() => {
+  document.addEventListener('focusout', () => {
+    isImeComposing = false
+    window.setTimeout(() => {
       if (pendingBackgroundRender && !isUserTypingInField()) {
         render()
       }
     }, 0)
   })
 
-  root.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Enter') {
-      const target = ev.target as HTMLElement | null
-      const extLink = target?.closest<HTMLElement>('[data-external-url]')
-      if (extLink) {
-        ev.preventDefault()
-        const url = extLink.dataset.externalUrl
-        if (url && orca.shell) {
-          void orca.shell.openExternal(url)
-        }
+  // レビュアー検索ポップオーバーのイベント（キーボード完結＋マウス操作）
+  overlay.addEventListener('input', (ev) => {
+    const el = ev.target as HTMLInputElement | null
+    if (el?.id === 'picker-search-input') {
+      pickerState.query = el.value
+      if (!isImeComposing) {
+        renderPickerListOnly()
       }
     }
   })
 
+  overlay.addEventListener('mousedown', (ev) => {
+    const target = ev.target as HTMLElement | null
+    if (target?.closest('[data-picker-key]') || target?.closest('[data-picker-manual]')) {
+      // リスト項目クリック時に検索 input からフォーカスを奪わない
+      ev.preventDefault()
+    }
+  })
+
+  overlay.addEventListener('click', (ev) => {
+    const target = ev.target as HTMLElement | null
+    if (!target) return
+
+    const actBtn = target.closest<HTMLElement>('[data-picker-action]')
+    if (actBtn) {
+      const act = actBtn.dataset.pickerAction
+      if (act === 'cancel') closeReviewerPicker(true)
+      else if (act === 'confirm') void confirmReviewerPicker(false)
+      else if (act === 'confirm-and-save-default') void confirmReviewerPicker(true)
+      return
+    }
+
+    const manualEl = target.closest<HTMLElement>('[data-picker-manual]')
+    if (manualEl?.dataset.pickerManual) {
+      const login = manualEl.dataset.pickerManual
+      pickerState.users.push({ login, name: null, avatarUrl: '' })
+      pickerState.stagedSet.add(login.toLowerCase())
+      pickerState.query = ''
+      const searchInp = document.getElementById('picker-search-input') as HTMLInputElement | null
+      if (searchInp) searchInp.value = ''
+      renderPickerListOnly()
+      return
+    }
+
+    const rowEl = target.closest<HTMLElement>('[data-picker-key]')
+    if (rowEl?.dataset.pickerKey) {
+      togglePickerEntryByKey(rowEl.dataset.pickerKey)
+    }
+  })
+
+  // グローバルキーボード操作（IME 安全ガード付き）
+  document.addEventListener('keydown', (ev) => {
+    if (isImeKeyEvent(ev)) return
+
+    // 1. レビュアー検索ポップオーバーが開いているとき
+    if (pickerState.open) {
+      if (ev.key === 'Escape') {
+        ev.preventDefault()
+        ev.stopPropagation()
+        closeReviewerPicker(true)
+        return
+      }
+      if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
+        ev.preventDefault()
+        void confirmReviewerPicker(false)
+        return
+      }
+      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+        ev.preventDefault()
+        const entries = getFilteredPickerEntries()
+        if (entries.length === 0) return
+        const curIdx = entries.findIndex((e) => e.key === pickerState.activeKey)
+        const delta = ev.key === 'ArrowDown' ? 1 : -1
+        const nextIdx =
+          curIdx < 0 ? 0 : (curIdx + delta + entries.length) % entries.length
+        pickerState.activeKey = entries[nextIdx].key
+        renderPickerListOnly()
+        return
+      }
+      if (ev.key === 'Enter') {
+        const activeTag = (document.activeElement as HTMLElement | null)?.dataset?.pickerAction
+        if (activeTag === 'confirm') {
+          ev.preventDefault()
+          void confirmReviewerPicker(false)
+          return
+        }
+        if (activeTag === 'confirm-and-save-default') {
+          ev.preventDefault()
+          void confirmReviewerPicker(true)
+          return
+        }
+        if (activeTag === 'cancel') {
+          ev.preventDefault()
+          closeReviewerPicker(true)
+          return
+        }
+        ev.preventDefault()
+        const entries = getFilteredPickerEntries()
+        if (entries.length > 0) {
+          togglePickerEntryByKey(pickerState.activeKey || entries[0].key)
+        } else {
+          const manualLogin = pickerState.query.trim().replace(/^@/, '')
+          if (/^[A-Za-z0-9-]+$/.test(manualLogin)) {
+            pickerState.users.push({ login: manualLogin, name: null, avatarUrl: '' })
+            pickerState.stagedSet.add(manualLogin.toLowerCase())
+            pickerState.query = ''
+            const inp = document.getElementById('picker-search-input') as HTMLInputElement | null
+            if (inp) inp.value = ''
+            renderPickerListOnly()
+          }
+        }
+        return
+      }
+      return
+    }
+
+    const activeEl = document.activeElement as HTMLElement | null
+
+    // 2. インラインコメント欄 / 指摘コメント欄での ⌘Enter（スタック追加）＆ Esc
+    if (activeEl?.tagName === 'TEXTAREA') {
+      const ta = activeEl as HTMLTextAreaElement
+      if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
+        if (ev.repeat) {
+          ev.preventDefault()
+          return
+        }
+        if (ta.dataset.lineDraft && state.openLineDraftKey === ta.dataset.lineDraft) {
+          ev.preventDefault()
+          const btn = document.querySelector<HTMLElement>('[data-action="stack-line-comment"]')
+          btn?.click()
+          return
+        }
+        if (ta.dataset.findingDraft) {
+          ev.preventDefault()
+          const fKey = ta.dataset.findingDraft
+          const hit = findAnalysisFindingByKey(state.analysis, fKey)
+          if (hit) upsertFindingToStack(fKey, hit)
+          return
+        }
+        if (ta.id === 'review-body-input') {
+          ev.preventDefault()
+          void handleSubmitBatchReview()
+          return
+        }
+      }
+      if (ev.key === 'Escape' && ta.dataset.lineDraft) {
+        ev.preventDefault()
+        state.openLineDraftKey = null
+        render()
+        return
+      }
+    }
+
+    // 3. 検索欄フォーカス中または非入力時の PR リスト ↑↓ 移動 ＆ Enter 決定
+    const inSearch = activeEl?.id === 'search-input'
+    const inOtherInput =
+      !inSearch &&
+      Boolean(
+        activeEl &&
+          (activeEl.tagName === 'INPUT' ||
+            activeEl.tagName === 'TEXTAREA' ||
+            activeEl.tagName === 'SELECT')
+      )
+
+    if (ev.key === 'Escape') {
+      if (state.treeOpen) {
+        ev.preventDefault()
+        state.treeOpen = false
+        applyLayoutSolver()
+        return
+      }
+      if (state.openLineDraftKey) {
+        ev.preventDefault()
+        state.openLineDraftKey = null
+        render()
+        return
+      }
+    }
+
+    if (!inOtherInput && state.snapshot) {
+      if (ev.key === 'q' && !inSearch && state.selectedPrKey && !ev.metaKey && !ev.ctrlKey) {
+        const trigger = document.querySelector<HTMLElement>('[data-action="open-pr-reviewer-picker"]')
+        if (trigger) {
+          ev.preventDefault()
+          trigger.click()
+          return
+        }
+      }
+
+      if (
+        (inSearch || !activeEl || activeEl === document.body) &&
+        (ev.key === 'ArrowDown' || ev.key === 'ArrowUp')
+      ) {
+        const list = getVisibleLeftPrList(state.snapshot)
+        if (list.length > 0) {
+          ev.preventDefault()
+          const cur =
+            state.kbdPrIndex >= 0
+              ? state.kbdPrIndex
+              : Math.max(
+                  0,
+                  list.findIndex((p) => p.key === state.selectedPrKey)
+                )
+          const delta = ev.key === 'ArrowDown' ? 1 : -1
+          state.kbdPrIndex = (cur + delta + list.length) % list.length
+          renderListSlotOnly()
+          const cardEl = document.querySelector<HTMLElement>(
+            `[data-card-pr="${CSS.escape(list[state.kbdPrIndex].key)}"]`
+          )
+          cardEl?.scrollIntoView({ block: 'nearest' })
+          return
+        }
+      }
+
+      if (inSearch && ev.key === 'Enter') {
+        const list = getVisibleLeftPrList(state.snapshot)
+        const pick = list[Math.max(0, state.kbdPrIndex)]
+        if (pick) {
+          ev.preventDefault()
+          void openPrDetail(pick.key)
+          return
+        }
+      }
+    }
+
+    if (ev.key === 'Enter' && !ev.repeat) {
+      const extLink = (ev.target as HTMLElement | null)?.closest<HTMLElement>('[data-external-url]')
+      if (extLink?.dataset.externalUrl) {
+        ev.preventDefault()
+        openSafeExternalUrl(extLink.dataset.externalUrl)
+      }
+    }
+  })
+
+  // メイン画面クリックイベント委譲
   root.addEventListener('click', (ev) => {
     const target = ev.target as HTMLElement | null
     if (!target) return
@@ -2251,10 +4048,7 @@ function wireDomEvents(): void {
     const extLink = target.closest<HTMLElement>('[data-external-url]')
     if (extLink) {
       ev.preventDefault()
-      const url = extLink.dataset.externalUrl
-      if (url && orca.shell) {
-        void orca.shell.openExternal(url)
-      }
+      openSafeExternalUrl(extLink.dataset.externalUrl)
       return
     }
 
@@ -2283,41 +4077,19 @@ function wireDomEvents(): void {
         render()
         break
       }
-      case 'toggle-ov-expand': {
-        const ovKey = btn.dataset.ovKey
-        if (ovKey) {
-          if (state.expandedOverviewKeys.has(ovKey)) {
-            state.expandedOverviewKeys.delete(ovKey)
-          } else {
-            state.expandedOverviewKeys.add(ovKey)
-          }
-          render()
-        }
-        break
-      }
-      case 'scroll-to-finding': {
-        const targetId = btn.dataset.targetId
-        if (targetId) {
-          const el = document.getElementById(targetId)
-          el?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-        }
-        break
-      }
-      case 'jump-write-review': {
-        state.detailTab = 'review'
-        if (state.analysis && !state.reviewDraft.trim()) {
-          if (!state.detail?.summary.roles.isAuthor) {
-            state.reviewEvent = state.analysis.overallVerdict.suggestedReviewEvent
-          }
-          state.reviewDraft = state.analysis.overallVerdict.suggestedReviewBody
-        }
-        render()
+      case 'toggle-left-rail': {
+        const rootEl = document.getElementById('app')
+        const currentlyRail = rootEl?.dataset.leftRail === '1'
+        state.leftRailForced = !currentlyRail
+        applyLayoutSolver()
+        fitReviewerRowsInDom()
         break
       }
       case 'switch-tab': {
         const tab = btn.dataset.tab as LeftTab
         if (tab) {
           state.prefs.activeTab = tab
+          state.kbdPrIndex = -1
           void savePrefs()
           render()
         }
@@ -2338,13 +4110,44 @@ function wireDomEvents(): void {
         if (prKey) void openPrDetail(prKey)
         break
       }
-      case 'open-pr-comments': {
-        const prKey = btn.dataset.pr
-        if (prKey) void openPrDetail(prKey, { tab: 'comments' })
-        break
-      }
       case 'back-to-list':
         state.selectedPrKey = null
+        render()
+        break
+      case 'set-mpane': {
+        const mp = btn.dataset.mpane as MediumPaneMode
+        if (mp) {
+          state.mediumPane = mp
+          applyLayoutSolver()
+        }
+        break
+      }
+      case 'set-right-tab': {
+        const rt = btn.dataset.rtab as RightSubTab
+        if (rt) {
+          state.rightTab = rt
+          render()
+        }
+        break
+      }
+      case 'toggle-tree-popover':
+        state.treeOpen = !state.treeOpen
+        applyLayoutSolver()
+        break
+      case 'toggle-ai-notes':
+        state.prefs.showAiNotes = !state.prefs.showAiNotes
+        void savePrefs()
+        applyLayoutSolver()
+        render()
+        break
+      case 'toggle-diff-wrap':
+        state.prefs.wrapDiff = !state.prefs.wrapDiff
+        void savePrefs()
+        applyLayoutSolver()
+        render()
+        break
+      case 'toggle-unresolved':
+        state.unresolvedOnly = !state.unresolvedOnly
         render()
         break
       case 'run-ai': {
@@ -2363,41 +4166,88 @@ function wireDomEvents(): void {
         if (prKey && presetId) void handleApplyPreset(prKey, presetId)
         break
       }
-      case 'jump-preset-setup': {
-        state.presetRepo = btn.dataset.repo || ''
-        state.prefs.activeTab = 'presets'
-        if (state.compact) state.selectedPrKey = null
-        render()
-        break
-      }
-      case 'switch-detail-tab': {
-        const dtab = btn.dataset.dtab as DetailTab
-        if (dtab) {
-          state.detailTab = dtab
-          render()
+      case 'open-pr-reviewer-picker': {
+        const prKey = btn.dataset.pr
+        const summary =
+          state.detail?.summary ?? state.snapshot?.prs.find((p) => p.key === prKey)
+        if (summary) {
+          openReviewerPicker({
+            mode: 'pr',
+            repo: summary.repo,
+            prKey: summary.key,
+            initialLogins: summary.requestedReviewers,
+            triggerEl: btn,
+            triggerSelector: '[data-action="open-pr-reviewer-picker"]'
+          })
         }
         break
       }
-      case 'jump-diff-file':
-      case 'select-diff-file': {
+      case 'open-new-preset-picker': {
+        const repo = state.presetRepo || state.snapshot?.monitoredRepos[0] || '*'
+        const existing = state.snapshot?.presets.find(
+          (p) =>
+            p.repo.toLowerCase() === repo.toLowerCase() &&
+            p.label === state.presetLabel.trim()
+        )
+        openReviewerPicker({
+          mode: 'preset',
+          repo,
+          presetId: existing?.id || '',
+          presetLabel: state.presetLabel.trim() || 'デフォルトレビュアー',
+          initialLogins: existing?.reviewers ?? [],
+          triggerEl: btn,
+          triggerSelector: '[data-action="open-new-preset-picker"]'
+        })
+        break
+      }
+      case 'open-preset-member-picker': {
+        const preset = state.snapshot?.presets.find((p) => p.id === btn.dataset.preset)
+        if (preset) {
+          openReviewerPicker({
+            mode: 'preset',
+            repo: preset.repo,
+            presetId: preset.id,
+            presetLabel: preset.label,
+            initialLogins: preset.reviewers,
+            triggerEl: btn,
+            triggerSelector: `[data-action="open-preset-member-picker"][data-preset="${CSS.escape(preset.id)}"]`
+          })
+        }
+        break
+      }
+      case 'delete-preset': {
+        const id = btn.dataset.preset
+        if (id) void handleDeletePreset(id)
+        break
+      }
+      case 'jump-diff-file': {
         const filename = btn.dataset.file
-        if (filename && state.detail) {
-          const fileObj = resolveChangedFileByAiPath(state.detail.files, filename)
-          if (!fileObj) break
-          // 対象ファイルの親フォルダが折りたたまれていれば展開する
-          for (const dir of Array.from(state.collapsedDiffDirs)) {
-            if (fileObj.filename.startsWith(`${dir}/`)) {
-              state.collapsedDiffDirs.delete(dir)
-            }
-          }
-          state.selectedDiffFile = fileObj.filename
-          state.selectedDiffChunk = 0
-          state.detailTab = 'diff'
-          if (fileObj.patchDeferred) {
-            void loadDeferredFilePatch(state.detail.summary.key, fileObj)
+        if (filename) revealInCenterDiff({ file: filename, line: null })
+        break
+      }
+      case 'reveal-diff-line': {
+        const filename = btn.dataset.file
+        const side = (btn.dataset.side === 'LEFT' ? 'LEFT' : 'RIGHT') as 'LEFT' | 'RIGHT'
+        const lineNum = btn.dataset.line ? Number(btn.dataset.line) : null
+        if (filename) {
+          revealInCenterDiff({
+            file: filename,
+            side,
+            line: lineNum && Number.isFinite(lineNum) ? lineNum : null
+          })
+        }
+        break
+      }
+      case 'toggle-diff-file': {
+        const filename = btn.dataset.file
+        if (filename) {
+          if (state.collapsedDiffFiles.has(filename)) {
+            state.collapsedDiffFiles.delete(filename)
+            state.forceExpandedDiffFiles.add(filename)
           } else {
-            render()
+            state.collapsedDiffFiles.add(filename)
           }
+          render()
         }
         break
       }
@@ -2412,11 +4262,8 @@ function wireDomEvents(): void {
       case 'toggle-diff-dir': {
         const dirPath = btn.dataset.dir
         if (dirPath) {
-          if (state.collapsedDiffDirs.has(dirPath)) {
-            state.collapsedDiffDirs.delete(dirPath)
-          } else {
-            state.collapsedDiffDirs.add(dirPath)
-          }
+          if (state.collapsedDiffDirs.has(dirPath)) state.collapsedDiffDirs.delete(dirPath)
+          else state.collapsedDiffDirs.add(dirPath)
           render()
         }
         break
@@ -2426,36 +4273,178 @@ function wireDomEvents(): void {
           const allDirs = collectAllDirPaths(buildCompactedFileTree(state.detail.files))
           const allCollapsed =
             allDirs.length > 0 && allDirs.every((d) => state.collapsedDiffDirs.has(d))
-          if (allCollapsed) {
-            state.collapsedDiffDirs.clear()
-          } else {
-            for (const d of allDirs) state.collapsedDiffDirs.add(d)
-          }
+          if (allCollapsed) state.collapsedDiffDirs.clear()
+          else for (const d of allDirs) state.collapsedDiffDirs.add(d)
           render()
         }
         break
       }
-      case 'diff-chunk-prev':
-        state.selectedDiffChunk = Math.max(0, state.selectedDiffChunk - 1)
+      case 'toggle-ov-expand': {
+        const ovKey = btn.dataset.ovKey
+        if (ovKey) {
+          if (state.expandedOverviewKeys.has(ovKey)) state.expandedOverviewKeys.delete(ovKey)
+          else state.expandedOverviewKeys.add(ovKey)
+          render()
+        }
+        break
+      }
+      case 'open-line-comment': {
+        const file = btn.dataset.file
+        const side = (btn.dataset.side === 'LEFT' ? 'LEFT' : 'RIGHT') as 'LEFT' | 'RIGHT'
+        const line = Number(btn.dataset.line || '0')
+        if (file && line > 0 && state.detail) {
+          const dKey = lineDraftStateKey(state.detail.summary.key, file, side, line)
+          state.openLineDraftKey = dKey
+          render()
+          const ta = document.querySelector<HTMLTextAreaElement>(
+            `[data-line-draft="${CSS.escape(dKey)}"]`
+          )
+          ta?.focus()
+        }
+        break
+      }
+      case 'close-line-comment':
+        state.openLineDraftKey = null
         render()
         break
-      case 'diff-chunk-next':
-        state.selectedDiffChunk += 1
+      case 'format-line-draft': {
+        const dKey = btn.dataset.draftKey
+        if (dKey) {
+          state.lineCommentDrafts[dKey] = formatJapanesePrComment(
+            state.lineCommentDrafts[dKey] || ''
+          )
+          render()
+        }
+        break
+      }
+      case 'stack-line-comment': {
+        const file = btn.dataset.file
+        const side = (btn.dataset.side === 'LEFT' ? 'LEFT' : 'RIGHT') as 'LEFT' | 'RIGHT'
+        const line = Number(btn.dataset.line || '0')
+        if (file && line > 0) addDiffLineCommentToStack(file, side, line)
+        break
+      }
+      case 'format-finding-draft': {
+        const fKey = btn.dataset.findingKey
+        if (fKey && state.detail && state.analysis) {
+          const prKey = state.detail.summary.key
+          const hit = findAnalysisFindingByKey(state.analysis, fKey)
+          if (hit) {
+            const cur = getFindingDraftText(prKey, fKey, hit)
+            state.findingReplyDrafts[findingDraftStateKey(prKey, fKey)] =
+              formatJapanesePrComment(cur)
+            render()
+          }
+        }
+        break
+      }
+      case 'stack-finding-comment': {
+        const fKey = btn.dataset.findingKey
+        if (fKey && state.analysis) {
+          const hit = findAnalysisFindingByKey(state.analysis, fKey)
+          if (hit) upsertFindingToStack(fKey, hit)
+        }
+        break
+      }
+      case 'remove-stack-item': {
+        const stackId = btn.dataset.stackId
+        if (stackId && state.detail) removeStackItem(state.detail.summary.key, stackId)
+        break
+      }
+      case 'edit-stack-item': {
+        const stackId = btn.dataset.stackId
+        if (stackId && state.detail) {
+          const found = getStackForPr(state.detail.summary.key).find((s) => s.id === stackId)
+          if (found) {
+            state.editingStackId = stackId
+            state.editingStackDraft = found.body
+            render()
+          }
+        }
+        break
+      }
+      case 'cancel-stack-edit':
+        state.editingStackId = null
+        state.editingStackDraft = ''
         render()
         break
-      case 'toggle-unresolved':
-        state.unresolvedOnly = !state.unresolvedOnly
+      case 'save-stack-edit': {
+        const stackId = btn.dataset.stackId
+        if (stackId && state.detail) saveEditedStackItem(state.detail.summary.key, stackId)
+        break
+      }
+      case 'toggle-stack-dock':
+        state.stackDockExpanded = !state.stackDockExpanded
         render()
         break
+      case 'pick-review-event': {
+        const evName = btn.dataset.event as 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT'
+        if (evName && state.detail && !state.detail.summary.roles.isAuthor) {
+          const prKey = state.detail.summary.key
+          state.reviewEventsByPr[prKey] = evName
+          state.reviewEventTouchedByPr[prKey] = true
+          render()
+        }
+        break
+      }
+      case 'insert-ai-review':
+        if (state.analysis && state.detail) {
+          const prKey = state.detail.summary.key
+          state.reviewDraftsByPr[prKey] = state.analysis.overallVerdict.suggestedReviewBody
+          syncPrStackToWorker(prKey, true)
+          render()
+        }
+        break
+      case 'format-review-draft':
+        if (state.detail) {
+          const prKey = state.detail.summary.key
+          state.reviewDraftsByPr[prKey] = formatJapanesePrComment(
+            state.reviewDraftsByPr[prKey] || ''
+          )
+          syncPrStackToWorker(prKey, true)
+          render()
+        }
+        break
+      case 'submit-batch-review':
+        void handleSubmitBatchReview()
+        break
+      case 'filter-timeline-author': {
+        const author = (btn.dataset.author || '').trim()
+        if (!author) {
+          state.timelineAuthorFilter = null
+        } else if (
+          state.timelineAuthorFilter &&
+          state.timelineAuthorFilter.toLowerCase() === author.toLowerCase()
+        ) {
+          state.timelineAuthorFilter = null
+        } else {
+          state.timelineAuthorFilter = author
+        }
+        render()
+        break
+      }
+      case 'toggle-timeline-sort':
+        state.timelineSortOrder = state.timelineSortOrder === 'asc' ? 'desc' : 'asc'
+        render()
+        break
+      case 'toggle-tl-thread-reply': {
+        const tid = btn.dataset.thread || null
+        state.openTimelineReplyThreadId = state.openTimelineReplyThreadId === tid ? null : tid
+        render()
+        break
+      }
       case 'insert-comment-reply': {
         const commentId = btn.dataset.commentId
         const evObj = state.analysis?.commentEvaluations.find((c) => c.commentId === commentId)
-        if (evObj?.draftReply) {
+        if (evObj?.draftReply && state.detail) {
           const threadId = btn.dataset.thread
           if (threadId) {
             state.threadReplyDrafts[threadId] = evObj.draftReply
+            if (btn.dataset.openTlReply === '1') {
+              state.openTimelineReplyThreadId = threadId
+            }
           } else if (btn.dataset.general === '1') {
-            state.generalCommentDraft = evObj.draftReply
+            state.generalCommentDraftsByPr[state.detail.summary.key] = evObj.draftReply
           }
           render()
         }
@@ -2476,65 +4465,24 @@ function wireDomEvents(): void {
         if (threadId) void handleReplyThread(threadId)
         break
       }
+      case 'set-thread-resolved': {
+        const threadId = btn.dataset.thread
+        const resolved = btn.dataset.resolved === '1'
+        if (threadId) void handleToggleThreadResolved(threadId, resolved)
+        break
+      }
       case 'format-general-draft':
-        state.generalCommentDraft = formatJapanesePrComment(state.generalCommentDraft)
-        render()
+        if (state.detail) {
+          const prKey = state.detail.summary.key
+          state.generalCommentDraftsByPr[prKey] = formatJapanesePrComment(
+            state.generalCommentDraftsByPr[prKey] || ''
+          )
+          render()
+        }
         break
       case 'send-general-comment':
         void handlePostGeneralComment()
         break
-      case 'pick-review-event': {
-        const evName = btn.dataset.event as 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT'
-        if (evName && !state.detail?.summary.roles.isAuthor) {
-          state.reviewEvent = evName
-          render()
-        }
-        break
-      }
-      case 'insert-ai-review':
-        if (state.analysis) {
-          if (!state.detail?.summary.roles.isAuthor) {
-            state.reviewEvent = state.analysis.overallVerdict.suggestedReviewEvent
-          }
-          state.reviewDraft = state.analysis.overallVerdict.suggestedReviewBody
-          render()
-        }
-        break
-      case 'format-review-draft':
-        state.reviewDraft = formatJapanesePrComment(state.reviewDraft)
-        render()
-        break
-      case 'submit-review':
-        void handleSubmitReview()
-        break
-      case 'pick-preset-repo':
-        state.presetRepo = btn.dataset.repo || ''
-        render()
-        break
-      case 'save-preset':
-        void handleSavePreset()
-        break
-      case 'cancel-preset-edit':
-        state.presetEditId = ''
-        state.presetReviewers = ''
-        render()
-        break
-      case 'edit-preset': {
-        const preset = state.snapshot?.presets.find((p) => p.id === btn.dataset.preset)
-        if (preset) {
-          state.presetEditId = preset.id
-          state.presetRepo = preset.repo
-          state.presetLabel = preset.label
-          state.presetReviewers = preset.reviewers.join(', ')
-          render()
-        }
-        break
-      }
-      case 'delete-preset': {
-        const id = btn.dataset.preset
-        if (id) void handleDeletePreset(id)
-        break
-      }
     }
   })
 
@@ -2542,32 +4490,41 @@ function wireDomEvents(): void {
     const el = ev.target as HTMLInputElement | HTMLTextAreaElement | null
     if (!el) return
 
-    // 検索欄は IME 変換を壊さないよう input 自身は再生成せずリスト部分のみ差し替える
     if (el.id === 'search-input') {
       state.searchQuery = el.value
-      if (!isImeComposing) {
-        renderListSlotOnly()
-      }
+      state.kbdPrIndex = 0
+      if (!isImeComposing) renderListSlotOnly()
       return
     }
-    if (el.id === 'preset-repo-input') state.presetRepo = el.value
-    else if (el.id === 'preset-label-input') state.presetLabel = el.value
-    else if (el.id === 'preset-reviewers-input') state.presetReviewers = el.value
-    else if (el.id === 'general-comment-input') state.generalCommentDraft = el.value
-    else if (el.id === 'review-body-input') state.reviewDraft = el.value
-    else if (el.dataset.threadInput) {
+    if (el.id === 'preset-label-input') state.presetLabel = el.value
+    else if (el.id === 'general-comment-input' && state.detail) {
+      state.generalCommentDraftsByPr[state.detail.summary.key] = el.value
+    } else if (el.id === 'review-body-input' && state.detail) {
+      state.reviewDraftsByPr[state.detail.summary.key] = el.value
+      syncPrStackToWorker(state.detail.summary.key, false)
+    } else if (el.dataset.findingDraft && state.detail) {
+      state.findingReplyDrafts[findingDraftStateKey(state.detail.summary.key, el.dataset.findingDraft)] =
+        el.value
+    } else if (el.dataset.lineDraft) {
+      state.lineCommentDrafts[el.dataset.lineDraft] = el.value
+    } else if (el.dataset.stackEdit) {
+      state.editingStackDraft = el.value
+    } else if (el.dataset.threadInput) {
       state.threadReplyDrafts[el.dataset.threadInput] = el.value
     }
   })
 
   root.addEventListener('change', (ev) => {
-    const el = ev.target as HTMLInputElement | null
+    const el = ev.target as HTMLInputElement | HTMLSelectElement | null
     if (!el) return
-    if (el.dataset.threadResolve) {
-      state.threadResolveFlags[el.dataset.threadResolve] = el.checked
+    if (el.id === 'preset-repo-select') {
+      state.presetRepo = el.value
+    } else if (el.dataset.threadResolve) {
+      state.threadResolveFlags[el.dataset.threadResolve] = (el as HTMLInputElement).checked
     }
   })
 
+  // 左右スプリッターのリサイズドラッグ
   let fitRafId = 0
   const scheduleFitReviewerRows = () => {
     if (fitRafId) return
@@ -2578,23 +4535,35 @@ function wireDomEvents(): void {
   }
 
   if (typeof ResizeObserver !== 'undefined') {
-    const ro = new ResizeObserver(() => {
-      scheduleFitReviewerRows()
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect?.width ?? root.clientWidth
+      if (w <= 0) return
+      const prevMode = state.layoutMode
+      applyLayoutSolver(w)
+      if (state.layoutMode !== prevMode) {
+        render()
+      } else {
+        scheduleFitReviewerRows()
+      }
     })
     ro.observe(root)
   }
 
   root.addEventListener('mousedown', (ev) => {
     const target = ev.target as HTMLElement | null
-    if (!target || target.id !== 'splitter-v') return
+    const splitterKind = target?.dataset?.splitter
+    if (!target || (splitterKind !== 'left' && splitterKind !== 'right')) return
     ev.preventDefault()
     target.classList.add('dragging')
 
     const onMove = (moveEv: MouseEvent) => {
-      const nextW = Math.min(680, Math.max(270, moveEv.clientX))
-      state.prefs.leftWidth = nextW
-      const leftEl = document.getElementById('left-pane')
-      if (leftEl) leftEl.style.width = `${nextW}px`
+      const rect = root.getBoundingClientRect()
+      if (splitterKind === 'left') {
+        state.prefs.wantLeftWidth = Math.min(460, Math.max(260, moveEv.clientX - rect.left))
+      } else {
+        state.prefs.wantRightWidth = Math.min(540, Math.max(350, rect.right - moveEv.clientX))
+      }
+      applyLayoutSolver()
       scheduleFitReviewerRows()
     }
     const onUp = () => {
@@ -2607,21 +4576,11 @@ function wireDomEvents(): void {
     window.addEventListener('mousemove', onMove)
     window.addEventListener('mouseup', onUp)
   })
-
-  window.addEventListener('resize', () => {
-    const nextCompact = window.innerWidth < COMPACT_BREAKPOINT
-    if (nextCompact !== state.compact) {
-      state.compact = nextCompact
-      render()
-    } else {
-      fitReviewerRowsInDom()
-    }
-  })
 }
 
 function parseInitialPrKeyFromDocumentText(rawText: string): {
   prKey: string | null
-  tab?: DetailTab
+  reveal?: { file: string; side?: 'LEFT' | 'RIGHT'; line?: number }
 } {
   const trimmed = rawText.trim()
   if (!trimmed) return { prKey: null }
@@ -2629,14 +4588,12 @@ function parseInitialPrKeyFromDocumentText(rawText: string): {
     try {
       const parsed = JSON.parse(trimmed)
       const prKey = typeof parsed?.prKey === 'string' ? parsed.prKey.trim() : null
-      const tab =
-        parsed?.tab === 'overview' ||
-        parsed?.tab === 'diff' ||
-        parsed?.tab === 'comments' ||
-        parsed?.tab === 'review'
-          ? (parsed.tab as DetailTab)
-          : undefined
-      return { prKey, ...(tab ? { tab } : {}) }
+      return {
+        prKey,
+        ...(parsed?.reveal && typeof parsed.reveal.file === 'string'
+          ? { reveal: parsed.reveal }
+          : {})
+      }
     } catch {
       return { prKey: null }
     }
@@ -2648,9 +4605,13 @@ function parseInitialPrKeyFromDocumentText(rawText: string): {
 }
 
 async function boot(): Promise<void> {
-  // パネル表示時は orca.document.get() が解決しないため絶対に await せず非同期で受け取る
-  let pendingDocInitial: { prKey: string | null; tab?: DetailTab } | null = null
+  // パネル表示時は orca.document.get() が解決しないため絶対に await しない
+  let pendingDocInitial: {
+    prKey: string | null
+    reveal?: { file: string; side?: 'LEFT' | 'RIGHT'; line?: number }
+  } | null = null
   let snapshotLoaded = false
+
   if (orca.document) {
     void orca.document
       .get()
@@ -2660,8 +4621,8 @@ async function boot(): Promise<void> {
         if (!parsed.prKey) return
         if (snapshotLoaded && !state.selectedPrKey) {
           void openPrDetail(parsed.prKey, {
-            ...(parsed.tab ? { tab: parsed.tab } : {}),
-            broadcast: false
+            broadcast: false,
+            ...(parsed.reveal ? { reveal: parsed.reveal } : {})
           })
         } else {
           pendingDocInitial = parsed
@@ -2670,7 +4631,10 @@ async function boot(): Promise<void> {
       .catch(() => undefined)
   }
 
-  await loadPrefs()
+  await Promise.race([
+    Promise.all([loadPrefs(), loadStacks()]),
+    new Promise<void>((resolve) => window.setTimeout(resolve, 1_500))
+  ])
   applyFontScaleToDocument()
   wireDomEvents()
 
@@ -2683,9 +4647,27 @@ async function boot(): Promise<void> {
     requestRenderFromBackground()
   })
 
-  orca.plugin.on('ui.prSelected', ({ prKey }) => {
-    if (!state.compact && prKey && state.selectedPrKey !== prKey) {
-      void openPrDetail(prKey, { broadcast: false })
+  orca.plugin.on('stack.updated', ({ prKey, items, reviewDraft }) => {
+    if (items.length > 0) state.pendingStacksByPr[prKey] = items
+    else delete state.pendingStacksByPr[prKey]
+
+    const activeEl = document.activeElement as HTMLElement | null
+    const typingReviewBodyHere =
+      activeEl?.id === 'review-body-input' && state.selectedPrKey === prKey
+    if (!typingReviewBodyHere) {
+      if (reviewDraft) state.reviewDraftsByPr[prKey] = reviewDraft
+      else delete state.reviewDraftsByPr[prKey]
+    }
+    requestRenderFromBackground()
+  })
+
+  orca.plugin.on('ui.prSelected', ({ prKey, reveal }) => {
+    if (pickerState.open || isUserTypingInField()) return
+    if (state.layoutMode !== 'xs' && prKey && (state.selectedPrKey !== prKey || reveal)) {
+      void openPrDetail(prKey, {
+        broadcast: false,
+        ...(reveal ? { reveal } : {})
+      })
     }
   })
 
@@ -2695,9 +4677,6 @@ async function boot(): Promise<void> {
       state.job = job.stage === 'completed' ? null : job
       if (analysis) {
         state.analysis = analysis
-        if (!state.detail?.summary.roles.isAuthor) {
-          state.reviewEvent = analysis.overallVerdict.suggestedReviewEvent
-        }
       }
     }
     requestRenderFromBackground()
@@ -2710,8 +4689,8 @@ async function boot(): Promise<void> {
     render()
     if (pendingDocInitial?.prKey && !state.selectedPrKey) {
       void openPrDetail(pendingDocInitial.prKey, {
-        ...(pendingDocInitial.tab ? { tab: pendingDocInitial.tab } : {}),
-        broadcast: false
+        broadcast: false,
+        ...(pendingDocInitial.reveal ? { reveal: pendingDocInitial.reveal } : {})
       })
     }
   } catch (err) {

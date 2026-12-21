@@ -2,6 +2,7 @@ import type {
   AiCommentValidityKind,
   AiOverallVerdictKind,
   CiRollupState,
+  PrDetailData,
   PrSummaryCard,
   RepoReviewerPreset,
   ReviewDecision,
@@ -260,16 +261,20 @@ const KNOWN_BOT_LOGINS = new Set([
   'sonarcloud'
 ])
 
-function isAutomatedBotReviewer(entry: ReviewerStatusEntry): boolean {
-  if (entry.isBot) return true
-  const lower = entry.login.toLowerCase()
+export function isAutomatedBotLogin(login: string, isBotFlag?: boolean): boolean {
+  if (isBotFlag) return true
+  const lower = (login || '').toLowerCase()
   return lower.endsWith('[bot]') || KNOWN_BOT_LOGINS.has(lower)
+}
+
+export function isAutomatedBotReviewer(entry: ReviewerStatusEntry): boolean {
+  return isAutomatedBotLogin(entry.login, entry.isBot)
 }
 
 /**
  * PR 一覧カード 1 行用のレビュアー表示モデルを構築する。
  * - レビュー依頼（他者 PR）: 先頭に自分を固定配置（未レビュー時は赤枠）し、後ろには「承認した人」のみを並べ、超過分は +N 人にまとめる。
- * - 自分の PR: Bot を除き、変更要求・承認済み・待ちの順で 1 行上限数まで並べ、超過分は +N 人にまとめる。
+ * - 自分の PR: アサイン済みの未承認レビュアーは出さず、「承認した人（APPROVED）」のみを並べ、超過分は +N 人にまとめる。
  */
 export function buildCardReviewerRowModel(params: {
   pr: PrSummaryCard
@@ -324,31 +329,246 @@ export function buildCardReviewerRowModel(params: {
     }
   }
 
-  // 自分の PR: Bot を除外し、重要な状態順に並べて 1 行に収める
-  const priorityOrder: Record<ReviewerStatusEntry['state'], number> = {
-    CHANGES_REQUESTED: 0,
-    APPROVED: 1,
-    COMMENTED: 2,
-    PENDING: 3,
-    DISMISSED: 4
-  }
+  // 自分の PR: アサイン済みの未承認レビュアーは表示せず、承認済み (APPROVED) の人間レビュアーのみを表示する
+  const approvedForMyPr = pr.reviewerStatuses.filter(
+    (r) =>
+      r.state === 'APPROVED' &&
+      !isAutomatedBotReviewer(r) &&
+      (!viewerLower || r.login.toLowerCase() !== viewerLower)
+  )
 
-  const others = pr.reviewerStatuses
-    .filter(
-      (r) =>
-        !isAutomatedBotReviewer(r) &&
-        (!viewerLower || r.login.toLowerCase() !== viewerLower)
-    )
-    .slice()
-    .sort((a, b) => priorityOrder[a.state] - priorityOrder[b.state])
-
-  const visibleReviewers = others.slice(0, cap)
-  const overflow = others.slice(cap)
+  const visibleReviewers = approvedForMyPr.slice(0, cap)
+  const overflow = approvedForMyPr.slice(cap)
 
   return {
     selfEntry: null,
     visibleReviewers,
     overflowCount: overflow.length,
     overflowLogins: overflow.map((r) => r.login)
+  }
+}
+
+export type TimelineParticipantSummary = {
+  login: string
+  eventCount: number
+  reviewState: ReviewerStatusEntry['state'] | null
+  unresolvedThreadCount: number
+}
+
+export type PrTimelineItem = {
+  id: string
+  kind: 'review' | 'thread_comment' | 'issue_comment'
+  authorLogin: string
+  timestampIso: string
+  timestampMs: number
+  tone: ToneKind
+  actionLabel: string
+  body: string
+  url: string
+  // review 種別用
+  reviewState?: string
+  // thread_comment 種別用
+  commentId?: string
+  threadId?: string
+  path?: string
+  line?: number | null
+  side?: 'LEFT' | 'RIGHT'
+  isResolved?: boolean
+  isOutdated?: boolean
+  isThreadReply?: boolean
+  threadRootAuthor?: string
+  viewerCanReply?: boolean
+  viewerCanResolve?: boolean
+  viewerCanUnresolve?: boolean
+}
+
+export type PrActivityTimelineModel = {
+  participants: TimelineParticipantSummary[]
+  totalCount: number
+  items: PrTimelineItem[]
+  activeAuthorFilter: string | null
+}
+
+/**
+ * PR 詳細のレビュー・インラインスレッドコメント・全体コメントを統合し、
+ * 発言者アイコン別の集計リストと時系列タイムラインアイテムを構築する。
+ */
+export function buildPrActivityTimeline(
+  detail: PrDetailData,
+  options?: {
+    authorFilter?: string | null
+    sortOrder?: 'asc' | 'desc'
+  }
+): PrActivityTimelineModel {
+  const statusByLower = new Map<string, ReviewerStatusEntry>()
+  for (const rs of detail.summary.reviewerStatuses) {
+    statusByLower.set(rs.login.toLowerCase(), rs)
+  }
+
+  const allItems: PrTimelineItem[] = []
+  const unresolvedThreadsByUser = new Map<string, Set<string>>()
+
+  // 1. レビューイベント（承認・変更要求・本文付き総評コメント。空の COMMENTED ラッパーは重複防止のため除外）
+  for (const rev of detail.reviews) {
+    const rsEntry = statusByLower.get(rev.authorLogin.toLowerCase())
+    if (isAutomatedBotLogin(rev.authorLogin, rsEntry?.isBot)) continue
+    const upper = rev.state.toUpperCase()
+    const hasBody = Boolean(rev.body.trim())
+    if (upper !== 'APPROVED' && upper !== 'CHANGES_REQUESTED' && !hasBody) {
+      continue
+    }
+
+    const tone: ToneKind =
+      upper === 'APPROVED'
+        ? 'success'
+        : upper === 'CHANGES_REQUESTED'
+          ? 'danger'
+          : 'accent'
+    const actionLabel =
+      upper === 'APPROVED'
+        ? '承認しました'
+        : upper === 'CHANGES_REQUESTED'
+          ? '修正を依頼しました'
+          : 'レビュー総評コメント'
+    const iso = rev.submittedAt || detail.summary.updatedAt
+    const ms = Date.parse(iso)
+
+    allItems.push({
+      id: `rev:${rev.id}`,
+      kind: 'review',
+      authorLogin: rev.authorLogin,
+      timestampIso: iso,
+      timestampMs: Number.isFinite(ms) ? ms : 0,
+      tone,
+      actionLabel,
+      body: rev.body,
+      url: rev.url,
+      reviewState: upper,
+      commentId: rev.id
+    })
+  }
+
+  // 2. インラインコードスレッド内の各コメント
+  for (const thread of detail.reviewThreads) {
+    const rootAuthor = thread.comments[0]?.authorLogin || ''
+    const side: 'LEFT' | 'RIGHT' = thread.diffSide === 'LEFT' ? 'LEFT' : 'RIGHT'
+    const targetLine = thread.line ?? thread.originalLine ?? null
+
+    thread.comments.forEach((c, idx) => {
+      const rsEntry = statusByLower.get(c.authorLogin.toLowerCase())
+      if (isAutomatedBotLogin(c.authorLogin, rsEntry?.isBot)) return
+
+      if (!thread.isResolved) {
+        const lower = c.authorLogin.toLowerCase()
+        const set = unresolvedThreadsByUser.get(lower) ?? new Set<string>()
+        set.add(thread.id)
+        unresolvedThreadsByUser.set(lower, set)
+      }
+
+      const ms = Date.parse(c.createdAt)
+      allItems.push({
+        id: `tc:${c.id}`,
+        kind: 'thread_comment',
+        authorLogin: c.authorLogin,
+        timestampIso: c.createdAt,
+        timestampMs: Number.isFinite(ms) ? ms : 0,
+        tone: thread.isResolved ? 'neutral' : 'warning',
+        actionLabel: idx === 0 ? 'コードにコメント' : `@${rootAuthor} のスレッドに返信`,
+        body: c.body,
+        url: c.url,
+        commentId: c.id,
+        threadId: thread.id,
+        path: c.path || thread.path,
+        line: c.line ?? targetLine,
+        side,
+        isResolved: thread.isResolved,
+        isOutdated: thread.isOutdated,
+        isThreadReply: idx > 0,
+        threadRootAuthor: rootAuthor,
+        viewerCanReply: thread.viewerCanReply,
+        viewerCanResolve: thread.viewerCanResolve,
+        viewerCanUnresolve: thread.viewerCanUnresolve
+      })
+    })
+  }
+
+  // 3. 一般 PR コメント (IssueComment)
+  for (const ic of detail.issueComments) {
+    const rsEntry = statusByLower.get(ic.authorLogin.toLowerCase())
+    if (isAutomatedBotLogin(ic.authorLogin, rsEntry?.isBot)) continue
+    const ms = Date.parse(ic.createdAt)
+    allItems.push({
+      id: `ic:${ic.id}`,
+      kind: 'issue_comment',
+      authorLogin: ic.authorLogin,
+      timestampIso: ic.createdAt,
+      timestampMs: Number.isFinite(ms) ? ms : 0,
+      tone: 'neutral',
+      actionLabel: '全体コメント',
+      body: ic.body,
+      url: ic.url,
+      commentId: ic.id
+    })
+  }
+
+  // 時系列ソート
+  const sortOrder = options?.sortOrder ?? 'asc'
+  allItems.sort((a, b) =>
+    sortOrder === 'desc' ? b.timestampMs - a.timestampMs : a.timestampMs - b.timestampMs
+  )
+
+  // 参加者ごとの件数・レビュー状態集計
+  const participantMap = new Map<
+    string,
+    { login: string; eventCount: number; reviewState: ReviewerStatusEntry['state'] | null }
+  >()
+  for (const item of allItems) {
+    const lower = item.authorLogin.toLowerCase()
+    const prev = participantMap.get(lower)
+    if (prev) {
+      prev.eventCount += 1
+    } else {
+      participantMap.set(lower, {
+        login: item.authorLogin,
+        eventCount: 1,
+        reviewState: statusByLower.get(lower)?.state ?? null
+      })
+    }
+  }
+
+  const stateRank = (st: ReviewerStatusEntry['state'] | null): number => {
+    if (st === 'CHANGES_REQUESTED') return 0
+    if (st === 'APPROVED') return 1
+    if (st === 'COMMENTED') return 2
+    return 3
+  }
+
+  const participants: TimelineParticipantSummary[] = Array.from(participantMap.entries())
+    .map(([lower, p]) => ({
+      login: p.login,
+      eventCount: p.eventCount,
+      reviewState: p.reviewState,
+      unresolvedThreadCount: unresolvedThreadsByUser.get(lower)?.size ?? 0
+    }))
+    .sort((a, b) => {
+      const ra = stateRank(a.reviewState)
+      const rb = stateRank(b.reviewState)
+      if (ra !== rb) return ra - rb
+      if (b.eventCount !== a.eventCount) return b.eventCount - a.eventCount
+      return a.login.localeCompare(b.login)
+    })
+
+  const rawFilter = (options?.authorFilter || '').trim().toLowerCase()
+  const validFilter =
+    rawFilter && participantMap.has(rawFilter) ? participantMap.get(rawFilter)!.login : null
+  const items = validFilter
+    ? allItems.filter((item) => item.authorLogin.toLowerCase() === validFilter.toLowerCase())
+    : allItems
+
+  return {
+    participants,
+    totalCount: allItems.length,
+    items,
+    activeAuthorFilter: validFilter
   }
 }

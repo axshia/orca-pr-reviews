@@ -14,6 +14,7 @@ import {
 import { GitHubClient } from './github'
 import { formatJapanesePrComment, safeShortText, utf8ByteLength } from './japanese-format'
 import './protocol'
+import { parseUnifiedPatchLines } from './snippet-anchor'
 import {
   buildAiSignature,
   computeStatusBarState,
@@ -28,10 +29,12 @@ import type {
   DashboardSnapshot,
   NotionTicketSummary,
   NotificationItem,
+  PendingReviewCommentItem,
   PluginSettingsValues,
   PrChangedFile,
   PrDetailData,
   PrSummaryCard,
+  RepoCollaboratorEntry,
   RepoReviewerPreset
 } from './types'
 
@@ -40,6 +43,8 @@ const STORAGE_KEYS = {
   REPOS: 'prReviews.monitoredRepos',
   PRS: 'prReviews.prs',
   PRESETS: 'prReviews.presets',
+  REPO_MEMBERS: 'prReviews.repoMembers.v1',
+  PENDING_STACKS: 'prReviews.pendingStacks.v1',
   NOTIFICATIONS: 'prReviews.notifications',
   ANALYSES: 'prReviews.analyses',
   NOTION_CACHE: 'prReviews.notionCache',
@@ -89,6 +94,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let initialTimer: ReturnType<typeof setTimeout> | null = null
   let currentPollIntervalSec = 180
+  // mutation 成功後のリトライ重複送信を防ぐためコミット済みの clientRequestId を保持する
+  const committedSubmitIds = new Map<string, number>()
+
+  type PersistedStacksStore = {
+    stacksByPr: Record<string, PendingReviewCommentItem[]>
+    reviewDraftsByPr: Record<string, string>
+  }
 
   let isSyncing = false
   let syncError: string | null = null
@@ -835,9 +847,122 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { snapshot }
   })
 
-  orca.panels.handle('pr.selectInViews', async ({ prKey }) => {
-    orca.panels.post('ui.prSelected', { prKey })
+  orca.panels.handle('pr.selectInViews', async ({ prKey, reveal }) => {
+    orca.panels.post('ui.prSelected', {
+      prKey,
+      ...(reveal ? { reveal } : {})
+    })
     return { ok: true }
+  })
+
+  orca.panels.handle('repo.getReviewerDirectory', async ({ repo, forceRefresh }) => {
+    const cleanRepo = (repo || '').trim()
+    const repoKey = cleanRepo.toLowerCase()
+    type StoredMembersMap = Record<
+      string,
+      { users: RepoCollaboratorEntry[]; fetchedAt: number }
+    >
+
+    const [storedMap, storedPrs, presets] = await Promise.all([
+      readStoredJson<StoredMembersMap>(STORAGE_KEYS.REPO_MEMBERS, {}),
+      readStoredJson<PrSummaryCard[]>(STORAGE_KEYS.PRS, []),
+      readStoredJson<RepoReviewerPreset[]>(STORAGE_KEYS.PRESETS, [])
+    ])
+
+    const buildFallbackDirectory = (): RepoCollaboratorEntry[] => {
+      const seen = new Set<string>()
+      const list: RepoCollaboratorEntry[] = []
+      const pushLogin = (login: string) => {
+        const clean = login.trim().replace(/^@/, '')
+        if (!clean || clean.includes('/') || seen.has(clean.toLowerCase())) return
+        seen.add(clean.toLowerCase())
+        list.push({
+          login: clean,
+          name: null,
+          avatarUrl: knownAvatarUrls.get(clean.toLowerCase()) || ''
+        })
+      }
+
+      for (const pr of storedPrs) {
+        if (cleanRepo !== '*' && pr.repo.toLowerCase() !== repoKey) continue
+        pushLogin(pr.authorLogin)
+        for (const a of pr.assignees) pushLogin(a)
+        for (const rs of pr.reviewerStatuses) {
+          if (!rs.isTeam && !rs.isBot) pushLogin(rs.login)
+        }
+      }
+      for (const p of presets) {
+        if (cleanRepo !== '*' && p.repo !== '*' && p.repo.toLowerCase() !== repoKey) continue
+        for (const r of p.reviewers) pushLogin(r)
+      }
+      if (cleanRepo === '*') {
+        for (const entry of Object.values(storedMap)) {
+          for (const u of entry.users) {
+            if (!seen.has(u.login.toLowerCase())) {
+              seen.add(u.login.toLowerCase())
+              list.push(u)
+            }
+          }
+        }
+      }
+      return list.sort((a, b) => a.login.localeCompare(b.login))
+    }
+
+    if (!cleanRepo || cleanRepo === '*' || !cleanRepo.includes('/')) {
+      return {
+        repo: cleanRepo || '*',
+        users: buildFallbackDirectory(),
+        fetchedAt: Date.now(),
+        source: 'participantsFallback'
+      }
+    }
+
+    const cached = storedMap[repoKey]
+    const TTL_MS = 15 * 60 * 1000
+    if (!forceRefresh && cached && cached.users.length > 0 && Date.now() - cached.fetchedAt < TTL_MS) {
+      return {
+        repo: cleanRepo,
+        users: cached.users,
+        fetchedAt: cached.fetchedAt,
+        source: 'assignableUsers'
+      }
+    }
+
+    try {
+      const fetched = await gh.fetchRepoAssignableUsers(cleanRepo)
+      if (fetched.users.length > 0) {
+        rememberAvatarUrls(fetched.avatarUrls)
+        void warmAvatarCache(fetched.avatarUrls)
+        const now = Date.now()
+        await withStorageLock(async () => {
+          const latest = await readStoredJson<StoredMembersMap>(STORAGE_KEYS.REPO_MEMBERS, {})
+          latest[repoKey] = { users: fetched.users, fetchedAt: now }
+          await orca.storage.set(STORAGE_KEYS.REPO_MEMBERS, latest)
+        })
+        return {
+          repo: cleanRepo,
+          users: fetched.users,
+          fetchedAt: now,
+          source: 'assignableUsers'
+        }
+      }
+    } catch {
+      if (cached && cached.users.length > 0) {
+        return {
+          repo: cleanRepo,
+          users: cached.users,
+          fetchedAt: cached.fetchedAt,
+          source: 'assignableUsers'
+        }
+      }
+    }
+
+    return {
+      repo: cleanRepo,
+      users: buildFallbackDirectory(),
+      fetchedAt: Date.now(),
+      source: 'participantsFallback'
+    }
   })
 
   orca.panels.handle('pr.getDetail', async ({ prKey, forceRefresh, markViewed }) => {
@@ -930,9 +1055,230 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { appliedReviewers, snapshot, detail: freshDetail }
   })
 
-  orca.panels.handle('pr.submitReview', async ({ prKey, event, body }) => {
-    const formattedBody = body.trim() ? formatJapanesePrComment(body) : ''
-    await gh.submitReview(prKey, event, formattedBody)
+  orca.panels.handle('pr.updateReviewRequests', async ({ prKey, add, remove }) => {
+    const [viewerLogin, storedPrs] = await Promise.all([
+      readStoredJson<string>(STORAGE_KEYS.VIEWER, ''),
+      readStoredJson<PrSummaryCard[]>(STORAGE_KEYS.PRS, [])
+    ])
+    const targetPr = detailCache.get(prKey)?.summary ?? storedPrs.find((p) => p.key === prKey)
+    const excludeAdd = [targetPr?.authorLogin ?? ''].filter(Boolean)
+    // 自分が作成者の場合は自分自身へのレビュー依頼も除外する
+    if (
+      viewerLogin &&
+      targetPr?.authorLogin &&
+      viewerLogin.toLowerCase() === targetPr.authorLogin.toLowerCase()
+    ) {
+      excludeAdd.push(viewerLogin)
+    }
+
+    const { added, removed } = await gh.updateReviewRequests(prKey, add, remove, excludeAdd)
+    detailCache.delete(prKey)
+    const snapshot = await syncFromGitHub({ forceFresh: true })
+    let freshDetail: PrDetailData | null = null
+    try {
+      const full = await fetchDetailDeduped(prKey, true)
+      freshDetail = boundDetailPatchesForIpc(full, DETAIL_PATCH_BUDGET_BYTES)
+    } catch {
+      freshDetail = null
+    }
+    return { added, removed, snapshot, detail: freshDetail }
+  })
+
+  orca.panels.handle('stack.getAll', async () => {
+    const stored = await readStoredJson<PersistedStacksStore>(STORAGE_KEYS.PENDING_STACKS, {
+      stacksByPr: {},
+      reviewDraftsByPr: {}
+    })
+    return {
+      stacksByPr: stored.stacksByPr && typeof stored.stacksByPr === 'object' ? stored.stacksByPr : {},
+      reviewDraftsByPr:
+        stored.reviewDraftsByPr && typeof stored.reviewDraftsByPr === 'object'
+          ? stored.reviewDraftsByPr
+          : {}
+    }
+  })
+
+  orca.panels.handle('stack.setForPr', async ({ prKey, items, reviewDraft }) => {
+    let nextItems: PendingReviewCommentItem[] = []
+    let nextDraft = ''
+    await withStorageLock(async () => {
+      const current = await readStoredJson<PersistedStacksStore>(STORAGE_KEYS.PENDING_STACKS, {
+        stacksByPr: {},
+        reviewDraftsByPr: {}
+      })
+      const stacksByPr = { ...(current.stacksByPr ?? {}) }
+      const reviewDraftsByPr = { ...(current.reviewDraftsByPr ?? {}) }
+
+      if (items !== undefined) {
+        if (items.length > 0) stacksByPr[prKey] = items
+        else delete stacksByPr[prKey]
+      }
+      if (reviewDraft !== undefined) {
+        if (reviewDraft) reviewDraftsByPr[prKey] = reviewDraft
+        else delete reviewDraftsByPr[prKey]
+      }
+
+      nextItems = stacksByPr[prKey] ?? []
+      nextDraft = reviewDraftsByPr[prKey] ?? ''
+      await orca.storage.set(STORAGE_KEYS.PENDING_STACKS, { stacksByPr, reviewDraftsByPr })
+    })
+
+    orca.panels.post('stack.updated', {
+      prKey,
+      items: nextItems,
+      reviewDraft: nextDraft
+    })
+    return { ok: true }
+  })
+
+  orca.panels.handle(
+    'pr.submitReview',
+    async ({
+      prKey,
+      clientRequestId,
+      event,
+      body,
+      expectedHeadOid,
+      inlineComments,
+      generalStackBodies
+    }) => {
+      const now = Date.now()
+      for (const [reqId, ts] of committedSubmitIds.entries()) {
+        if (now - ts > 15 * 60 * 1000) committedSubmitIds.delete(reqId)
+      }
+
+      const reqDedupeKey = clientRequestId ? `${prKey}::${clientRequestId}` : ''
+      if (reqDedupeKey && committedSubmitIds.has(reqDedupeKey)) {
+        let detail: PrDetailData | null = null
+        let snapshot: DashboardSnapshot | null = null
+        try {
+          const [freshDet, freshSnap] = await Promise.all([
+            fetchDetailDeduped(prKey, true),
+            syncFromGitHub({ forceFresh: true })
+          ])
+          detail = boundDetailPatchesForIpc(freshDet, DETAIL_PATCH_BUDGET_BYTES)
+          snapshot = freshSnap
+        } catch {
+          // 既に mutation 自体は成功済み
+        }
+        return { submitted: true, detail, snapshot }
+      }
+
+      // インライン指摘を含む場合は最新の headRefOid と差分に対して行位置を検証する
+      const hasInlineInput = Boolean(inlineComments && inlineComments.length > 0)
+      const currentDetail = await fetchDetailDeduped(prKey, hasInlineInput)
+      const actualHeadOid = currentDetail.summary.headRefOid
+
+      const validInlineThreads: {
+        path: string
+        line: number
+        side: 'LEFT' | 'RIGHT'
+        body: string
+      }[] = []
+      const fallbackBodySections: string[] = []
+
+      for (const extra of generalStackBodies ?? []) {
+        if (extra.trim()) {
+          fallbackBodySections.push(formatJapanesePrComment(extra))
+        }
+      }
+
+      // コミットが前進している場合、対象行のコード内容が変化していれば誤行投稿を防ぐため中断して最新差分を返す
+      const headChangedFromExpected = Boolean(
+        expectedHeadOid && actualHeadOid && expectedHeadOid !== actualHeadOid
+      )
+
+      for (const item of inlineComments ?? []) {
+        const formatted = formatJapanesePrComment(item.body)
+        if (!formatted) continue
+        const fileObj = currentDetail.files.find((f) => f.filename === item.path)
+        const itemHeadMismatch =
+          headChangedFromExpected ||
+          Boolean(item.headOid && actualHeadOid && item.headOid !== actualHeadOid)
+
+        let matchedDiffRow: ReturnType<typeof parseUnifiedPatchLines>[number] | undefined
+        if (fileObj && fileObj.patchChunks.length > 0 && item.line > 0) {
+          const parsedRows = parseUnifiedPatchLines(fileObj.patchChunks.join('\n'))
+          matchedDiffRow = parsedRows.find((r) =>
+            item.side === 'LEFT' ? r.oldLine === item.line : r.newLine === item.line
+          )
+        }
+
+        if (itemHeadMismatch) {
+          const normPreview = (item.codePreview || '').trim().replace(/\s+/g, ' ')
+          const normActual = (matchedDiffRow?.content || '').trim().replace(/\s+/g, ' ')
+          const stillSameLineCode = Boolean(
+            matchedDiffRow && normPreview && normActual && normActual.includes(normPreview)
+          )
+          if (!stillSameLineCode) {
+            const snapshot = await buildSnapshot().catch(() => null)
+            return {
+              submitted: false,
+              headMoved: {
+                currentHeadOid: actualHeadOid,
+                reason: `新しいコミット (${actualHeadOid.slice(0, 7)}) がプッシュされ ${item.path}:L${item.line} の行内容が移動・変更されたため、誤行への投稿を防止しました。最新の差分で行位置を確認して再送信してください。`
+              },
+              detail: boundDetailPatchesForIpc(currentDetail, DETAIL_PATCH_BUDGET_BYTES),
+              snapshot
+            }
+          }
+        }
+
+        if (matchedDiffRow) {
+          validInlineThreads.push({
+            path: item.path,
+            line: item.line,
+            side: item.side,
+            body: formatted
+          })
+        } else {
+          const locHeader = item.path
+            ? `**\`${item.path}${item.line > 0 ? `:L${item.line}` : ''}\`**`
+            : '**確認事項**'
+          fallbackBodySections.push(`${locHeader}\n\n${formatted}`)
+        }
+      }
+
+      const mainBody = body.trim() ? formatJapanesePrComment(body) : ''
+      const combinedBody = [mainBody, ...fallbackBodySections].filter(Boolean).join('\n\n---\n\n')
+
+      // 検証した currentDetail と同一の actualHeadOid にピン留めして送信する
+      await gh.submitReview(prKey, event, combinedBody, {
+        pullRequestGraphqlId: currentDetail.summary.graphqlId,
+        commitOid: actualHeadOid,
+        inlineThreads: validInlineThreads
+      })
+
+      if (reqDedupeKey) {
+        committedSubmitIds.set(reqDedupeKey, Date.now())
+      }
+
+      detailCache.delete(prKey)
+      let detail: PrDetailData | null = null
+      let snapshot: DashboardSnapshot | null = null
+      let refreshWarning: string | undefined
+      try {
+        const [freshDetail, freshSnapshot] = await Promise.all([
+          fetchDetailDeduped(prKey, true),
+          syncFromGitHub({ forceFresh: true })
+        ])
+        detail = boundDetailPatchesForIpc(freshDetail, DETAIL_PATCH_BUDGET_BYTES)
+        snapshot = freshSnapshot
+      } catch (err) {
+        refreshWarning = safeShortText(err instanceof Error ? err.message : String(err), 200)
+      }
+
+      return {
+        submitted: true,
+        ...(refreshWarning ? { refreshWarning } : {}),
+        detail,
+        snapshot
+      }
+    }
+  )
+
+  orca.panels.handle('pr.setThreadResolved', async ({ prKey, threadId, resolved }) => {
+    await gh.setThreadResolved(threadId, resolved)
     detailCache.delete(prKey)
     const [detail, snapshot] = await Promise.all([
       fetchDetailDeduped(prKey, true),

@@ -3,6 +3,7 @@ import type {
   AiOverallVerdictKind,
   CiRollupState,
   PrDetailData,
+  PrReviewThread,
   PrSummaryCard,
   RepoReviewerPreset,
   ReviewDecision,
@@ -392,6 +393,8 @@ export type PrTimelineItem = {
   latestReplyIso?: string | null
   // 発言者絞り込みで、起票者ではなく返信だけが一致したスレッド。返信を開かないと一致箇所が見えないため view 側で自動展開する
   matchedByReplyOnly?: boolean
+  // 自分の PR に自分が書いた、他の人の返信がない未解決スレッド。レビュアー向けの解説なので未解決として扱わない
+  isSelfExplanatoryNote?: boolean
   viewerCanReply?: boolean
   viewerCanResolve?: boolean
   viewerCanUnresolve?: boolean
@@ -404,9 +407,31 @@ export type PrActivityTimelineModel = {
   // 解決済みスレッドを隠した既定表示での件数。タブの件数表示が隠れたスレッドで膨らまないようにするための値
   visibleDefaultCount: number
   resolvedThreadCount: number
+  // 自分の解説スレッド（isSelfExplanatoryNote）を除いた未解決スレッドの件数
   unresolvedThreadCount: number
+  // GitHub 上は未解決だが、自分の解説として既定で隠すスレッドの件数。resolvedThreadCount とは重ならない
+  selfExplanatoryThreadCount: number
   items: PrTimelineItem[]
   activeAuthorFilter: string | null
+}
+
+/**
+ * 自分の PR に自分が起票し、他の人から返信が付いていないスレッドかを判定する。
+ *
+ * PR の作成者が自分の PR に書くインラインコメントは、レビュアーに向けた解説であることが多い。
+ * 作成者本人が読み返す必要はないため、未解決の指摘とは分けて扱う。
+ * 他の人から返信が付いたスレッドは会話になっているので対象にしない。
+ */
+export function isAuthorSelfExplanatoryThread(
+  thread: PrReviewThread,
+  detail: PrDetailData
+): boolean {
+  if (detail.summary.roles.isAuthor !== true) return false
+  const prAuthorLower = (detail.summary.authorLogin || '').trim().toLowerCase()
+  if (!prAuthorLower) return false
+  const root = thread.comments[0]
+  if (!root || root.authorLogin.toLowerCase() !== prAuthorLower) return false
+  return !thread.comments.slice(1).some((c) => c.authorLogin.toLowerCase() !== prAuthorLower)
 }
 
 function toTimestampMs(iso: string): number {
@@ -419,7 +444,7 @@ function toTimestampMs(iso: string): number {
  * 発言者別の集計と時系列タイムラインを構築する。
  *
  * インラインスレッドは返信の数だけカードが並ぶと会話の流れを追えないため、1 スレッドを 1 アイテムにまとめる。
- * 解決済みスレッドは既定で items から外す（includeResolved: true で含める）。
+ * 解決済みスレッドと自分の解説スレッドは既定で items から外す（includeResolved: true で含める）。
  */
 export function buildPrActivityTimeline(
   detail: PrDetailData,
@@ -478,12 +503,18 @@ export function buildPrActivityTimeline(
   // Bot の除外は、スレッドに属さないレビューと全体コメント（CI のステータス通知など）だけに適用する。
   let resolvedThreadCount = 0
   let unresolvedThreadCount = 0
+  let selfExplanatoryThreadCount = 0
   for (const thread of detail.reviewThreads) {
     const root = thread.comments[0]
     if (!root) continue
 
+    // 解決済みのスレッドは「解決済み」として数えるため、解説扱いにするのは未解決のものだけにする
+    const isSelfExplanatoryNote =
+      !thread.isResolved && isAuthorSelfExplanatoryThread(thread, detail)
     if (thread.isResolved) {
       resolvedThreadCount += 1
+    } else if (isSelfExplanatoryNote) {
+      selfExplanatoryThreadCount += 1
     } else {
       unresolvedThreadCount += 1
     }
@@ -516,7 +547,7 @@ export function buildPrActivityTimeline(
       // 返信が付くたびにカードの位置が動くと追いにくいため、並び順は起票時刻で固定する
       timestampIso: root.createdAt,
       timestampMs: rootComment.timestampMs,
-      tone: thread.isResolved ? 'neutral' : 'warning',
+      tone: thread.isResolved || isSelfExplanatoryNote ? 'neutral' : 'warning',
       actionLabel: 'コードにコメント',
       body: root.body,
       url: root.url,
@@ -533,6 +564,7 @@ export function buildPrActivityTimeline(
       commentCount: thread.comments.length,
       participantLogins,
       latestReplyIso: replies.length > 0 ? replies[replies.length - 1].createdAt : null,
+      isSelfExplanatoryNote,
       viewerCanReply: thread.viewerCanReply,
       viewerCanResolve: thread.viewerCanResolve,
       viewerCanUnresolve: thread.viewerCanUnresolve
@@ -559,7 +591,7 @@ export function buildPrActivityTimeline(
 
   const visibleThreadItems = includeResolved
     ? threadItems
-    : threadItems.filter((item) => !item.isResolved)
+    : threadItems.filter((item) => !item.isResolved && !item.isSelfExplanatoryNote)
   const scopedItems: PrTimelineItem[] = [...nonThreadItems, ...visibleThreadItems]
 
   const sortOrder = options?.sortOrder ?? 'asc'
@@ -588,7 +620,8 @@ export function buildPrActivityTimeline(
       countParticipant(item.authorLogin, null)
       continue
     }
-    const unresolvedId = item.isResolved ? null : item.threadId || null
+    const unresolvedId =
+      item.isResolved || item.isSelfExplanatoryNote ? null : item.threadId || null
     if (item.rootComment) countParticipant(item.rootComment.authorLogin, unresolvedId)
     for (const reply of item.replies ?? []) {
       countParticipant(reply.authorLogin, unresolvedId)
@@ -648,6 +681,7 @@ export function buildPrActivityTimeline(
     visibleDefaultCount: nonThreadItems.length + unresolvedThreadCount,
     resolvedThreadCount,
     unresolvedThreadCount,
+    selfExplanatoryThreadCount,
     items,
     activeAuthorFilter: validFilter
   }

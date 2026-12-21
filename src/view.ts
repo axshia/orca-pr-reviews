@@ -27,6 +27,8 @@ import {
   countHiddenInboxPrs,
   filterInboxPrs,
   filterMyPrs,
+  isAuthorSelfExplanatoryThread,
+  isAutomatedBotLogin,
   isAutomatedBotReviewer,
   matchingPresetsForRepo,
   reviewDecisionBadgeInfo,
@@ -2657,8 +2659,27 @@ function renderInlineThreadHtml(
   const resolveChecked = Boolean(state.threadResolveFlags[thread.id])
   const resolveKey = `resolve-thread:${thread.id}`
   const replyKey = `reply-thread:${thread.id}`
-  const isCollapsedResolved =
-    thread.isResolved && !state.expandedOverviewKeys.has(`thread:${thread.id}`)
+  const isOverviewExpanded = state.expandedOverviewKeys.has(`thread:${thread.id}`)
+  const isCollapsedResolved = thread.isResolved && !isOverviewExpanded
+  // 自分の PR に自分が書いた解説は読み返す必要がないため、解決済みと同じく 1 行に畳んでおく
+  const isSelfNote =
+    !thread.isResolved && state.detail !== null && isAuthorSelfExplanatoryThread(thread, state.detail)
+
+  if (isSelfNote && !isOverviewExpanded) {
+    const firstAuthor = thread.comments[0]?.authorLogin || 'author'
+    return `
+      <div class="d-inter">
+        <div class="pr-card-top">
+          <span class="pr-repo-num">📝 自分の解説コメント (@${esc(firstAuthor)}${
+            thread.comments.length > 1 ? ` · ${thread.comments.length}件` : ''
+          })</span>
+          <div class="badges-row">
+            <button type="button" class="btn xs ghost" data-action="toggle-ov-expand" data-ov-key="thread:${esc(thread.id)}">開く</button>
+          </div>
+        </div>
+      </div>
+    `
+  }
 
   if (isCollapsedResolved) {
     const firstAuthor = thread.comments[0]?.authorLogin || 'reviewer'
@@ -2713,8 +2734,13 @@ function renderInlineThreadHtml(
   return `
     <div class="d-inter thread-box">
       <div class="pr-card-top">
-        <span class="pill ${thread.isResolved ? 'success' : 'warning'}">${thread.isResolved ? 'Resolved' : '未解決スレッド'}${thread.isOutdated ? ' (旧コード行)' : ''}</span>
+        <span class="pill ${thread.isResolved ? 'success' : isSelfNote ? 'neutral' : 'warning'}">${thread.isResolved ? 'Resolved' : isSelfNote ? '解説メモ（自分）' : '未解決スレッド'}${thread.isOutdated ? ' (旧コード行)' : ''}</span>
         <div class="badges-row">
+          ${
+            isSelfNote
+              ? `<button type="button" class="btn xs ghost" data-action="toggle-ov-expand" data-ov-key="thread:${esc(thread.id)}">閉じる</button>`
+              : ''
+          }
           ${
             thread.isResolved
               ? thread.viewerCanUnresolve !== false
@@ -2789,8 +2815,18 @@ function renderCenterDiffColumnHtml(
   const allThreadsByFile = new Map<string, PrReviewThread[]>()
   const orphanThreads: PrReviewThread[] = []
 
+  // 自分の解説スレッドは GitHub 上では未解決でも、対応が要る指摘ではないので「未解決のみ」から外す
+  const selfNoteThreadIds = new Set<string>()
   for (const t of detail.reviewThreads) {
-    if (state.unresolvedOnly && t.isResolved) continue
+    if (!t.isResolved && isAuthorSelfExplanatoryThread(t, detail)) selfNoteThreadIds.add(t.id)
+  }
+  const actionableUnresolvedCount = Math.max(
+    0,
+    detail.summary.unresolvedThreadCount - selfNoteThreadIds.size
+  )
+
+  for (const t of detail.reviewThreads) {
+    if (state.unresolvedOnly && (t.isResolved || selfNoteThreadIds.has(t.id))) continue
     if (!t.path || !knownFileSet.has(t.path)) {
       orphanThreads.push(t)
       continue
@@ -2839,7 +2875,9 @@ function renderCenterDiffColumnHtml(
       const fileThreads = allThreadsByFile.get(file.filename) ?? []
       let bodyHtml = ''
       if (isCollapsed) {
-        const unresolvedHere = fileThreads.filter((t) => !t.isResolved)
+        const unresolvedHere = fileThreads.filter(
+          (t) => !t.isResolved && !selfNoteThreadIds.has(t.id)
+        )
         if (unresolvedHere.length > 0) {
           bodyHtml = `<div class="d-table">${unresolvedHere.map((t) => renderInlineThreadHtml(t, evalMap, lang)).join('')}</div>`
         }
@@ -3062,7 +3100,7 @@ function renderCenterDiffColumnHtml(
             ☰ ファイル (${detail.files.length}) ${state.treeOpen ? '▴' : '▾'}
           </button>
           <button type="button" class="filter-toggle ${state.unresolvedOnly ? 'active' : ''}" data-action="toggle-unresolved">
-            ${state.unresolvedOnly ? '✓ 未解決スレッドのみ' : '未解決のみ'} (${detail.summary.unresolvedThreadCount})
+            ${state.unresolvedOnly ? '✓ 未解決スレッドのみ' : '未解決のみ'} (${actionableUnresolvedCount})
           </button>
         </div>
         <div class="center-toolbar-right">
@@ -3130,18 +3168,46 @@ function renderRightSummaryTabHtml(
   const renderedPrBody = renderSafeMarkdownHtml(detail.body, dominantLang)
 
   if (!analysis) {
+    const runAiKey = `run-ai:${prKey}`
+    const activeJob =
+      state.job && state.job.prKey === prKey
+        ? state.job
+        : state.snapshot?.activeJobs.find((j) => j.prKey === prKey) ?? null
+    const isJobActive = Boolean(
+      activeJob && activeJob.stage !== 'completed' && activeJob.stage !== 'failed'
+    )
+    const isAiRunning =
+      isJobActive ||
+      detail.summary.aiStatus === 'running' ||
+      detail.summary.aiStatus === 'queued' ||
+      isActionPending(runAiKey)
+    // 未実行の案内のすぐ下に実行ボタンを置く。ヘッダーのボタンを探させると、どこから始めるのかが伝わらない
+    const aiCtaHtml = isAiRunning
+      ? `<div class="ai-cta running" role="status">
+          <div class="ai-cta-text">
+            <strong class="ai-cta-title">${spinnerLabelHtml(
+              `AI レビュー実行中: ${(isJobActive && activeJob?.stageLabel) || '差分と仕様を解析しています...'}`
+            )}</strong>
+            <div class="ai-cta-desc">完了すると、この欄に要約と 5 観点チェックの結果が表示されます。</div>
+          </div>
+          <button type="button" class="btn primary ai-cta-btn" disabled aria-busy="true">AI 解析中...</button>
+        </div>`
+      : `<div class="ai-cta">
+          <div class="ai-cta-text">
+            <strong class="ai-cta-title">AI 自動チェック未実行</strong>
+            <div class="ai-cta-desc">2分で読める要約・5観点チェック・見るべき指摘（返信案つき）・コード上のインライン解説を生成します。</div>
+          </div>
+          <button type="button" class="btn primary ai-cta-btn" data-action="run-ai" data-pr="${esc(prKey)}" data-refresh-notion="1"${actionBusyAttrs(runAiKey)}>${actionLabelHtml(runAiKey, '✦ AI レビューを実行')}</button>
+        </div>`
     return `
       <div class="rbox">
         <div class="rbox-eyebrow"><span>この PR で何をやったのか</span></div>
         <h3 class="what-lead">${esc(detail.summary.title)}</h3>
-        <div class="callout-box accent">
-          <strong>AI 自動チェック未実行</strong>
-          <div>上の「AI チェック実行」を押すと、2分で読める要約・5観点チェック・見るべき指摘（返信文自動生成つき）・コード上のインライン解説を生成します。</div>
-        </div>
+        ${aiCtaHtml}
       </div>
       <div class="rbox">
         <div class="rbox-eyebrow"><span>PR 本文 (Description)</span></div>
-        ${renderedPrBody ? `<div class="md-prose">${renderedPrBody}</div>` : '<div class="pr-repo-num">(本文なし)</div>'}
+        ${renderedPrBody ? `<div class="md-prose pr-body-prose">${renderedPrBody}</div>` : '<div class="pr-repo-num">(本文なし)</div>'}
       </div>
     `
   }
@@ -3490,7 +3556,7 @@ function renderRightSummaryTabHtml(
       ${
         isPrBodyOpen
           ? `<div class="ov-disclosure-body">
-              ${renderedPrBody ? `<div class="md-prose">${renderedPrBody}</div>` : '<div class="pr-repo-num">(本文なし)</div>'}
+              ${renderedPrBody ? `<div class="md-prose pr-body-prose">${renderedPrBody}</div>` : '<div class="pr-repo-num">(本文なし)</div>'}
             </div>`
           : ''
       }
@@ -3556,11 +3622,42 @@ function renderTimelineThreadComposerHtml(item: PrTimelineItem): string {
   `
 }
 
+/** 発言者の立場（PR 作成者・Bot）を示すピル。誰の発言かを本文を読む前に見分けられるようにする。 */
+function renderTimelineRolePillHtml(login: string, prAuthorLogin: string): string {
+  if (prAuthorLogin && login.toLowerCase() === prAuthorLogin.toLowerCase()) {
+    return `<span class="pill accent">PR作成者</span>`
+  }
+  if (isAutomatedBotLogin(login)) return `<span class="pill neutral">Bot</span>`
+  return ''
+}
+
+/** カードのヘッダーに置く発言者ボタン。押すとその発言者で絞り込む。 */
+function renderTimelineAuthorButtonHtml(login: string): string {
+  return `
+    <button
+      type="button"
+      class="tl-author-btn"
+      data-action="filter-timeline-author"
+      data-author="${esc(login)}"
+      title="@${esc(login)} で絞り込む"
+    >
+      ${renderAvatarImg(login, 'tl')}
+      <strong class="tl-author">${esc(login)}</strong>
+    </button>
+  `
+}
+
+/**
+ * タイムラインのスレッドカード。
+ * ヘッダー（誰が・いつ・どの行に・状態）、起票コメントの本文、返信の 3 つの帯に分け、
+ * 起票コメントと返信の境目、返信どうしの境目を背景色と罫線で見分けられるようにする。
+ */
 function renderTimelineThreadItemHtml(
   item: PrTimelineItem,
   evalMap: Map<string, AiCommentEvaluation>,
   dominantLang: SyntaxLanguage,
-  activeAuthorFilter: string | null
+  activeAuthorFilter: string | null,
+  prAuthorLogin: string
 ): string {
   const threadId = item.threadId || ''
   const root = item.rootComment
@@ -3586,24 +3683,41 @@ function renderTimelineThreadItemHtml(
       : ''
 
   const jumpButtonHtml = item.path
-    ? `<div>
-        <button
-          type="button"
-          class="tl-loc-btn"
-          data-action="reveal-diff-line"
-          data-file="${esc(item.path)}"
-          data-side="${item.side ?? 'RIGHT'}"
-          data-line="${item.line ?? ''}"
-          title="${esc(item.path)} の該当コード行を上段のコード差分で開く"
-        >
-          ${renderFileTypeIconSvg(item.path)}
-          <span class="tl-loc-path">${esc(locLabel)}</span>
-          <span class="tl-loc-jump">· コードへジャンプ →</span>
-        </button>
-      </div>`
+    ? `<button
+        type="button"
+        class="tl-loc-btn"
+        data-action="reveal-diff-line"
+        data-file="${esc(item.path)}"
+        data-side="${item.side ?? 'RIGHT'}"
+        data-line="${item.line ?? ''}"
+        title="${esc(item.path)} の該当コード行を上段のコード差分で開く"
+      >
+        ${renderFileTypeIconSvg(item.path)}
+        <span class="tl-loc-path">${esc(locLabel)}</span>
+        <span class="tl-loc-jump">· コードへ →</span>
+      </button>`
     : ''
 
-  let repliesSectionHtml = ''
+  const statusPillHtml = item.isSelfExplanatoryNote
+    ? `<span class="pill neutral">解説メモ（自分）${item.isOutdated ? ' (旧行)' : ''}</span>`
+    : `<span class="pill ${item.isResolved ? 'success' : 'warning'}">${
+        item.isResolved ? '✓ 解決済み' : '未解決'
+      }${item.isOutdated ? ' (旧行)' : ''}</span>`
+
+  const rootCalloutHtml = renderAiValidityCalloutHtml(evalMap.get(root.id), itemLang, { threadId })
+  const rootBodyHtml =
+    root.body.trim() || rootCalloutHtml.trim()
+      ? `<div class="tl-root-body">
+          ${
+            root.body.trim()
+              ? `<div class="md-prose">${renderSafeMarkdownHtml(root.body, itemLang)}</div>`
+              : ''
+          }
+          ${rootCalloutHtml}
+        </div>`
+      : ''
+
+  let repliesZoneHtml = ''
   if (replies.length > 0) {
     const replyAuthors: string[] = []
     for (const reply of replies) {
@@ -3636,83 +3750,78 @@ function renderTimelineThreadItemHtml(
     `
 
     const repliesHtml = isExpanded
-      ? `<div class="tl-thread-replies">
-          ${replies
-            .map((reply) => {
-              const isMatch = Boolean(filterLower) && reply.authorLogin.toLowerCase() === filterLower
-              return `
-                <div class="tl-reply ${isMatch ? 'is-match' : ''}">
-                  <div class="tl-reply-head">
-                    <span class="author-inline">${renderAvatarImg(reply.authorLogin, 'md')}<strong>${esc(reply.authorLogin)}</strong></span>
-                    <span class="pr-repo-num">${esc(formatRelativeTime(reply.createdAt))}</span>
-                  </div>
-                  ${
-                    reply.body.trim()
-                      ? `<div class="md-prose">${renderSafeMarkdownHtml(reply.body, itemLang)}</div>`
-                      : ''
-                  }
-                  ${renderAiValidityCalloutHtml(evalMap.get(reply.id), itemLang, { threadId })}
-                </div>
-              `
+      ? replies
+          .map((reply) => {
+            const isMatch = Boolean(filterLower) && reply.authorLogin.toLowerCase() === filterLower
+            const replyCalloutHtml = renderAiValidityCalloutHtml(evalMap.get(reply.id), itemLang, {
+              threadId
             })
-            .join('')}
-        </div>`
+            return `
+              <div class="tl-reply ${isMatch ? 'is-match' : ''}">
+                <div class="tl-reply-head">
+                  ${renderAvatarImg(reply.authorLogin, 'tl-sm')}
+                  <strong class="tl-reply-author">${esc(reply.authorLogin)}</strong>
+                  ${renderTimelineRolePillHtml(reply.authorLogin, prAuthorLogin)}
+                  <span class="tl-time">${esc(formatRelativeTime(reply.createdAt))}</span>
+                </div>
+                ${
+                  reply.body.trim() || replyCalloutHtml.trim()
+                    ? `<div class="tl-reply-body">
+                        ${
+                          reply.body.trim()
+                            ? `<div class="md-prose">${renderSafeMarkdownHtml(reply.body, itemLang)}</div>`
+                            : ''
+                        }
+                        ${replyCalloutHtml}
+                      </div>`
+                    : ''
+                }
+              </div>
+            `
+          })
+          .join('')
       : ''
 
-    repliesSectionHtml = `
-      ${expandBarHtml}
-      ${repliesHtml}
-      ${isComposerOpen ? renderTimelineThreadComposerHtml(item) : ''}
+    repliesZoneHtml = `
+      <div class="tl-replies-zone">
+        ${expandBarHtml}
+        ${repliesHtml}
+        ${isComposerOpen ? renderTimelineThreadComposerHtml(item) : ''}
+      </div>
     `
   } else if (item.viewerCanReply !== false) {
-    repliesSectionHtml = `
-      <div>
-        <button type="button" class="btn xs ghost" data-action="toggle-tl-thread-reply" data-thread="${esc(threadId)}">${isComposerOpen ? '返信欄を閉じる' : '↩ 返信する'}</button>
+    repliesZoneHtml = `
+      <div class="tl-replies-zone">
+        <div class="tl-thread-footer">
+          <button type="button" class="btn xs ghost" data-action="toggle-tl-thread-reply" data-thread="${esc(threadId)}">${isComposerOpen ? '返信欄を閉じる' : '↩ 返信する'}</button>
+        </div>
+        ${isComposerOpen ? renderTimelineThreadComposerHtml(item) : ''}
       </div>
-      ${isComposerOpen ? renderTimelineThreadComposerHtml(item) : ''}
     `
   }
 
   return `
-    <article class="tl-item tl-thread" data-tl-thread="${esc(threadId)}">
-      <button
-        type="button"
-        class="tl-node ${item.tone}"
-        data-action="filter-timeline-author"
-        data-author="${esc(root.authorLogin)}"
-        title="@${esc(root.authorLogin)} で絞り込む"
-      >
-        ${renderAvatarImg(root.authorLogin)}
-      </button>
-      <div class="tl-card ${item.tone}">
-        <div class="tl-card-head">
-          <div class="badges-row">
-            <strong class="tl-author">${esc(root.authorLogin)}</strong>
-            <span class="pr-repo-num">${esc(formatRelativeTime(root.createdAt))}</span>
-            <span class="pill ${item.isResolved ? 'success' : 'warning'}">${
-              item.isResolved ? '✓ 解決済み' : '未解決'
-            }${item.isOutdated ? ' (旧行)' : ''}</span>
-            ${
-              item.matchedByReplyOnly && activeAuthorFilter
-                ? `<span class="pill accent">@${esc(activeAuthorFilter)} が返信</span>`
-                : ''
-            }
-          </div>
-          <div class="badges-row tl-thread-actions">${resolveButtonHtml}</div>
+    <article class="tl-card tl-thread ${item.tone}" data-tl-thread="${esc(threadId)}">
+      <div class="tl-card-head">
+        <div class="tl-head-main">
+          ${renderTimelineAuthorButtonHtml(root.authorLogin)}
+          ${renderTimelineRolePillHtml(root.authorLogin, prAuthorLogin)}
+          <span class="tl-time">${esc(formatRelativeTime(root.createdAt))}</span>
+          ${statusPillHtml}
+          ${
+            item.matchedByReplyOnly && activeAuthorFilter
+              ? `<span class="pill accent">@${esc(activeAuthorFilter)} が返信</span>`
+              : ''
+          }
         </div>
-
-        ${jumpButtonHtml}
-
         ${
-          root.body.trim()
-            ? `<div class="md-prose">${renderSafeMarkdownHtml(root.body, itemLang)}</div>`
+          jumpButtonHtml || resolveButtonHtml
+            ? `<div class="tl-head-actions">${jumpButtonHtml}${resolveButtonHtml}</div>`
             : ''
         }
-
-        ${renderAiValidityCalloutHtml(evalMap.get(root.id), itemLang, { threadId })}
-
-        ${repliesSectionHtml}
       </div>
+      ${rootBodyHtml}
+      ${repliesZoneHtml}
     </article>
   `
 }
@@ -3763,19 +3872,29 @@ function renderRightConversationTabHtml(
     })
     .join('')
 
+  // 自分の解説スレッドは解決済みと同じトグルで出し入れする。件数は両方を足した「既定で隠しているスレッド」の数にする
+  const hasSelfNotes = timeline.selfExplanatoryThreadCount > 0
+  const hiddenByDefaultCount = timeline.resolvedThreadCount + timeline.selfExplanatoryThreadCount
+  const resolvedToggleIdleLabel = hasSelfNotes
+    ? `解決済み・自分の解説を表示 (${hiddenByDefaultCount})`
+    : `解決済みを表示 (${timeline.resolvedThreadCount})`
+  const resolvedToggleActiveLabel = hasSelfNotes
+    ? `✓ 解決済み・自分の解説も表示中 (${hiddenByDefaultCount})`
+    : `✓ 解決済みも表示中 (${timeline.resolvedThreadCount})`
   const resolvedToggleHtml =
-    timeline.resolvedThreadCount > 0 || state.showResolvedInTimeline
+    hiddenByDefaultCount > 0 || state.showResolvedInTimeline
       ? `<button
           type="button"
           class="filter-toggle ${state.showResolvedInTimeline ? 'active' : ''}"
           data-action="toggle-timeline-resolved"
-          title="解決済み (Resolved) のスレッドを表示するか切り替え"
-        >${
-          state.showResolvedInTimeline
-            ? `✓ 解決済みも表示中 (${timeline.resolvedThreadCount})`
-            : `解決済みを表示 (${timeline.resolvedThreadCount})`
-        }</button>`
+          title="${
+            hasSelfNotes
+              ? '解決済み (Resolved) のスレッドと、自分の PR に自分が書いた解説コメントを表示するか切り替え'
+              : '解決済み (Resolved) のスレッドを表示するか切り替え'
+          }"
+        >${state.showResolvedInTimeline ? resolvedToggleActiveLabel : resolvedToggleIdleLabel}</button>`
       : ''
+  const prAuthorLogin = detail.summary.authorLogin || ''
 
   const filterBarHtml = `
     <section class="tl-filter-card">
@@ -3808,7 +3927,7 @@ function renderRightConversationTabHtml(
             </div>
           `
           : `<div class="pr-repo-num">${
-              timeline.resolvedThreadCount > 0 && !state.showResolvedInTimeline
+              hiddenByDefaultCount > 0 && !state.showResolvedInTimeline
                 ? '未解決のコメントやレビューはありません。'
                 : 'まだコメントやレビューはありません。'
             }</div>`
@@ -3827,7 +3946,13 @@ function renderRightConversationTabHtml(
   const feedItemsHtml = timeline.items
     .map((item) => {
       if (item.kind === 'thread') {
-        return renderTimelineThreadItemHtml(item, evalMap, dominantLang, timeline.activeAuthorFilter)
+        return renderTimelineThreadItemHtml(
+          item,
+          evalMap,
+          dominantLang,
+          timeline.activeAuthorFilter,
+          prAuthorLogin
+        )
       }
 
       const ev = item.commentId ? evalMap.get(item.commentId) : undefined
@@ -3842,43 +3967,48 @@ function renderRightConversationTabHtml(
             }</span>`
           : `<span class="pill neutral">全体</span>`
 
+      const calloutHtml = renderAiValidityCalloutHtml(ev, dominantLang, {})
       return `
-        <article class="tl-item">
-          <button
-            type="button"
-            class="tl-node ${item.tone}"
-            data-action="filter-timeline-author"
-            data-author="${esc(item.authorLogin)}"
-            title="@${esc(item.authorLogin)} で絞り込む"
-          >
-            ${renderAvatarImg(item.authorLogin)}
-          </button>
-          <div class="tl-card ${item.tone}">
-            <div class="tl-card-head">
-              <div class="badges-row">
-                <strong class="tl-author">${esc(item.authorLogin)}</strong>
-                <span class="pr-repo-num">${esc(item.actionLabel)}</span>
-                ${statusPill}
-              </div>
-              <span class="pr-repo-num">${esc(formatRelativeTime(item.timestampIso))}</span>
+        <article class="tl-card ${item.tone}">
+          <div class="tl-card-head">
+            <div class="tl-head-main">
+              ${renderTimelineAuthorButtonHtml(item.authorLogin)}
+              ${renderTimelineRolePillHtml(item.authorLogin, prAuthorLogin)}
+              <span class="tl-time">${esc(item.actionLabel)} · ${esc(formatRelativeTime(item.timestampIso))}</span>
+              ${statusPill}
             </div>
-            ${
-              item.body.trim()
-                ? `<div class="md-prose">${renderSafeMarkdownHtml(item.body, dominantLang)}</div>`
-                : ''
-            }
-            ${renderAiValidityCalloutHtml(ev, dominantLang, {})}
           </div>
+          ${
+            item.body.trim() || calloutHtml.trim()
+              ? `<div class="tl-root-body">
+                  ${
+                    item.body.trim()
+                      ? `<div class="md-prose">${renderSafeMarkdownHtml(item.body, dominantLang)}</div>`
+                      : ''
+                  }
+                  ${calloutHtml}
+                </div>`
+              : ''
+          }
         </article>
       `
     })
     .join('')
 
+  const hiddenSummaryParts: string[] = []
+  if (timeline.resolvedThreadCount > 0) {
+    hiddenSummaryParts.push(`解決済みのスレッド ${timeline.resolvedThreadCount}件`)
+  }
+  if (hasSelfNotes) {
+    hiddenSummaryParts.push(`自分の解説コメント ${timeline.selfExplanatoryThreadCount}件`)
+  }
   const emptyFeedHtml =
-    timeline.resolvedThreadCount > 0 && !state.showResolvedInTimeline
+    hiddenByDefaultCount > 0 && !state.showResolvedInTimeline
       ? `<div class="empty-box">
           <div>未解決のコメントやレビューはありません</div>
-          <div class="pr-repo-num">解決済みのスレッド ${timeline.resolvedThreadCount}件は「解決済みを表示」で確認できます。</div>
+          <div class="pr-repo-num">${hiddenSummaryParts.join('と')}は「${
+            hasSelfNotes ? '解決済み・自分の解説を表示' : '解決済みを表示'
+          }」で確認できます。</div>
         </div>`
       : `<div class="empty-box">表示対象のコメントやレビューはありません</div>`
 

@@ -248,6 +248,66 @@ function splitLineIntoBlockEvents(line: string): BlockEvent[] {
   return events
 }
 
+/**
+ * 見出しの深さ（1〜6）から出力するタグと class を決める。
+ * パネル側の見出し（h1）と衝突しないようタグは 1 段下げる。class は元の深さを保ち、# と ## の強弱を CSS で付けられるようにする。
+ * 4 段目より深い見出しは見た目を分けても読み分けられないため、h5.md-h4 にまとめる。
+ */
+function headingOutputFor(depth: number): { openHtml: string; closeHtml: string } {
+  const tagLevel = Math.min(5, depth + 1)
+  const classLevel = Math.min(4, depth)
+  return {
+    openHtml: `<h${tagLevel} class="md-h md-h${classLevel}">`,
+    closeHtml: `</h${tagLevel}>`
+  }
+}
+
+// GFM のパイプ表の区切り行（| --- | :---: | など）。2 列以上あるものだけを表として扱う
+const TABLE_SEPARATOR_RE = /^\s*\|?\s*:?-{2,}:?(?:\s*\|\s*:?-{2,}:?)+\s*\|?\s*$/
+// 列数とセル数の上限。短い行を見出しの列数まで空セルで埋めるため、上限がないと小さな入力から巨大な DOM を作れてしまう
+const MAX_TABLE_COLUMNS = 32
+const MAX_TABLE_CELLS = 4000
+
+/**
+ * パイプ表の 1 行をセルに分ける。
+ * `\|` はセルの区切りにせず文字の `|` に戻す。インラインコード（バッククォート）の中の `|` も区切りにしない。
+ */
+function splitTableRow(line: string): string[] {
+  const cells: string[] = []
+  let buf = ''
+  let i = 0
+  const text = line.trim()
+  while (i < text.length) {
+    const ch = text[i]
+    if (ch === '\\' && text[i + 1] === '|') {
+      buf += '|'
+      i += 2
+      continue
+    }
+    if (ch === '`') {
+      const close = text.indexOf('`', i + 1)
+      if (close > i + 1) {
+        buf += text.slice(i, close + 1).replace(/\\\|/g, '|')
+        i = close + 1
+        continue
+      }
+    }
+    if (ch === '|') {
+      cells.push(buf.trim())
+      buf = ''
+      i += 1
+      continue
+    }
+    buf += ch
+    i += 1
+  }
+  cells.push(buf.trim())
+  // 行頭と行末の | はセルの区切りではなく枠なので、その外側にできる空セルを捨てる
+  if (text.startsWith('|')) cells.shift()
+  if (cells.length > 0 && cells[cells.length - 1] === '' && /\|$/.test(text)) cells.pop()
+  return cells
+}
+
 type HtmlBlockFrame = {
   // 見出しは h1〜h6 のどの閉じタグでも閉じられるよう 'heading' にまとめる
   name: 'details' | 'summary' | 'ul' | 'ol' | 'li' | 'blockquote' | 'heading'
@@ -396,9 +456,9 @@ export function renderSafeMarkdownHtml(
     const headingMatch = line.match(/^(#{1,6})\s+(.+)$/)
     if (headingMatch) {
       breakBlocks()
-      const level = Math.min(4, headingMatch[1].length + 1)
+      const heading = headingOutputFor(headingMatch[1].length)
       html.push(
-        `<h${level} class="md-h md-h${level}">${formatInlineMarkdown(headingMatch[2], hintLang)}</h${level}>`
+        `${heading.openHtml}${formatInlineMarkdown(headingMatch[2], hintLang)}${heading.closeHtml}`
       )
       return
     }
@@ -498,9 +558,9 @@ export function renderSafeMarkdownHtml(
         if (!headingMatch) return
         // 見出しの入れ子は無効なので、開いたままの見出しは先に閉じる
         if (hasFrame('heading')) closeFrameByName('heading')
-        // Markdown の見出しと同じ対応（# → h2）に揃え、パネルの見出し階層を崩さない
-        const level = Math.min(4, Number(headingMatch[1]) + 1)
-        openFrame('heading', `<h${level} class="md-h md-h${level}">`, `</h${level}>`, true)
+        // Markdown の見出しと同じ対応（# → h2.md-h1）に揃え、パネルの見出し階層を崩さない
+        const heading = headingOutputFor(Number(headingMatch[1]))
+        openFrame('heading', heading.openHtml, heading.closeHtml, true)
       }
     }
   }
@@ -583,8 +643,63 @@ export function renderSafeMarkdownHtml(
     }
   }
 
-  for (const rawLine of lines) {
-    processRawLine(rawLine)
+  let tableCellBudget = MAX_TABLE_CELLS
+  const isFenceStart = (line: string): boolean => /^\s*(?:```|~~~)/.test(line)
+
+  /**
+   * start 行目から GFM のパイプ表を読めたら出力し、消費した行数を返す。表でなければ 0 を返す。
+   * 表かどうかは次の行（区切り行）を見ないと決まらないため、行単位の processRawLine より前に判定する。
+   */
+  const tryConsumeTable = (start: number): number => {
+    const headerLine = lines[start]
+    const separatorLine = lines[start + 1]
+    if (separatorLine === undefined || !headerLine.includes('|')) return 0
+    if (isFenceStart(headerLine) || !TABLE_SEPARATOR_RE.test(separatorLine)) return 0
+
+    const headerCells = splitTableRow(headerLine)
+    const columnCount = headerCells.length
+    // 見出しと区切り行の列数が合わないものは GFM でも表にならない
+    if (columnCount < 2 || columnCount > MAX_TABLE_COLUMNS) return 0
+    if (splitTableRow(separatorLine).length !== columnCount) return 0
+    if (tableCellBudget < columnCount) return 0
+    tableCellBudget -= columnCount
+
+    const rowsHtml: string[] = []
+    let next = start + 2
+    while (next < lines.length && tableCellBudget >= columnCount) {
+      const rowLine = lines[next]
+      if (!rowLine.trim() || !rowLine.includes('|') || isFenceStart(rowLine)) break
+      const cells = splitTableRow(rowLine)
+      let rowHtml = ''
+      for (let col = 0; col < columnCount; col++) {
+        rowHtml += `<td>${formatInlineMarkdown(cells[col] ?? '', hintLang)}</td>`
+      }
+      rowsHtml.push(`<tr>${rowHtml}</tr>`)
+      tableCellBudget -= columnCount
+      next += 1
+    }
+
+    breakBlocks()
+    markParentHasContent()
+    const headHtml = headerCells
+      .map((cell) => `<th>${formatInlineMarkdown(cell, hintLang)}</th>`)
+      .join('')
+    html.push(
+      `<div class="md-table-wrap"><table class="md-table"><thead><tr>${headHtml}</tr></thead><tbody>${rowsHtml.join('')}</tbody></table></div>`
+    )
+    return next - start
+  }
+
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+    // コードブロックと <pre> の中、<summary> や見出しのようにインラインしか置けない枠の中では表を作らない
+    if (preLines === null && fenceMarker === null && !topFrame()?.phrasing) {
+      const consumed = tryConsumeTable(lineIndex)
+      if (consumed > 0) {
+        lineIndex += consumed - 1
+        continue
+      }
+    }
+    processRawLine(lines[lineIndex])
   }
 
   if (fenceMarker && codeLines.length > 0) flushFence()

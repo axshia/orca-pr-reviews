@@ -21,7 +21,8 @@ html.dark {
   --bg-card-selected: #24334c;
   --bg-muted: #191c22;
   --bg-input: #13151a;
-  --fg: var(--orca-foreground, #e5e7ec);
+  /* 本文は白より一段落とし、見出しと太字（--fg-strong）との差で強弱を付ける */
+  --fg: #d6dbe6;
   --fg-strong: #ffffff;
   --fg-muted: #979ead;
   --fg-faint: #6e7585;
@@ -75,8 +76,8 @@ html.light {
   --bg-card-selected: #e7f0ff;
   --bg-muted: #f1f3f6;
   --bg-input: #ffffff;
-  --fg: var(--orca-foreground, #1f2328);
-  --fg-strong: #0f1115;
+  --fg: #24292f;
+  --fg-strong: #0b0d12;
   --fg-muted: #59636e;
   --fg-faint: #818b98;
   --border: #d8dee4;
@@ -1581,10 +1582,10 @@ body {
   background: var(--bg-card);
   border: 1px solid var(--border);
   border-radius: 10px;
-  padding: 14px 15px;
+  padding: 16px 18px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
 }
 .rbox.verdict {
   border-left: 4px solid var(--accent);
@@ -1612,33 +1613,83 @@ body {
 
 .what-lead {
   margin: 0;
-  font-size: 16.5px;
-  font-weight: 750;
+  font-size: 17.5px;
+  font-weight: 800;
   color: var(--fg-strong);
-  line-height: 1.6;
+  line-height: 1.55;
+  letter-spacing: -0.01em;
 }
 
 .what-sec {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  padding-top: 8px;
+  gap: 7px;
+  padding-top: 12px;
   border-top: 1px solid var(--border-subtle);
 }
+/* 節のラベルは色文字だけだと本文に埋もれるため、チップにして区切りを見せる */
 .what-sec-label {
-  font-size: 12.5px;
-  font-weight: 750;
+  display: inline-flex;
+  align-self: flex-start;
+  padding: 2px 8px;
+  border-radius: 5px;
+  background: var(--accent-soft);
   color: var(--accent);
+  font-size: 12px;
+  font-weight: 750;
 }
 .what-sentences {
   margin: 0;
   padding-left: 18px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 8px;
   font-size: var(--fs-prose);
-  line-height: 1.74;
+  line-height: 1.78;
   color: var(--fg);
+}
+
+/* AI 自動チェック未実行の案内と実行ボタン */
+.ai-cta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 14px 16px;
+  border-radius: 9px;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+}
+.ai-cta-text {
+  flex: 1 1 240px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ai-cta-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--fg-strong);
+  font-size: var(--fs-prose);
+  font-weight: 750;
+}
+.ai-cta-desc {
+  color: var(--fg);
+  font-size: var(--fs-sub);
+  line-height: 1.7;
+}
+.ai-cta-btn {
+  flex-shrink: 0;
+  padding: 8px 16px;
+  font-size: 14px;
+  font-weight: 750;
+}
+.pr-body-prose {
+  max-width: 72ch;
+  padding: 4px 2px;
 }
 .what-sentences.plain-ul {
   list-style: disc;
@@ -1971,43 +2022,75 @@ body {
 /* 軽量 Markdown ＆ 言語別インラインコード */
 .md-prose {
   font-size: var(--fs-prose);
-  line-height: 1.74;
+  line-height: 1.78;
   color: var(--fg);
   word-break: break-word;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 11px;
 }
 .md-prose.muted {
   color: var(--fg-muted);
   font-size: var(--fs-sub);
 }
+.md-prose strong {
+  color: var(--fg-strong);
+  font-weight: 750;
+}
 .md-p {
   margin: 0;
 }
+/*
+ * 見出しは md-h1（# ）〜 md-h4（#### 以降）の 4 段。
+ * 大きさ・太さ・罫線を段ごとに変え、本文と同じ調子で流れてしまわないようにする。
+ */
 .md-h {
   margin: 4px 0 0 0;
   color: var(--fg-strong);
   font-weight: 700;
 }
+.md-h1 {
+  font-size: calc(var(--fs-prose) + 4px);
+  font-weight: 800;
+  margin: 18px 0 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+  line-height: 1.4;
+}
 .md-h2 {
-  font-size: var(--fs-h-sec);
-  padding-bottom: 3px;
+  font-size: calc(var(--fs-prose) + 2px);
+  font-weight: 780;
+  margin: 18px 0 6px;
+  padding: 1px 0 5px 10px;
+  border-left: 3px solid var(--accent);
   border-bottom: 1px solid var(--border-subtle);
+  line-height: 1.42;
 }
 .md-h3 {
-  font-size: var(--fs-h-item);
+  font-size: calc(var(--fs-prose) + 0.5px);
+  font-weight: 750;
+  margin: 14px 0 4px;
+  line-height: 1.45;
+}
+.md-h4 {
+  font-size: var(--fs-sub);
+  font-weight: 700;
+  color: var(--fg-muted);
+  margin: 10px 0 2px;
+}
+.md-prose > .md-h:first-child {
+  margin-top: 2px;
 }
 .md-list {
   margin: 0;
-  padding-left: 19px;
+  padding-left: 22px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
 }
 .md-task-item {
   list-style: none;
-  margin-left: -16px;
+  margin-left: -19px;
   display: flex;
   align-items: flex-start;
   gap: 6px;
@@ -2125,104 +2208,137 @@ body {
   color: var(--red-fg);
 }
 
+/*
+ * タイムラインのカード。
+ * 左のレール線・カード左の色帯・返信の縦線が並ぶと 3 本の縦線になり、どれが何の区切りか読めなくなる。
+ * 縦線はやめ、カードを「ヘッダー・起票コメント・返信」の帯に分けて背景色と横罫で区切る。
+ */
+#lower-timeline-scroll {
+  padding: 16px 18px 28px;
+}
+.app[data-layout='xs'] #lower-timeline-scroll {
+  padding: 12px 12px 22px;
+}
 .tl-feed {
-  position: relative;
   display: flex;
   flex-direction: column;
-  gap: 11px;
-  padding-left: 4px;
-}
-.tl-feed::before {
-  content: '';
-  position: absolute;
-  left: 16px;
-  top: 12px;
-  bottom: 12px;
-  width: 2px;
-  background: var(--border);
-  border-radius: 2px;
-}
-.tl-item {
-  position: relative;
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
+  gap: 18px;
   min-width: 0;
 }
-.tl-node {
-  position: relative;
-  z-index: 1;
-  width: 26px;
-  height: 26px;
-  border-radius: 50%;
-  background: var(--bg-card);
-  border: 2px solid var(--border);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  cursor: pointer;
-  padding: 0;
-}
-.tl-node .avatar {
-  width: 20px;
-  height: 20px;
-}
-.tl-node.success {
-  border-color: var(--green);
-}
-.tl-node.danger {
-  border-color: var(--red-badge);
-}
-.tl-node.warning {
-  border-color: var(--amber);
-}
-.tl-node.accent {
-  border-color: var(--accent);
-}
 .tl-card {
-  flex: 1;
   min-width: 0;
   background: var(--bg-card);
   border: 1px solid var(--border);
-  border-radius: 9px;
-  padding: 9px 11px;
+  border-radius: 11px;
+  padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 0;
+  overflow: hidden;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14);
 }
-.tl-card.success {
+/* 状態はカード全高の色帯ではなく、枠の色とヘッダーの左端だけで示す */
+.tl-card.warning {
+  border-color: rgba(245, 158, 11, 0.42);
+}
+.tl-card.warning > .tl-card-head {
+  border-left: 3px solid var(--amber);
+}
+.tl-card.success > .tl-card-head {
   border-left: 3px solid var(--green);
 }
 .tl-card.danger {
+  border-color: rgba(229, 72, 77, 0.42);
+}
+.tl-card.danger > .tl-card-head {
   border-left: 3px solid var(--red-badge);
 }
-.tl-card.warning {
-  border-left: 3px solid var(--amber);
-}
-.tl-card.accent {
+.tl-card.accent > .tl-card-head {
   border-left: 3px solid var(--accent);
 }
+
+/* 帯 A: 誰が・いつ・どの行に・いまの状態 */
 .tl-card-head {
+  background: var(--bg-muted);
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border-subtle);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 10px;
   flex-wrap: wrap;
+}
+.tl-card-head:last-child {
+  border-bottom: none;
+}
+.tl-head-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.tl-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  margin-left: auto;
+}
+.tl-author-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 2px 6px 2px 2px;
+  margin: -2px 0 -2px -2px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+  min-width: 0;
+}
+.tl-author-btn:hover {
+  background: var(--bg-card-hover);
+}
+.avatar.tl {
+  width: 24px;
+  height: 24px;
+}
+.avatar.tl-sm {
+  width: 22px;
+  height: 22px;
+}
+.tl-author {
+  color: var(--fg-strong);
+  font-size: 14px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tl-time {
+  font-size: 12.5px;
+  color: var(--fg-muted);
+  white-space: nowrap;
 }
 .tl-loc-btn {
   appearance: none;
   border: 1px solid var(--border);
-  background: var(--bg-muted);
+  background: var(--bg-card);
   color: var(--accent);
-  border-radius: 6px;
-  padding: 2px 7px;
+  border-radius: 999px;
+  padding: 3px 10px;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 12.5px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  min-width: 0;
   max-width: 100%;
 }
 .tl-loc-btn:hover {
@@ -2244,13 +2360,34 @@ body {
 .tl-loc-btn:hover .tl-loc-jump {
   color: var(--accent);
 }
-.tl-author {
-  color: var(--fg-strong);
-  font-size: var(--fs-sub);
+
+/* 帯 B: 起票コメントの本文。行が長いと目で追いにくいため、本文の幅を抑える */
+.tl-root-body {
+  padding: 16px 20px;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
 }
-.tl-thread-actions {
-  flex-shrink: 0;
-  margin-left: auto;
+.tl-root-body > .md-prose,
+.tl-reply-body > .md-prose {
+  max-width: 70ch;
+}
+.tl-root-body > .callout-box,
+.tl-reply-body > .callout-box {
+  margin-top: 12px;
+}
+.tl-root-body > .callout-box:first-child,
+.tl-reply-body > .callout-box:first-child {
+  margin-top: 0;
+}
+
+/* 帯 C: 返信。起票コメントと地続きに見えないよう、背景色を変えて上を罫線で区切る */
+.tl-replies-zone {
+  border-top: 1px solid var(--border);
+  background: var(--bg-sidebar);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
 }
 /* 返信は既定で畳み、ルートコメントだけを見せる。スレッドが長くてもタイムラインを流し読みできるようにするため */
 .tl-thread-expand-bar {
@@ -2259,10 +2396,10 @@ body {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 5px 9px;
-  border-radius: 7px;
-  border: 1px dashed var(--border);
-  background: var(--bg-muted);
+  padding: 10px 16px;
+  border: none;
+  border-radius: 0;
+  background: rgba(76, 141, 255, 0.06);
   color: var(--fg-muted);
   font-size: var(--fs-meta);
   font-weight: 600;
@@ -2271,11 +2408,14 @@ body {
   min-width: 0;
 }
 .tl-thread-expand-bar:hover {
-  border-color: var(--accent);
+  background: rgba(76, 141, 255, 0.12);
   color: var(--fg-strong);
 }
 .tl-thread-expand-bar.expanded {
-  border-style: solid;
+  background: var(--bg-muted);
+}
+.tl-thread-expand-bar.expanded:hover {
+  background: var(--bg-card-hover);
 }
 .tl-mini-avatars {
   display: inline-flex;
@@ -2285,7 +2425,7 @@ body {
 .tl-mini-avatars .avatar {
   width: 18px;
   height: 18px;
-  border: 1.5px solid var(--bg-card);
+  border: 1.5px solid var(--bg-sidebar);
 }
 .tl-mini-avatars .avatar + .avatar {
   margin-left: -6px;
@@ -2303,35 +2443,55 @@ body {
   color: var(--fg-faint);
   white-space: nowrap;
 }
-.tl-thread-replies {
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-  padding-left: 11px;
-  border-left: 2px solid var(--border);
-}
 .tl-reply {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
+  border-top: 1px solid var(--border);
+  padding: 14px 20px;
   min-width: 0;
 }
 .tl-reply.is-match {
-  margin-left: -13px;
-  padding-left: 11px;
-  border-left: 2px solid var(--accent);
+  background: rgba(76, 141, 255, 0.07);
 }
 .tl-reply-head {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  font-size: var(--fs-sub);
+  margin-bottom: 8px;
+}
+.tl-reply-author {
+  color: var(--fg-strong);
+  font-size: 13.5px;
+  font-weight: 700;
+}
+/* 返信の本文はアバターの幅だけ下げ、発言者の名前と左端を揃える */
+.tl-reply-body {
+  padding-left: 30px;
+  min-width: 0;
+}
+.tl-thread-footer {
+  display: flex;
+  align-items: center;
+  padding: 7px 12px;
 }
 .tl-thread-composer {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-muted);
+}
+.app[data-layout='xs'] .tl-card-head {
+  padding: 9px 12px;
+}
+.app[data-layout='xs'] .tl-root-body {
+  padding: 13px 14px;
+}
+.app[data-layout='xs'] .tl-reply {
+  padding: 12px 14px;
+}
+.app[data-layout='xs'] .tl-reply-body {
+  padding-left: 0;
 }
 .md-code.lang-ruby {
   border-color: rgba(244, 63, 94, 0.35);
@@ -2370,8 +2530,60 @@ body {
   border-top: 1px solid var(--border-subtle);
   margin: 4px 0;
 }
-.md-h4 {
-  font-size: var(--fs-prose);
+/*
+ * 本文の中のインラインコード。言語別の色枠が 1 段落に何個も並ぶと枠ばかりが目立つため、枠と地色を控えめにする。
+ * 文字の色分け（シンタックスハイライト）はそのまま残す。
+ */
+.md-prose .md-code,
+.md-prose .md-code[class*='lang-'],
+.rbox .md-code,
+.rbox .md-code[class*='lang-'] {
+  border-color: var(--border-subtle);
+  background: rgba(127, 138, 160, 0.13);
+  padding: 2px 6px;
+  margin: 0 1.5px;
+  border-radius: 5px;
+}
+html.light .md-prose .md-code,
+html.light .md-prose .md-code[class*='lang-'],
+html.light .rbox .md-code,
+html.light .rbox .md-code[class*='lang-'] {
+  background: rgba(15, 23, 42, 0.055);
+}
+/* GFM のパイプ表。列が多い表はパネルの幅を押し広げないよう、表の中だけを横スクロールさせる */
+.md-table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-sub);
+  line-height: 1.6;
+}
+.md-table th,
+.md-table td {
+  padding: 7px 11px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border-subtle);
+  border-right: 1px solid var(--border-subtle);
+}
+.md-table th:last-child,
+.md-table td:last-child {
+  border-right: none;
+}
+.md-table tbody tr:last-child td {
+  border-bottom: none;
+}
+.md-table th {
+  background: var(--bg-muted);
+  color: var(--fg-strong);
+  font-weight: 700;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--border);
 }
 .md-prose blockquote.md-quote > .md-p + .md-p,
 .md-prose li > .md-list {

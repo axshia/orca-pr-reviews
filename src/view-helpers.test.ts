@@ -32,7 +32,8 @@ import {
   buildPrActivityTimeline,
   computeTabBadgeStats,
   countHiddenInboxPrs,
-  filterInboxPrs
+  filterInboxPrs,
+  isAuthorSelfExplanatoryThread
 } from './panel-helpers'
 import { computeStatusBarState, decoratePrCardsWithState } from './state-diff'
 import type { AiPrAnalysisResult, PrChangedFile, PrDetailData, PrSummaryCard } from './types'
@@ -646,6 +647,147 @@ describe('buildPrActivityTimeline', () => {
       assert.equal(tl.items.length, 5)
     })
   })
+
+  // PR の作成者（ken）が自分で起票した未解決スレッドを 1 本だけ持つ PR 詳細。返信と自分の PR かどうかを差し替えて使う
+  function buildAuthorNoteDetail(options: {
+    viewerIsAuthor: boolean
+    replyAuthors: string[]
+    isResolved?: boolean
+  }): PrDetailData {
+    const comment = (id: string, databaseId: number, authorLogin: string, minute: number) => ({
+      id,
+      databaseId,
+      authorLogin,
+      body: `${authorLogin} のコメント`,
+      path: 'app/models/report.rb',
+      line: 12,
+      originalLine: 12,
+      diffHunk: '',
+      createdAt: `2026-12-21T01:${String(minute).padStart(2, '0')}:00Z`,
+      url: `https://github.com/acme/app/pull/1#discussion_r${databaseId}`,
+      replyToDatabaseId: databaseId === 301 ? null : 301
+    })
+    const base = buildSamplePr({ authorLogin: 'ken' })
+    return {
+      summary: { ...base, roles: { ...base.roles, isAuthor: options.viewerIsAuthor } },
+      body: '',
+      reviews: [],
+      issueComments: [],
+      reviewThreads: [
+        {
+          id: 'N1',
+          isResolved: options.isResolved === true,
+          isOutdated: false,
+          path: 'app/models/report.rb',
+          line: 12,
+          originalLine: 12,
+          diffSide: 'RIGHT',
+          comments: [
+            comment('NC1', 301, 'Ken', 0),
+            ...options.replyAuthors.map((login, idx) => comment(`NC${idx + 2}`, 302 + idx, login, idx + 1))
+          ]
+        }
+      ],
+      files: [],
+      fetchedAt: 1000
+    }
+  }
+
+  describe('自分の PR に自分が起票し、他の人の返信がない未解決スレッドを渡した場合', () => {
+    test('既定では items から外し、未解決の件数にも既定表示の件数にも数えないこと', () => {
+      const tl = buildPrActivityTimeline(
+        buildAuthorNoteDetail({ viewerIsAuthor: true, replyAuthors: [] })
+      )
+      assert.deepEqual(tl.items, [])
+      assert.equal(tl.unresolvedThreadCount, 0)
+      assert.equal(tl.resolvedThreadCount, 0)
+      assert.equal(tl.selfExplanatoryThreadCount, 1)
+      assert.equal(tl.visibleDefaultCount, 0)
+      assert.equal(tl.totalCount, 0)
+      assert.deepEqual(tl.participants, [])
+    })
+
+    test('includeResolved: true では isSelfExplanatoryNote を立てた neutral のアイテムとして含めること', () => {
+      const tl = buildPrActivityTimeline(
+        buildAuthorNoteDetail({ viewerIsAuthor: true, replyAuthors: [] }),
+        { includeResolved: true }
+      )
+      assert.deepEqual(
+        tl.items.map((i) => `${i.id}:${i.isSelfExplanatoryNote}:${i.tone}`),
+        ['th:N1:true:neutral']
+      )
+      // 表示しても未解決の指摘としては数えない
+      assert.equal(tl.unresolvedThreadCount, 0)
+      assert.equal(tl.selfExplanatoryThreadCount, 1)
+      assert.equal(tl.participants[0].unresolvedThreadCount, 0)
+    })
+
+    test('自分の追記だけが続くスレッドも、ログインの大文字小文字を区別せず解説として扱うこと', () => {
+      const tl = buildPrActivityTimeline(
+        buildAuthorNoteDetail({ viewerIsAuthor: true, replyAuthors: ['ken', 'KEN'] })
+      )
+      assert.deepEqual(tl.items, [])
+      assert.equal(tl.selfExplanatoryThreadCount, 1)
+    })
+  })
+
+  describe('自分の PR に自分が起票したスレッドへ、他の人から返信が付いている場合', () => {
+    test('解説として隠さず、既定で表示して未解決に数えること', () => {
+      const tl = buildPrActivityTimeline(
+        buildAuthorNoteDetail({ viewerIsAuthor: true, replyAuthors: ['ken', 'bob'] })
+      )
+      assert.deepEqual(
+        tl.items.map((i) => `${i.id}:${i.isSelfExplanatoryNote}:${i.tone}`),
+        ['th:N1:false:warning']
+      )
+      assert.equal(tl.unresolvedThreadCount, 1)
+      assert.equal(tl.selfExplanatoryThreadCount, 0)
+      assert.equal(tl.visibleDefaultCount, 1)
+    })
+  })
+
+  describe('他の人の PR で、PR の作成者が自分で起票したスレッドを渡した場合', () => {
+    test('レビューする側には読む対象なので、通常の未解決スレッドとして表示すること', () => {
+      const tl = buildPrActivityTimeline(
+        buildAuthorNoteDetail({ viewerIsAuthor: false, replyAuthors: [] })
+      )
+      assert.deepEqual(
+        tl.items.map((i) => `${i.id}:${i.isSelfExplanatoryNote}:${i.tone}`),
+        ['th:N1:false:warning']
+      )
+      assert.equal(tl.unresolvedThreadCount, 1)
+      assert.equal(tl.selfExplanatoryThreadCount, 0)
+    })
+  })
+
+  describe('自分の PR に自分が起票したスレッドが解決済みの場合', () => {
+    test('解説ではなく解決済みとして数え、件数が二重にならないこと', () => {
+      const detail = buildAuthorNoteDetail({
+        viewerIsAuthor: true,
+        replyAuthors: [],
+        isResolved: true
+      })
+      const tl = buildPrActivityTimeline(detail, { includeResolved: true })
+      assert.equal(tl.resolvedThreadCount, 1)
+      assert.equal(tl.selfExplanatoryThreadCount, 0)
+      assert.deepEqual(
+        tl.items.map((i) => `${i.id}:${i.isSelfExplanatoryNote}:${i.isResolved}`),
+        ['th:N1:false:true']
+      )
+      // スレッド単体の判定は解決状態を見ない（差分ペインは解決済みの畳み表示を優先する）
+      assert.equal(isAuthorSelfExplanatoryThread(detail.reviewThreads[0], detail), true)
+    })
+  })
+
+  describe('PR の作成者のログインが空の PR 詳細を渡した場合', () => {
+    test('起票者のログインも空のスレッドを、誤って自分の解説として隠さないこと', () => {
+      const detail = buildAuthorNoteDetail({ viewerIsAuthor: true, replyAuthors: [] })
+      detail.summary.authorLogin = ''
+      detail.reviewThreads[0].comments[0].authorLogin = ''
+      assert.equal(isAuthorSelfExplanatoryThread(detail.reviewThreads[0], detail), false)
+      assert.equal(buildPrActivityTimeline(detail).unresolvedThreadCount, 1)
+    })
+  })
 })
 
 describe('buildCompactedFileTree / detectFileIconKind', () => {
@@ -734,7 +876,7 @@ describe('renderSafeMarkdownHtml / computeStatusBarState', () => {
       assert.ok(!html.includes('TOK_'))
       assert.ok(!html.includes('<script>'))
       assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'))
-      assert.ok(html.includes('<h3 class="md-h md-h3">変更概要</h3>'))
+      assert.ok(html.includes('<h3 class="md-h md-h2">変更概要</h3>'))
       assert.ok(
         html.includes(
           'data-external-url="https://www.notion.so/acme/Spec-123"><code class="md-code lang-ruby"><span class="tok-typ">UserPolicy</span>#<span class="tok-fn">allow?</span></code></a>'
@@ -777,6 +919,14 @@ describe('renderSafeMarkdownHtml の HTML タグと画像', () => {
       h2: ['class'],
       h3: ['class'],
       h4: ['class'],
+      h5: ['class'],
+      div: ['class'],
+      table: ['class'],
+      thead: [],
+      tbody: [],
+      tr: [],
+      th: [],
+      td: [],
       ul: ['class'],
       ol: ['class'],
       li: ['class'],
@@ -882,10 +1032,12 @@ describe('renderSafeMarkdownHtml の HTML タグと画像', () => {
   })
 
   describe('見出し・改行・<details> などのブロックタグを渡した場合', () => {
-    test('h1 と h3 をパネル用に 1 段下げた見出しとして描画すること', () => {
-      assert.equal(renderSafeMarkdownHtml('<h1>見出し1</h1>'), '<h2 class="md-h md-h2">見出し1</h2>')
-      assert.equal(renderSafeMarkdownHtml('<h3>見出し3</h3>'), '<h4 class="md-h md-h4">見出し3</h4>')
-      assert.equal(renderSafeMarkdownHtml('<h6>見出し6</h6>'), '<h4 class="md-h md-h4">見出し6</h4>')
+    test('タグをパネル用に 1 段下げ、class には元の深さを残した見出しとして描画すること', () => {
+      assert.equal(renderSafeMarkdownHtml('<h1>見出し1</h1>'), '<h2 class="md-h md-h1">見出し1</h2>')
+      assert.equal(renderSafeMarkdownHtml('<h2>見出し2</h2>'), '<h3 class="md-h md-h2">見出し2</h3>')
+      assert.equal(renderSafeMarkdownHtml('<h3>見出し3</h3>'), '<h4 class="md-h md-h3">見出し3</h4>')
+      assert.equal(renderSafeMarkdownHtml('<h4>見出し4</h4>'), '<h5 class="md-h md-h4">見出し4</h5>')
+      assert.equal(renderSafeMarkdownHtml('<h6>見出し6</h6>'), '<h5 class="md-h md-h4">見出し6</h5>')
     })
 
     test('<br> の各表記を <br /> に正規化すること', () => {
@@ -1033,6 +1185,137 @@ describe('renderSafeMarkdownHtml の HTML タグと画像', () => {
       assert.ok(!html.includes('<strong>'))
       assert.ok(html.includes('&lt;b&gt;太字</a>'))
       assertOnlyAllowedMarkup(html)
+    })
+  })
+
+  describe('Markdown の # 〜 ###### の見出しを渡した場合', () => {
+    test('深さごとに md-h1 〜 md-h4 の class を付け、5 段目以降は md-h4 にまとめること', () => {
+      const html = renderSafeMarkdownHtml(
+        ['# 大見出し', '## 中見出し', '### 小見出し', '#### 細目', '###### 最下層'].join('\n')
+      )
+      assert.equal(
+        html,
+        [
+          '<h2 class="md-h md-h1">大見出し</h2>',
+          '<h3 class="md-h md-h2">中見出し</h3>',
+          '<h4 class="md-h md-h3">小見出し</h4>',
+          '<h5 class="md-h md-h4">細目</h5>',
+          '<h5 class="md-h md-h4">最下層</h5>'
+        ].join('')
+      )
+    })
+  })
+
+  describe('GFM のパイプ表を渡した場合', () => {
+    test('見出し行と本文行を md-table として描画し、セルの中のインライン書式を解釈すること', () => {
+      const html = renderSafeMarkdownHtml(
+        ['前文', '', '| 項目 | 内容 |', '| --- | :---: |', '| **A** | `x` を返す |', '| B | 2 |', '', '後文'].join(
+          '\n'
+        )
+      )
+      assert.equal(
+        html,
+        '<p class="md-p">前文</p>' +
+          '<div class="md-table-wrap"><table class="md-table">' +
+          '<thead><tr><th>項目</th><th>内容</th></tr></thead>' +
+          '<tbody>' +
+          '<tr><td><strong>A</strong></td><td><code class="md-code lang-ruby"><span class="tok-id">x</span></code> を返す</td></tr>' +
+          '<tr><td>B</td><td>2</td></tr>' +
+          '</tbody></table></div>' +
+          '<p class="md-p">後文</p>'
+      )
+    })
+
+    test('行頭と行末の | がない表も描画し、足りないセルは空で埋めて余ったセルは捨てること', () => {
+      const html = renderSafeMarkdownHtml(['a | b', '--- | ---', '1', '1 | 2 | 3'].join('\n'))
+      // 3 行目は | を含まないため表の行にならず、そこで表が終わる
+      assert.equal(
+        html,
+        '<div class="md-table-wrap"><table class="md-table"><thead><tr><th>a</th><th>b</th></tr></thead><tbody></tbody></table></div>' +
+          '<p class="md-p">1</p><p class="md-p">1 | 2 | 3</p>'
+      )
+      const padded = renderSafeMarkdownHtml(['| a | b |', '|---|---|', '| 1 |', '| 1 | 2 | 3 |'].join('\n'))
+      assert.ok(padded.includes('<tr><td>1</td><td></td></tr><tr><td>1</td><td>2</td></tr>'))
+    })
+
+    test('エスケープした \\| とインラインコードの中の | でセルを分けないこと', () => {
+      const html = renderSafeMarkdownHtml(
+        ['| 式 | 意味 |', '| --- | --- |', '| a \\| b | `x || y` と `p \\| q` |'].join('\n')
+      )
+      assert.ok(html.includes('<td>a | b</td>'))
+      assert.equal((html.match(/<td>/g) ?? []).length, 2)
+      assert.ok(html.includes('x || y'))
+      assert.ok(html.includes('p | q'))
+      assertOnlyAllowedMarkup(html)
+    })
+
+    test('区切り行がない行、列数が合わない行、コードブロックの中の行は表にしないこと', () => {
+      assert.equal(
+        renderSafeMarkdownHtml('| a | b |\n| 1 | 2 |'),
+        '<p class="md-p">| a | b |</p><p class="md-p">| 1 | 2 |</p>'
+      )
+      assert.ok(!renderSafeMarkdownHtml('| a | b | c |\n| --- | --- |').includes('<table'))
+      const fenced = renderSafeMarkdownHtml('```\n| a | b |\n| --- | --- |\n```')
+      assert.ok(!fenced.includes('<table'))
+      assert.ok(fenced.includes('| a | b |'))
+    })
+
+    test('<details> の中の表も描画し、表のあとで <details> を正しく閉じること', () => {
+      const html = renderSafeMarkdownHtml(
+        ['<details><summary>詳細</summary>', '', '| a | b |', '| --- | --- |', '| 1 | 2 |', '</details>', '後文'].join(
+          '\n'
+        )
+      )
+      assert.ok(
+        html.endsWith(
+          '<tbody><tr><td>1</td><td>2</td></tr></tbody></table></div></details><p class="md-p">後文</p>'
+        )
+      )
+      assertOnlyAllowedMarkup(html)
+    })
+
+    test('セルにスクリプトを実行させようとする HTML を入れても、許可した要素と属性だけを出力すること', () => {
+      const hostileCells: string[] = [
+        '<script>alert(1)</script>',
+        '<img src=x onerror=alert(1)>',
+        '<img src="https://example.com/a.png" onerror="alert(1)">',
+        '<a href="javascript:alert(1)">x</a>',
+        '<td onclick=alert(1)>x</td></tr></table><script>alert(1)</script>',
+        '</td></tr></tbody></table></div><iframe src="https://evil.example"></iframe>',
+        '<table style="position:fixed"><tr><td>x',
+        '<strong>閉じ忘れ <em>入れ子',
+        '[<b onclick=alert(1)>x](https://example.com)</b>',
+        '<svg onload=alert(1)>',
+        '`<script>alert(1)</script>`',
+        '<details open ontoggle=alert(1)><summary>s</summary>'
+      ]
+      for (const cell of hostileCells) {
+        const html = renderSafeMarkdownHtml(
+          [`| ${cell} | 見出し |`, '| --- | --- |', `| 本文 | ${cell} |`].join('\n')
+        )
+        assertOnlyAllowedMarkup(html)
+        assert.ok(!html.includes('\u0000'))
+        for (const tag of html.match(/<[a-zA-Z][^<>]*>/g) ?? []) {
+          const namesOnly = tag.replace(/="[^"]*"/g, '=""')
+          assert.ok(!/\son[a-z]+\s*=/i.test(namesOnly), `イベントハンドラー属性が残っている: ${tag}`)
+          assert.ok(!/\sstyle\s*=/i.test(namesOnly), `style 属性が残っている: ${tag}`)
+        }
+        // 表の枠はこのモジュールが出す 1 組だけで、セルの中身から表を閉じたり増やしたりできない
+        assert.equal((html.match(/<table/g) ?? []).length, 1, html)
+        assert.equal((html.match(/<\/table>/g) ?? []).length, 1, html)
+        assert.ok(html.endsWith('</tbody></table></div>'), html)
+      }
+    })
+
+    test('列数とセル数の上限を超える表は、巨大な DOM を作らず文字のまま残すこと', () => {
+      const wideHeader = `|${' a |'.repeat(40)}`
+      const wideSeparator = `|${' --- |'.repeat(40)}`
+      assert.ok(!renderSafeMarkdownHtml([wideHeader, wideSeparator].join('\n')).includes('<table'))
+
+      const manyRows = ['| a | b |', '| --- | --- |']
+      for (let i = 0; i < 5000; i++) manyRows.push('| 1 | 2 |')
+      const html = renderSafeMarkdownHtml(manyRows.join('\n'))
+      assert.ok((html.match(/<td>/g) ?? []).length <= 4000)
     })
   })
 })

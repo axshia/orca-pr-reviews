@@ -119,7 +119,7 @@ const pickerState = {
 
 const state = {
   prefs: {
-    wantLeftWidth: 310,
+    wantLeftWidth: 340,
     wantRightWidth: 425,
     activeTab: 'inbox' as LeftTab,
     includeApprovedByMe: false,
@@ -127,7 +127,7 @@ const state = {
     showAiNotes: true,
     wrapDiff: true
   } as UiPrefs,
-  layoutMode: 'xl' as LayoutMode,
+  layoutMode: 'xs' as LayoutMode,
   leftRailForced: null as boolean | null,
   treeOpen: false,
   mediumPane: 'summary' as MediumPaneMode,
@@ -393,8 +393,8 @@ async function loadPrefs(): Promise<void> {
   try {
     const raw = (await orca.storage.get(PREFS_STORAGE_KEY)) as Partial<UiPrefs> | null
     if (raw && typeof raw === 'object') {
-      if (typeof raw.wantLeftWidth === 'number' && raw.wantLeftWidth >= 250 && raw.wantLeftWidth <= 500) {
-        state.prefs.wantLeftWidth = raw.wantLeftWidth
+      if (typeof raw.wantLeftWidth === 'number' && Number.isFinite(raw.wantLeftWidth)) {
+        state.prefs.wantLeftWidth = Math.min(480, Math.max(328, raw.wantLeftWidth))
       }
       if (typeof raw.wantRightWidth === 'number' && raw.wantRightWidth >= 330 && raw.wantRightWidth <= 600) {
         state.prefs.wantRightWidth = raw.wantRightWidth
@@ -442,25 +442,58 @@ function fontScaleButtonLabel(scale: FontScale): string {
 
 // --------------------------------------------------------------------------- 3-Column Width Solver
 
+const LEFT_MIN_WIDTH = 328
+const LEFT_MAX_WIDTH = 480
+
 function applyLayoutSolver(frameWidth?: number): void {
   const root = document.getElementById('app')
   if (!root) return
-  const W = frameWidth ?? root.clientWidth ?? window.innerWidth
-  if (W <= 0) return
-
-  let mode: LayoutMode =
-    W < 760 ? 'xs' : W < 1100 ? 'm' : W < 1340 ? 'l' : W < 1700 ? 'xl' : 'xxl'
-  state.layoutMode = mode
+  const measuredW =
+    (typeof frameWidth === 'number' && frameWidth > 0 ? frameWidth : 0) ||
+    root.clientWidth ||
+    window.innerWidth ||
+    document.documentElement.clientWidth ||
+    0
 
   const hasPr = Boolean(state.selectedPrKey)
+
+  // 非表示タブでの初期化時 (measuredW <= 0) も dataset 未設定のまま放置せず安全に xs として初期化する
+  if (measuredW <= 0) {
+    state.layoutMode = 'xs'
+    root.dataset.layout = 'xs'
+    root.dataset.fullList = hasPr ? '0' : '1'
+    root.dataset.leftRail = '0'
+    root.dataset.treeMode = 'popover'
+    root.dataset.treeOpen = state.treeOpen ? '1' : '0'
+    root.dataset.mpane = state.mediumPane
+    root.dataset.xspane = hasPr ? 'detail' : 'list'
+    root.dataset.notes = state.prefs.showAiNotes ? 'on' : 'off'
+    root.dataset.wrap = state.prefs.wrapDiff ? 'on' : 'off'
+    return
+  }
+
+  const W = measuredW
+  const mode: LayoutMode =
+    W < 760 ? 'xs' : W < 1100 ? 'm' : W < 1380 ? 'l' : W < 1720 ? 'xl' : 'xxl'
+  state.layoutMode = mode
+
+  // PR 未選択かつ 1040px 未満（右サイドバーを広げた状態など）では右に黒い空白を作らず一覧を全幅表示する
+  const fullListWithoutPr = !hasPr && W < 1040
+
   let useRail =
+    !fullListWithoutPr &&
     mode !== 'xs' &&
     (state.leftRailForced === true ||
       (state.leftRailForced === null && mode === 'l' && hasPr))
 
-  let leftW = useRail ? 44 : Math.min(460, Math.max(260, state.prefs.wantLeftWidth))
-  let rightW = mode === 'xs' || mode === 'm' ? 0 : Math.min(540, Math.max(350, state.prefs.wantRightWidth))
-  let treePinned = mode === 'xxl'
+  let leftW = useRail
+    ? 44
+    : Math.min(LEFT_MAX_WIDTH, Math.max(LEFT_MIN_WIDTH, state.prefs.wantLeftWidth))
+  let rightW =
+    mode === 'xs' || mode === 'm'
+      ? 0
+      : Math.min(540, Math.max(350, state.prefs.wantRightWidth))
+  let treePinned = mode === 'xxl' && hasPr
   let treeW = treePinned ? 220 : 0
 
   const CODE_FLOOR = 520
@@ -469,7 +502,8 @@ function applyLayoutSolver(frameWidth?: number): void {
   const calcCodeW = () =>
     W - leftW - rightW - treeW - (useRail ? 0 : 5) - (rightW > 0 ? 5 : 0) - OVERHEAD
 
-  if (mode !== 'xs' && mode !== 'm') {
+  // PR 詳細表示中のみ中央コード幅確保の自動圧縮を行う（PR 未選択時に左カラムを無意味に縮めない）
+  if (hasPr && mode !== 'xs' && mode !== 'm') {
     if (calcCodeW() < CODE_FLOOR && treePinned) {
       treePinned = false
       treeW = 0
@@ -477,8 +511,8 @@ function applyLayoutSolver(frameWidth?: number): void {
     if (calcCodeW() < CODE_FLOOR && rightW > 350) {
       rightW = Math.max(350, rightW - (CODE_FLOOR - calcCodeW()))
     }
-    if (calcCodeW() < CODE_FLOOR && !useRail && leftW > 260) {
-      leftW = Math.max(260, leftW - (CODE_FLOOR - calcCodeW()))
+    if (calcCodeW() < CODE_FLOOR && !useRail && leftW > LEFT_MIN_WIDTH) {
+      leftW = Math.max(LEFT_MIN_WIDTH, leftW - (CODE_FLOOR - calcCodeW()))
     }
     if (calcCodeW() < CODE_FLOOR && !useRail && state.leftRailForced !== false) {
       useRail = true
@@ -487,6 +521,7 @@ function applyLayoutSolver(frameWidth?: number): void {
   }
 
   root.dataset.layout = mode
+  root.dataset.fullList = fullListWithoutPr ? '1' : '0'
   root.dataset.leftRail = useRail ? '1' : '0'
   root.dataset.treeMode = treePinned ? 'pinned' : 'popover'
   root.dataset.treeOpen = state.treeOpen ? '1' : '0'
@@ -4534,20 +4569,31 @@ function wireDomEvents(): void {
     })
   }
 
+  const handleViewportChange = (explicitW?: number) => {
+    const w = explicitW ?? (root.clientWidth || window.innerWidth || 0)
+    if (w <= 0) return
+    const prevMode = state.layoutMode
+    const prevFullList = root.dataset.fullList
+    applyLayoutSolver(w)
+    if (state.layoutMode !== prevMode || root.dataset.fullList !== prevFullList) {
+      render()
+    } else {
+      scheduleFitReviewerRows()
+    }
+  }
+
   if (typeof ResizeObserver !== 'undefined') {
     const ro = new ResizeObserver((entries) => {
       const w = entries[0]?.contentRect?.width ?? root.clientWidth
-      if (w <= 0) return
-      const prevMode = state.layoutMode
-      applyLayoutSolver(w)
-      if (state.layoutMode !== prevMode) {
-        render()
-      } else {
-        scheduleFitReviewerRows()
-      }
+      handleViewportChange(w)
     })
     ro.observe(root)
   }
+
+  window.addEventListener('resize', () => handleViewportChange())
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) handleViewportChange()
+  })
 
   root.addEventListener('mousedown', (ev) => {
     const target = ev.target as HTMLElement | null
@@ -4559,7 +4605,10 @@ function wireDomEvents(): void {
     const onMove = (moveEv: MouseEvent) => {
       const rect = root.getBoundingClientRect()
       if (splitterKind === 'left') {
-        state.prefs.wantLeftWidth = Math.min(460, Math.max(260, moveEv.clientX - rect.left))
+        state.prefs.wantLeftWidth = Math.min(
+          LEFT_MAX_WIDTH,
+          Math.max(LEFT_MIN_WIDTH, moveEv.clientX - rect.left)
+        )
       } else {
         state.prefs.wantRightWidth = Math.min(540, Math.max(350, rect.right - moveEv.clientX))
       }

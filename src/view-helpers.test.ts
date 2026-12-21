@@ -33,7 +33,9 @@ import {
   computeTabBadgeStats,
   countHiddenInboxPrs,
   filterInboxPrs,
-  isAuthorSelfExplanatoryThread
+  isAuthorSelfExplanatoryThread,
+  isCiAiTriggerComment,
+  stripCiAiTriggerComments
 } from './panel-helpers'
 import { computeStatusBarState, decoratePrCardsWithState } from './state-diff'
 import type { AiPrAnalysisResult, PrChangedFile, PrDetailData, PrSummaryCard } from './types'
@@ -786,6 +788,306 @@ describe('buildPrActivityTimeline', () => {
       detail.reviewThreads[0].comments[0].authorLogin = ''
       assert.equal(isAuthorSelfExplanatoryThread(detail.reviewThreads[0], detail), false)
       assert.equal(buildPrActivityTimeline(detail).unresolvedThreadCount, 1)
+    })
+  })
+
+  describe('自分の PR に自分が起票したスレッドへ、他の人が AI レビューのトリガーだけを返信している場合', () => {
+    test('トリガーは返信として数えず、自分の解説スレッドとして既定で隠すこと', () => {
+      const detail = buildAuthorNoteDetail({ viewerIsAuthor: true, replyAuthors: ['bob'] })
+      detail.reviewThreads[0].comments[1].body = '!ai review'
+      const tl = buildPrActivityTimeline(detail)
+      assert.deepEqual(tl.items, [])
+      assert.equal(tl.selfExplanatoryThreadCount, 1)
+      assert.equal(tl.unresolvedThreadCount, 0)
+    })
+  })
+
+  // AI レビューのトリガーコメント（!ai review など）を、全体コメント・レビュー・スレッドのそれぞれに混ぜた PR 詳細
+  function buildAiTriggerDetail(): PrDetailData {
+    const comment = (
+      id: string,
+      databaseId: number,
+      authorLogin: string,
+      body: string,
+      createdAt: string,
+      replyToDatabaseId: number | null
+    ) => ({
+      id,
+      databaseId,
+      authorLogin,
+      body,
+      path: 'app/models/report.rb',
+      line: 20,
+      originalLine: 20,
+      diffHunk: '',
+      createdAt,
+      url: `https://github.com/acme/app/pull/1#discussion_r${databaseId}`,
+      replyToDatabaseId
+    })
+    const thread = (
+      id: string,
+      isResolved: boolean,
+      comments: ReturnType<typeof comment>[]
+    ): PrDetailData['reviewThreads'][number] => ({
+      id,
+      isResolved,
+      isOutdated: false,
+      path: 'app/models/report.rb',
+      line: 20,
+      originalLine: 20,
+      diffSide: 'RIGHT',
+      comments
+    })
+    return {
+      summary: buildSamplePr({
+        authorLogin: 'ken',
+        reviewerStatuses: [{ login: 'bob', state: 'APPROVED', submittedAt: '2026-12-21T03:00:00Z' }]
+      }),
+      body: '',
+      reviews: [
+        {
+          id: 'R1',
+          databaseId: 1,
+          authorLogin: 'dave',
+          state: 'COMMENTED',
+          body: '!ai review',
+          submittedAt: '2026-12-21T00:10:00Z',
+          url: 'https://github.com/acme/app/pull/1#pullrequestreview-1'
+        },
+        {
+          id: 'R2',
+          databaseId: 2,
+          authorLogin: 'bob',
+          state: 'APPROVED',
+          body: '!ai',
+          submittedAt: '2026-12-21T03:00:00Z',
+          url: 'https://github.com/acme/app/pull/1#pullrequestreview-2'
+        },
+        {
+          id: 'R3',
+          databaseId: 3,
+          authorLogin: 'carol',
+          state: 'CHANGES_REQUESTED',
+          body: '\n!AI review\n',
+          submittedAt: '2026-12-21T03:30:00Z',
+          url: 'https://github.com/acme/app/pull/1#pullrequestreview-3'
+        }
+      ],
+      issueComments: [
+        {
+          id: 'IC1',
+          databaseId: 201,
+          authorLogin: 'ken',
+          body: '  !ai review  ',
+          createdAt: '2026-12-21T00:20:00Z',
+          url: 'https://github.com/acme/app/pull/1#issuecomment-201'
+        },
+        {
+          id: 'IC2',
+          databaseId: 202,
+          authorLogin: 'dave',
+          body: '!AI',
+          createdAt: '2026-12-21T00:30:00Z',
+          url: 'https://github.com/acme/app/pull/1#issuecomment-202'
+        },
+        {
+          id: 'IC3',
+          databaseId: 203,
+          authorLogin: 'alice',
+          body: '以前は !ai review を実行しました。今回は手動で確認しています。',
+          createdAt: '2026-12-21T02:00:00Z',
+          url: 'https://github.com/acme/app/pull/1#issuecomment-203'
+        }
+      ],
+      reviewThreads: [
+        // トリガーしかない未解決スレッド
+        thread('T1', false, [comment('C1', 101, 'ken', '!ai review', '2026-12-21T00:40:00Z', null)]),
+        // トリガーで起票され、Bot がレビュー結果を返信したスレッド
+        thread('T2', false, [
+          comment('C2', 102, 'ken', '!ai review', '2026-12-21T01:00:00Z', null),
+          comment('C3', 103, 'coderabbitai[bot]', 'nil の場合に例外が発生します。', '2026-12-21T01:05:00Z', 102)
+        ]),
+        // トリガーしかない解決済みスレッド
+        thread('T3', true, [comment('C4', 104, 'dave', '!AI', '2026-12-21T01:20:00Z', null)])
+      ],
+      files: [],
+      fetchedAt: 1000
+    }
+  }
+
+  describe('AI レビューのトリガーコメントが全体コメント・レビュー・スレッドに混ざった PR 詳細を渡した場合', () => {
+    test('トリガーだけの全体コメント・COMMENTED レビュー・スレッドを items から外し、実際のコメントだけを残すこと', () => {
+      const tl = buildPrActivityTimeline(buildAiTriggerDetail(), { sortOrder: 'asc' })
+      assert.deepEqual(
+        tl.items.map((i) => i.id),
+        ['th:T2', 'ic:IC3', 'rev:R2', 'rev:R3']
+      )
+      // 文の途中に !ai が出てくるだけのコメントは、本文を変えずに残す
+      assert.equal(
+        tl.items[1].body,
+        '以前は !ai review を実行しました。今回は手動で確認しています。'
+      )
+    })
+
+    test('承認と変更要求のレビューは、トリガーの本文を空にしたイベントとして残すこと', () => {
+      const tl = buildPrActivityTimeline(buildAiTriggerDetail(), { sortOrder: 'asc' })
+      const approved = tl.items.find((i) => i.id === 'rev:R2')
+      const changesRequested = tl.items.find((i) => i.id === 'rev:R3')
+      assert.ok(approved)
+      assert.ok(changesRequested)
+      assert.deepEqual(
+        [approved.reviewState, approved.body, approved.tone],
+        ['APPROVED', '', 'success']
+      )
+      assert.deepEqual(
+        [changesRequested.reviewState, changesRequested.body, changesRequested.tone],
+        ['CHANGES_REQUESTED', '', 'danger']
+      )
+    })
+
+    test('トリガーで起票されたスレッドは、残った Bot の返信を起票コメントとして組み立て直すこと', () => {
+      const tl = buildPrActivityTimeline(buildAiTriggerDetail(), { sortOrder: 'asc' })
+      const item = tl.items[0]
+      assert.equal(item.authorLogin, 'coderabbitai[bot]')
+      assert.equal(item.rootComment?.id, 'C3')
+      assert.equal(item.body, 'nil の場合に例外が発生します。')
+      assert.equal(item.commentId, 'C3')
+      assert.equal(item.timestampIso, '2026-12-21T01:05:00Z')
+      assert.deepEqual(item.replies, [])
+      assert.equal(item.replyCount, 0)
+      assert.equal(item.commentCount, 1)
+      assert.deepEqual(item.participantLogins, ['coderabbitai[bot]'])
+      assert.equal(item.latestReplyIso, null)
+    })
+
+    test('トリガーしかないスレッドを未解決にも解決済みにも数えず、件数と参加者にトリガーの投稿者を含めないこと', () => {
+      const tl = buildPrActivityTimeline(buildAiTriggerDetail(), { sortOrder: 'asc' })
+      assert.equal(tl.unresolvedThreadCount, 1)
+      assert.equal(tl.resolvedThreadCount, 0)
+      assert.equal(tl.selfExplanatoryThreadCount, 0)
+      assert.equal(tl.totalCount, 4)
+      assert.equal(tl.visibleDefaultCount, 4)
+      // ken と dave はトリガーしか投稿していないので、絞り込みチップに出さない
+      assert.deepEqual(
+        tl.participants.map((p) => `${p.login}:${p.eventCount}`).sort(),
+        ['alice:1', 'bob:1', 'carol:1', 'coderabbitai[bot]:1']
+      )
+    })
+
+    test('includeResolved: true でも、トリガーしかない解決済みスレッドを表示しないこと', () => {
+      const tl = buildPrActivityTimeline(buildAiTriggerDetail(), {
+        sortOrder: 'asc',
+        includeResolved: true
+      })
+      assert.deepEqual(
+        tl.items.map((i) => i.id),
+        ['th:T2', 'ic:IC3', 'rev:R2', 'rev:R3']
+      )
+      assert.equal(tl.totalCount, 4)
+    })
+
+    test('トリガーしか投稿していないログインでの絞り込みを無効にして全件を返すこと', () => {
+      const tl = buildPrActivityTimeline(buildAiTriggerDetail(), {
+        sortOrder: 'asc',
+        authorFilter: 'ken'
+      })
+      assert.equal(tl.activeAuthorFilter, null)
+      assert.equal(tl.items.length, 4)
+    })
+  })
+})
+
+describe('isCiAiTriggerComment / stripCiAiTriggerComments', () => {
+  describe('前後の空白を除くと !ai で始まる本文を渡した場合', () => {
+    test('大文字小文字と、全角空白を含む前後の空白を区別せずトリガーと判定すること', () => {
+      const triggers = [
+        '!ai',
+        '!AI',
+        '!Ai review',
+        '  !ai review \n',
+        '\n!AI review\n',
+        '!AI　review',
+        '　!ai　',
+        '\t!ai\treview',
+        '!ai:run',
+        '!ai: review',
+        '!ai-review',
+        '!ai\nreview this PR'
+      ]
+      for (const body of triggers) {
+        assert.equal(isCiAiTriggerComment(body), true, JSON.stringify(body))
+      }
+    })
+  })
+
+  describe('!ai で始まらない本文、または !ai に英数字が続く本文を渡した場合', () => {
+    test('トリガーと判定しないこと', () => {
+      const nonTriggers = [
+        '',
+        '   ',
+        '!aim',
+        '!ai2',
+        '!ai_review',
+        '! ai review',
+        'ai review',
+        'LGTM! !ai review 済',
+        '以前は !ai review を実行しました',
+        '> !ai review',
+        '`!ai review`'
+      ]
+      for (const body of nonTriggers) {
+        assert.equal(isCiAiTriggerComment(body), false, JSON.stringify(body))
+      }
+    })
+
+    test('本文が null や undefined でも例外を出さず false を返すこと', () => {
+      assert.equal(isCiAiTriggerComment(null), false)
+      assert.equal(isCiAiTriggerComment(undefined), false)
+    })
+  })
+
+  describe('トリガーと実際のコメントが混ざったスレッドを渡した場合', () => {
+    const buildThread = (bodies: string[]): PrDetailData['reviewThreads'][number] => ({
+      id: 'T1',
+      isResolved: false,
+      isOutdated: false,
+      path: 'app/models/report.rb',
+      line: 3,
+      originalLine: 3,
+      diffSide: 'RIGHT',
+      comments: bodies.map((body, idx) => ({
+        id: `C${idx + 1}`,
+        databaseId: 500 + idx,
+        authorLogin: 'ken',
+        body,
+        path: 'app/models/report.rb',
+        line: 3,
+        originalLine: 3,
+        diffHunk: '',
+        createdAt: '2026-12-21T01:00:00Z',
+        url: `https://github.com/acme/app/pull/1#discussion_r${500 + idx}`,
+        replyToDatabaseId: idx === 0 ? null : 500
+      }))
+    })
+
+    test('トリガーだけを取り除き、元のスレッドは書き換えないこと', () => {
+      const thread = buildThread(['!ai review', '実際の指摘です。', '  !AI  ', '返信です。'])
+      const stripped = stripCiAiTriggerComments(thread)
+      assert.deepEqual(
+        stripped.comments.map((c) => c.id),
+        ['C2', 'C4']
+      )
+      assert.equal(stripped.id, 'T1')
+      assert.equal(thread.comments.length, 4)
+    })
+
+    test('トリガーしかないスレッドは comments を空にして返すこと', () => {
+      assert.deepEqual(stripCiAiTriggerComments(buildThread(['!ai review', '!ai'])).comments, [])
+    })
+
+    test('トリガーを含まないスレッドは同じオブジェクトをそのまま返すこと', () => {
+      const thread = buildThread(['実際の指摘です。', '返信です。'])
+      assert.equal(stripCiAiTriggerComments(thread), thread)
     })
   })
 })

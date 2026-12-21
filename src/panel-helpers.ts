@@ -416,6 +416,28 @@ export type PrActivityTimelineModel = {
 }
 
 /**
+ * CI 上の AI レビューを起動するためのトリガーコメント（`!ai review` など）かを判定する。
+ *
+ * 人が読む内容を持たない合図なので、コメント履歴や AI の妥当性評価の対象から外すために使う。
+ * 前後の空白を除いた本文が `!ai` で始まるものだけを対象にし、文の途中に `!ai` が出てくるコメントや
+ * `!aim` のような別の語は対象にしない。
+ */
+export function isCiAiTriggerComment(body: string | null | undefined): boolean {
+  const trimmed = (body ?? '').trim()
+  return /^!ai(?=$|[^a-z0-9_])/i.test(trimmed)
+}
+
+/**
+ * スレッドから AI レビューのトリガーコメントを取り除いたものを返す。
+ * トリガーしかないスレッドは comments が空になるので、呼び出し側でスレッドごと表示対象から外す。
+ */
+export function stripCiAiTriggerComments(thread: PrReviewThread): PrReviewThread {
+  const meaningfulComments = thread.comments.filter((c) => !isCiAiTriggerComment(c.body))
+  if (meaningfulComments.length === thread.comments.length) return thread
+  return { ...thread, comments: meaningfulComments }
+}
+
+/**
  * 自分の PR に自分が起票し、他の人から返信が付いていないスレッドかを判定する。
  *
  * PR の作成者が自分の PR に書くインラインコメントは、レビュアーに向けた解説であることが多い。
@@ -445,6 +467,7 @@ function toTimestampMs(iso: string): number {
  *
  * インラインスレッドは返信の数だけカードが並ぶと会話の流れを追えないため、1 スレッドを 1 アイテムにまとめる。
  * 解決済みスレッドと自分の解説スレッドは既定で items から外す（includeResolved: true で含める）。
+ * AI レビューのトリガーコメント（`!ai review` など）は読む内容がないため、表示設定によらず items・件数・参加者から外す。
  */
 export function buildPrActivityTimeline(
   detail: PrDetailData,
@@ -468,7 +491,10 @@ export function buildPrActivityTimeline(
     const rsEntry = statusByLower.get(rev.authorLogin.toLowerCase())
     if (isAutomatedBotLogin(rev.authorLogin, rsEntry?.isBot)) continue
     const upper = rev.state.toUpperCase()
-    const hasBody = Boolean(rev.body.trim())
+    // 本文が AI レビューのトリガーだけのレビューは、本文なしとして扱う。
+    // 承認と変更要求はレビューの状態そのものに意味があるためイベントを残し、COMMENTED は下の判定で落ちる
+    const reviewBody = isCiAiTriggerComment(rev.body) ? '' : rev.body
+    const hasBody = Boolean(reviewBody.trim())
     if (upper !== 'APPROVED' && upper !== 'CHANGES_REQUESTED' && !hasBody) {
       continue
     }
@@ -491,7 +517,7 @@ export function buildPrActivityTimeline(
       timestampMs: toTimestampMs(iso),
       tone,
       actionLabel,
-      body: rev.body,
+      body: reviewBody,
       url: rev.url,
       reviewState: upper,
       commentId: rev.id
@@ -504,7 +530,9 @@ export function buildPrActivityTimeline(
   let resolvedThreadCount = 0
   let unresolvedThreadCount = 0
   let selfExplanatoryThreadCount = 0
-  for (const thread of detail.reviewThreads) {
+  for (const rawThread of detail.reviewThreads) {
+    // トリガーコメントを除いた残りでスレッドを組み立てる。トリガーしかないスレッドは root がなくなり、件数にも数えない
+    const thread = stripCiAiTriggerComments(rawThread)
     const root = thread.comments[0]
     if (!root) continue
 
@@ -575,6 +603,7 @@ export function buildPrActivityTimeline(
   for (const ic of detail.issueComments) {
     const rsEntry = statusByLower.get(ic.authorLogin.toLowerCase())
     if (isAutomatedBotLogin(ic.authorLogin, rsEntry?.isBot)) continue
+    if (isCiAiTriggerComment(ic.body)) continue
     nonThreadItems.push({
       id: `ic:${ic.id}`,
       kind: 'issue_comment',

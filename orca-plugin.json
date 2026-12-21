@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "pr-reviews",
   "name": "PR Reviews",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "icon": "assets/icon.png",
   "description": "アサインされた PR の監視、自分の PR のレビュー状況確認、ワンクリックレビュアー設定、Gemini×Claude＋Notion 連携による自動レビュー妥当性チェックを行うプラグイン。",
   "homepage": "https://github.com/axshia/orca-pr-reviews",

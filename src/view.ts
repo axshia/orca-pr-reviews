@@ -33,6 +33,7 @@ import {
   matchingPresetsForRepo,
   reviewDecisionBadgeInfo,
   reviewerStatusPresentation,
+  stripCiAiTriggerComments,
   verdictBadgeInfo
 } from './panel-helpers'
 import './protocol'
@@ -887,8 +888,13 @@ async function openPrDetail(
     }
 
     // 超大規模ファイルや大量ファイル PR では初期描画負荷を抑えるため自動折りたたみする（未解決スレッドがあるファイルは隠さない）
+    // AI レビューのトリガーコメントしかないスレッドは差分ペインに出さないため、開いておく理由に数えない
     const filesWithUnresolved = new Set(
-      res.detail.reviewThreads.filter((t) => !t.isResolved && t.path).map((t) => t.path)
+      res.detail.reviewThreads
+        .filter(
+          (t) => !t.isResolved && t.path && stripCiAiTriggerComments(t).comments.length > 0
+        )
+        .map((t) => t.path)
     )
     for (const f of res.detail.files) {
       const autoCollapse =
@@ -2815,17 +2821,30 @@ function renderCenterDiffColumnHtml(
   const allThreadsByFile = new Map<string, PrReviewThread[]>()
   const orphanThreads: PrReviewThread[] = []
 
+  // AI レビューのトリガーコメント（`!ai review` など）は読む内容がないため、コメント履歴と同じく差分ペインにも出さない。
+  // トリガーしかないスレッドはスレッドごと外し、ほかのコメントと混ざっているスレッドはトリガーだけを取り除く
+  const diffThreads: PrReviewThread[] = []
+  let triggerOnlyUnresolvedCount = 0
+  for (const rawThread of detail.reviewThreads) {
+    const stripped = stripCiAiTriggerComments(rawThread)
+    if (rawThread.comments.length > 0 && stripped.comments.length === 0) {
+      if (!rawThread.isResolved) triggerOnlyUnresolvedCount += 1
+      continue
+    }
+    diffThreads.push(stripped)
+  }
+
   // 自分の解説スレッドは GitHub 上では未解決でも、対応が要る指摘ではないので「未解決のみ」から外す
   const selfNoteThreadIds = new Set<string>()
-  for (const t of detail.reviewThreads) {
+  for (const t of diffThreads) {
     if (!t.isResolved && isAuthorSelfExplanatoryThread(t, detail)) selfNoteThreadIds.add(t.id)
   }
   const actionableUnresolvedCount = Math.max(
     0,
-    detail.summary.unresolvedThreadCount - selfNoteThreadIds.size
+    detail.summary.unresolvedThreadCount - selfNoteThreadIds.size - triggerOnlyUnresolvedCount
   )
 
-  for (const t of detail.reviewThreads) {
+  for (const t of diffThreads) {
     if (state.unresolvedOnly && (t.isResolved || selfNoteThreadIds.has(t.id))) continue
     if (!t.path || !knownFileSet.has(t.path)) {
       orphanThreads.push(t)

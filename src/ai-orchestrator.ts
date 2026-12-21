@@ -5,6 +5,7 @@ import { enforcePerspectiveHonesty, inferNotionDocKind } from './analysis-normal
 import type { CommandRunner } from './exec'
 import { resolveChangedFileByAiPath } from './file-tree'
 import { formatJapanesePrComment, safeShortText, truncateForOrca } from './japanese-format'
+import { isCiAiTriggerComment } from './panel-helpers'
 import { buildDefaultFindingReplyDraft, resolveQuoteAnchor } from './snippet-anchor'
 import type {
   AiCommentEvaluation,
@@ -1209,6 +1210,8 @@ function collectOwnPrCommentsForEvaluation(
     for (const c of thread.comments) {
       if (viewerLower && c.authorLogin.toLowerCase() === viewerLower) continue
       if (isBotAccount(c.authorLogin)) continue
+      // CI の AI レビューを起動する合図（`!ai review` など）には評価する内容がないため、分析の対象にしない
+      if (isCiAiTriggerComment(c.body)) continue
       targets.push({
         commentId: c.id,
         threadId: thread.id,
@@ -1225,7 +1228,7 @@ function collectOwnPrCommentsForEvaluation(
   for (const rev of detail.reviews) {
     if (viewerLower && rev.authorLogin.toLowerCase() === viewerLower) continue
     if (isBotAccount(rev.authorLogin)) continue
-    if (!rev.body.trim()) continue
+    if (!rev.body.trim() || isCiAiTriggerComment(rev.body)) continue
     if (rev.state !== 'CHANGES_REQUESTED' && rev.state !== 'COMMENTED') continue
     targets.push({
       commentId: rev.id,
@@ -1241,7 +1244,7 @@ function collectOwnPrCommentsForEvaluation(
   for (const ic of detail.issueComments) {
     if (viewerLower && ic.authorLogin.toLowerCase() === viewerLower) continue
     if (isBotAccount(ic.authorLogin)) continue
-    if (!ic.body.trim()) continue
+    if (!ic.body.trim() || isCiAiTriggerComment(ic.body)) continue
     targets.push({
       commentId: ic.id,
       threadId: null,

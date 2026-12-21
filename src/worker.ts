@@ -13,6 +13,7 @@ import {
 } from './exec'
 import { GitHubClient } from './github'
 import { formatJapanesePrComment, safeShortText, utf8ByteLength } from './japanese-format'
+import { createImageResolver, type ImageTransport } from './media'
 import './protocol'
 import { parseUnifiedPatchLines } from './snippet-anchor'
 import {
@@ -64,15 +65,24 @@ const MIN_GITHUB_GRAPHQL_BUDGET = 200
 
 let injectedTestRunner: CommandRunner | null = null
 let injectedAvatarFetcher: AvatarFetcher | null = null
+let injectedImageTransport: ImageTransport | null = null
+let injectedImageHostResolver: ((hostname: string) => Promise<string[]>) | null = null
 let disableBackgroundTimersForTest = false
+
+// gh auth token の結果を使い回す時間。画像 1 枚ごとに gh を起動しないための短いキャッシュ
+const GH_TOKEN_CACHE_TTL_MS = 10 * 60 * 1000
 
 export function __setWorkerTestConfig(options: {
   runner?: CommandRunner | null
   avatarFetcher?: AvatarFetcher | null
+  imageTransport?: ImageTransport | null
+  imageHostResolver?: ((hostname: string) => Promise<string[]>) | null
   disableTimers?: boolean
 }): void {
   injectedTestRunner = options.runner ?? null
   injectedAvatarFetcher = options.avatarFetcher ?? null
+  injectedImageTransport = options.imageTransport ?? null
+  injectedImageHostResolver = options.imageHostResolver ?? null
   disableBackgroundTimersForTest = options.disableTimers ?? false
 }
 
@@ -840,6 +850,43 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
     return { avatars }
+  })
+
+  let cachedImageToken: { value: string | null; fetchedAt: number } | null = null
+  async function readGitHubTokenForImages(): Promise<string | null> {
+    if (cachedImageToken && Date.now() - cachedImageToken.fetchedAt < GH_TOKEN_CACHE_TTL_MS) {
+      return cachedImageToken.value
+    }
+    let value: string | null = null
+    try {
+      const res = await runner({ command: 'gh', args: ['auth', 'token'], timeoutMs: 10_000 })
+      const token = res.exitCode === 0 ? res.stdout.trim() : ''
+      // HTTP ヘッダーへそのまま入れる値なので、改行などを含む想定外の出力は使わない
+      value = /^[A-Za-z0-9_.-]{20,255}$/.test(token) ? token : null
+    } catch {
+      value = null
+    }
+    cachedImageToken = { value, fetchedAt: Date.now() }
+    return value
+  }
+
+  const imageResolver = createImageResolver({
+    getGitHubToken: readGitHubTokenForImages,
+    // テスト中に実ネットワークへ出ないよう、transport を注入していないテスト実行では必ず失敗させる
+    transport:
+      injectedImageTransport ??
+      (disableBackgroundTimersForTest
+        ? async () => {
+            throw new Error('network disabled in tests')
+          }
+        : undefined),
+    resolveHostAddresses: injectedImageHostResolver ?? undefined
+  })
+
+  // コメント本文の画像を data URI で返す。トークンと取得結果の本体はこの RPC の応答以外へ出さない。
+  orca.panels.handle('media.getImageDataUri', async ({ url }) => {
+    const result = await imageResolver.resolve(typeof url === 'string' ? url : '')
+    return result.dataUri ? { dataUri: result.dataUri } : { dataUri: null, reason: result.reason }
   })
 
   orca.panels.handle('pr.refresh', async () => {

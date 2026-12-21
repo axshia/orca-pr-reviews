@@ -355,9 +355,18 @@ export type TimelineParticipantSummary = {
   unresolvedThreadCount: number
 }
 
+export type PrTimelineThreadComment = {
+  id: string
+  authorLogin: string
+  body: string
+  createdAt: string
+  timestampMs: number
+  url: string
+}
+
 export type PrTimelineItem = {
   id: string
-  kind: 'review' | 'thread_comment' | 'issue_comment'
+  kind: 'review' | 'thread' | 'issue_comment'
   authorLogin: string
   timestampIso: string
   timestampMs: number
@@ -367,16 +376,22 @@ export type PrTimelineItem = {
   url: string
   // review 種別用
   reviewState?: string
-  // thread_comment 種別用
   commentId?: string
+  // thread 種別用（1 スレッド = 1 アイテム。返信は replies に畳む）
   threadId?: string
   path?: string
   line?: number | null
   side?: 'LEFT' | 'RIGHT'
   isResolved?: boolean
   isOutdated?: boolean
-  isThreadReply?: boolean
-  threadRootAuthor?: string
+  rootComment?: PrTimelineThreadComment
+  replies?: PrTimelineThreadComment[]
+  replyCount?: number
+  commentCount?: number
+  participantLogins?: string[]
+  latestReplyIso?: string | null
+  // 発言者絞り込みで、起票者ではなく返信だけが一致したスレッド。返信を開かないと一致箇所が見えないため view 側で自動展開する
+  matchedByReplyOnly?: boolean
   viewerCanReply?: boolean
   viewerCanResolve?: boolean
   viewerCanUnresolve?: boolean
@@ -384,29 +399,44 @@ export type PrTimelineItem = {
 
 export type PrActivityTimelineModel = {
   participants: TimelineParticipantSummary[]
+  // 現在の includeResolved 設定で表示対象になる件数（発言者絞り込みの前）
   totalCount: number
+  // 解決済みスレッドを隠した既定表示での件数。タブの件数表示が隠れたスレッドで膨らまないようにするための値
+  visibleDefaultCount: number
+  resolvedThreadCount: number
+  unresolvedThreadCount: number
   items: PrTimelineItem[]
   activeAuthorFilter: string | null
 }
 
+function toTimestampMs(iso: string): number {
+  const ms = Date.parse(iso)
+  return Number.isFinite(ms) ? ms : 0
+}
+
 /**
- * PR 詳細のレビュー・インラインスレッドコメント・全体コメントを統合し、
- * 発言者アイコン別の集計リストと時系列タイムラインアイテムを構築する。
+ * PR 詳細のレビュー・インラインスレッド・全体コメントを統合し、
+ * 発言者別の集計と時系列タイムラインを構築する。
+ *
+ * インラインスレッドは返信の数だけカードが並ぶと会話の流れを追えないため、1 スレッドを 1 アイテムにまとめる。
+ * 解決済みスレッドは既定で items から外す（includeResolved: true で含める）。
  */
 export function buildPrActivityTimeline(
   detail: PrDetailData,
   options?: {
     authorFilter?: string | null
     sortOrder?: 'asc' | 'desc'
+    includeResolved?: boolean
   }
 ): PrActivityTimelineModel {
+  const includeResolved = options?.includeResolved === true
   const statusByLower = new Map<string, ReviewerStatusEntry>()
   for (const rs of detail.summary.reviewerStatuses) {
     statusByLower.set(rs.login.toLowerCase(), rs)
   }
 
-  const allItems: PrTimelineItem[] = []
-  const unresolvedThreadsByUser = new Map<string, Set<string>>()
+  const nonThreadItems: PrTimelineItem[] = []
+  const threadItems: PrTimelineItem[] = []
 
   // 1. レビューイベント（承認・変更要求・本文付き総評コメント。空の COMMENTED ラッパーは重複防止のため除外）
   for (const rev of detail.reviews) {
@@ -419,11 +449,7 @@ export function buildPrActivityTimeline(
     }
 
     const tone: ToneKind =
-      upper === 'APPROVED'
-        ? 'success'
-        : upper === 'CHANGES_REQUESTED'
-          ? 'danger'
-          : 'accent'
+      upper === 'APPROVED' ? 'success' : upper === 'CHANGES_REQUESTED' ? 'danger' : 'accent'
     const actionLabel =
       upper === 'APPROVED'
         ? '承認しました'
@@ -431,14 +457,13 @@ export function buildPrActivityTimeline(
           ? '修正を依頼しました'
           : 'レビュー総評コメント'
     const iso = rev.submittedAt || detail.summary.updatedAt
-    const ms = Date.parse(iso)
 
-    allItems.push({
+    nonThreadItems.push({
       id: `rev:${rev.id}`,
       kind: 'review',
       authorLogin: rev.authorLogin,
       timestampIso: iso,
-      timestampMs: Number.isFinite(ms) ? ms : 0,
+      timestampMs: toTimestampMs(iso),
       tone,
       actionLabel,
       body: rev.body,
@@ -448,47 +473,69 @@ export function buildPrActivityTimeline(
     })
   }
 
-  // 2. インラインコードスレッド内の各コメント
+  // 2. インラインコードスレッド。
+  // Bot（Copilot・CodeRabbit など）が起票したスレッドもレビュー指摘そのものなので落とさない。
+  // Bot の除外は、スレッドに属さないレビューと全体コメント（CI のステータス通知など）だけに適用する。
+  let resolvedThreadCount = 0
+  let unresolvedThreadCount = 0
   for (const thread of detail.reviewThreads) {
-    const rootAuthor = thread.comments[0]?.authorLogin || ''
+    const root = thread.comments[0]
+    if (!root) continue
+
+    if (thread.isResolved) {
+      resolvedThreadCount += 1
+    } else {
+      unresolvedThreadCount += 1
+    }
+
+    const toComment = (c: (typeof thread.comments)[number]): PrTimelineThreadComment => ({
+      id: c.id,
+      authorLogin: c.authorLogin,
+      body: c.body,
+      createdAt: c.createdAt,
+      timestampMs: toTimestampMs(c.createdAt),
+      url: c.url
+    })
+    const rootComment = toComment(root)
+    const replies = thread.comments.slice(1).map(toComment)
+
+    const participantLogins: string[] = []
+    const seenLower = new Set<string>()
+    for (const c of thread.comments) {
+      const lower = c.authorLogin.toLowerCase()
+      if (seenLower.has(lower)) continue
+      seenLower.add(lower)
+      participantLogins.push(c.authorLogin)
+    }
+
     const side: 'LEFT' | 'RIGHT' = thread.diffSide === 'LEFT' ? 'LEFT' : 'RIGHT'
-    const targetLine = thread.line ?? thread.originalLine ?? null
-
-    thread.comments.forEach((c, idx) => {
-      const rsEntry = statusByLower.get(c.authorLogin.toLowerCase())
-      if (isAutomatedBotLogin(c.authorLogin, rsEntry?.isBot)) return
-
-      if (!thread.isResolved) {
-        const lower = c.authorLogin.toLowerCase()
-        const set = unresolvedThreadsByUser.get(lower) ?? new Set<string>()
-        set.add(thread.id)
-        unresolvedThreadsByUser.set(lower, set)
-      }
-
-      const ms = Date.parse(c.createdAt)
-      allItems.push({
-        id: `tc:${c.id}`,
-        kind: 'thread_comment',
-        authorLogin: c.authorLogin,
-        timestampIso: c.createdAt,
-        timestampMs: Number.isFinite(ms) ? ms : 0,
-        tone: thread.isResolved ? 'neutral' : 'warning',
-        actionLabel: idx === 0 ? 'コードにコメント' : `@${rootAuthor} のスレッドに返信`,
-        body: c.body,
-        url: c.url,
-        commentId: c.id,
-        threadId: thread.id,
-        path: c.path || thread.path,
-        line: c.line ?? targetLine,
-        side,
-        isResolved: thread.isResolved,
-        isOutdated: thread.isOutdated,
-        isThreadReply: idx > 0,
-        threadRootAuthor: rootAuthor,
-        viewerCanReply: thread.viewerCanReply,
-        viewerCanResolve: thread.viewerCanResolve,
-        viewerCanUnresolve: thread.viewerCanUnresolve
-      })
+    threadItems.push({
+      id: `th:${thread.id}`,
+      kind: 'thread',
+      authorLogin: root.authorLogin,
+      // 返信が付くたびにカードの位置が動くと追いにくいため、並び順は起票時刻で固定する
+      timestampIso: root.createdAt,
+      timestampMs: rootComment.timestampMs,
+      tone: thread.isResolved ? 'neutral' : 'warning',
+      actionLabel: 'コードにコメント',
+      body: root.body,
+      url: root.url,
+      commentId: root.id,
+      threadId: thread.id,
+      path: root.path || thread.path,
+      line: thread.line ?? thread.originalLine ?? root.line ?? root.originalLine ?? null,
+      side,
+      isResolved: thread.isResolved,
+      isOutdated: thread.isOutdated,
+      rootComment,
+      replies,
+      replyCount: replies.length,
+      commentCount: thread.comments.length,
+      participantLogins,
+      latestReplyIso: replies.length > 0 ? replies[replies.length - 1].createdAt : null,
+      viewerCanReply: thread.viewerCanReply,
+      viewerCanResolve: thread.viewerCanResolve,
+      viewerCanUnresolve: thread.viewerCanUnresolve
     })
   }
 
@@ -496,13 +543,12 @@ export function buildPrActivityTimeline(
   for (const ic of detail.issueComments) {
     const rsEntry = statusByLower.get(ic.authorLogin.toLowerCase())
     if (isAutomatedBotLogin(ic.authorLogin, rsEntry?.isBot)) continue
-    const ms = Date.parse(ic.createdAt)
-    allItems.push({
+    nonThreadItems.push({
       id: `ic:${ic.id}`,
       kind: 'issue_comment',
       authorLogin: ic.authorLogin,
       timestampIso: ic.createdAt,
-      timestampMs: Number.isFinite(ms) ? ms : 0,
+      timestampMs: toTimestampMs(ic.createdAt),
       tone: 'neutral',
       actionLabel: '全体コメント',
       body: ic.body,
@@ -511,28 +557,41 @@ export function buildPrActivityTimeline(
     })
   }
 
-  // 時系列ソート
+  const visibleThreadItems = includeResolved
+    ? threadItems
+    : threadItems.filter((item) => !item.isResolved)
+  const scopedItems: PrTimelineItem[] = [...nonThreadItems, ...visibleThreadItems]
+
   const sortOrder = options?.sortOrder ?? 'asc'
-  allItems.sort((a, b) =>
+  scopedItems.sort((a, b) =>
     sortOrder === 'desc' ? b.timestampMs - a.timestampMs : a.timestampMs - b.timestampMs
   )
 
-  // 参加者ごとの件数・レビュー状態集計
+  // 参加者の集計。押しても 1 件も出ない絞り込みチップを作らないよう、表示対象のアイテムだけから数える。
+  // スレッドは起票者だけでなく返信者も 1 コメント = 1 件として数える。
   const participantMap = new Map<
     string,
-    { login: string; eventCount: number; reviewState: ReviewerStatusEntry['state'] | null }
+    { login: string; eventCount: number; unresolvedThreadIds: Set<string> }
   >()
-  for (const item of allItems) {
-    const lower = item.authorLogin.toLowerCase()
-    const prev = participantMap.get(lower)
-    if (prev) {
-      prev.eventCount += 1
-    } else {
-      participantMap.set(lower, {
-        login: item.authorLogin,
-        eventCount: 1,
-        reviewState: statusByLower.get(lower)?.state ?? null
-      })
+  const countParticipant = (login: string, unresolvedThreadId: string | null): void => {
+    const lower = login.toLowerCase()
+    let entry = participantMap.get(lower)
+    if (!entry) {
+      entry = { login, eventCount: 0, unresolvedThreadIds: new Set<string>() }
+      participantMap.set(lower, entry)
+    }
+    entry.eventCount += 1
+    if (unresolvedThreadId) entry.unresolvedThreadIds.add(unresolvedThreadId)
+  }
+  for (const item of scopedItems) {
+    if (item.kind !== 'thread') {
+      countParticipant(item.authorLogin, null)
+      continue
+    }
+    const unresolvedId = item.isResolved ? null : item.threadId || null
+    if (item.rootComment) countParticipant(item.rootComment.authorLogin, unresolvedId)
+    for (const reply of item.replies ?? []) {
+      countParticipant(reply.authorLogin, unresolvedId)
     }
   }
 
@@ -547,8 +606,8 @@ export function buildPrActivityTimeline(
     .map(([lower, p]) => ({
       login: p.login,
       eventCount: p.eventCount,
-      reviewState: p.reviewState,
-      unresolvedThreadCount: unresolvedThreadsByUser.get(lower)?.size ?? 0
+      reviewState: statusByLower.get(lower)?.state ?? null,
+      unresolvedThreadCount: p.unresolvedThreadIds.size
     }))
     .sort((a, b) => {
       const ra = stateRank(a.reviewState)
@@ -561,13 +620,34 @@ export function buildPrActivityTimeline(
   const rawFilter = (options?.authorFilter || '').trim().toLowerCase()
   const validFilter =
     rawFilter && participantMap.has(rawFilter) ? participantMap.get(rawFilter)!.login : null
-  const items = validFilter
-    ? allItems.filter((item) => item.authorLogin.toLowerCase() === validFilter.toLowerCase())
-    : allItems
+
+  let items = scopedItems
+  if (validFilter) {
+    const filterLower = validFilter.toLowerCase()
+    items = []
+    for (const item of scopedItems) {
+      if (item.kind !== 'thread') {
+        if (item.authorLogin.toLowerCase() === filterLower) items.push(item)
+        continue
+      }
+      const rootMatches = item.authorLogin.toLowerCase() === filterLower
+      const replyMatches = (item.replies ?? []).some(
+        (reply) => reply.authorLogin.toLowerCase() === filterLower
+      )
+      if (rootMatches) {
+        items.push(item)
+      } else if (replyMatches) {
+        items.push({ ...item, matchedByReplyOnly: true })
+      }
+    }
+  }
 
   return {
     participants,
-    totalCount: allItems.length,
+    totalCount: scopedItems.length,
+    visibleDefaultCount: nonThreadItems.length + unresolvedThreadCount,
+    resolvedThreadCount,
+    unresolvedThreadCount,
     items,
     activeAuthorFilter: validFilter
   }

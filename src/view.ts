@@ -20,6 +20,7 @@ import {
   buildCardReviewerRowModel,
   buildFallbackAvatarDataUri,
   buildPrActivityTimeline,
+  type PrTimelineItem,
   ciBadgeInfo,
   commentValidityBadgeInfo,
   computeTabBadgeStats,
@@ -69,14 +70,18 @@ const PREFS_STORAGE_KEY = 'prReviews.uiPrefs.v3'
 const STACK_STORAGE_KEY = 'prReviews.pendingStacks.v1'
 
 type LeftTab = 'inbox' | 'mine' | 'presets'
-type RightSubTab = 'summary' | 'conversation'
-type MediumPaneMode = 'summary' | 'diff'
+type LowerSubTab = 'summary' | 'conversation'
+// xs（1 ペイン）で表示するペイン。760px 以上ではコード・サマリー・コメント履歴を同時に出すため使わない
+type MediumPaneMode = 'summary' | 'diff' | 'comments'
 type LayoutMode = 'xs' | 'm' | 'l' | 'xl' | 'xxl'
 type FontScale = 'standard' | 'large' | 'xlarge'
 
 type UiPrefs = {
   wantLeftWidth: number
-  wantRightWidth: number
+  // 上段（コード差分）の高さ。作業領域に対する割合（%）
+  upperCodeHeightPct: number
+  // 下段左（サマリー・AI判定）の幅。下段に対する割合（%）
+  lowerLeftWidthPct: number
   activeTab: LeftTab
   includeApprovedByMe: boolean
   includeDrafts: boolean
@@ -120,7 +125,8 @@ const pickerState = {
 const state = {
   prefs: {
     wantLeftWidth: 340,
-    wantRightWidth: 425,
+    upperCodeHeightPct: 54,
+    lowerLeftWidthPct: 52,
     activeTab: 'inbox' as LeftTab,
     includeApprovedByMe: false,
     includeDrafts: false,
@@ -131,13 +137,18 @@ const state = {
   leftRailForced: null as boolean | null,
   treeOpen: false,
   mediumPane: 'summary' as MediumPaneMode,
-  rightTab: 'summary' as RightSubTab,
+  // 下段を 2 列に並べられない幅のときに表示する側
+  lowerTab: 'summary' as LowerSubTab,
   stackDockExpanded: false,
   kbdPrIndex: -1,
 
   snapshot: null as DashboardSnapshot | null,
   loading: true,
   busy: false,
+  // 実行中の操作（キー → 実行中ラベル）。どのボタンが処理中かをボタン単位で示すために使う
+  pendingActions: {} as Record<string, string>,
+  // 同期的に終わる操作の結果を、押したボタンの横に短時間だけ出すためのキー
+  flashFeedbackKey: null as string | null,
   banner: null as { tone: 'accent' | 'success' | 'warning' | 'danger'; message: string } | null,
   searchQuery: '',
 
@@ -184,6 +195,9 @@ const state = {
   timelineAuthorFilter: null as string | null,
   timelineSortOrder: 'asc' as 'asc' | 'desc',
   openTimelineReplyThreadId: null as string | null,
+  // 解決済みスレッドは件数が多く未解決の指摘を埋もれさせるため、既定では隠す
+  showResolvedInTimeline: false,
+  expandedTimelineThreadIds: new Set<string>(),
   pendingSubmitRequestIdByPr: {} as Record<string, string>,
 
   presetEditId: '',
@@ -303,6 +317,197 @@ function hydrateMissingAvatarsInDom(): void {
   }
 }
 
+// --------------------------------------------------------------------------- Markdown 内の画像と <details> の状態復元
+
+type RemoteImageEntry =
+  | { status: 'ok'; src: string }
+  | { status: 'failed'; reason: string; failedAt: number }
+
+const MAX_VIEW_IMAGE_CACHE = 40
+const MAX_PENDING_IMAGE_REQUESTS = 60
+const MAX_CONCURRENT_IMAGE_REQUESTS = 3
+const IMAGE_FAILURE_RETRY_MS = 5 * 60 * 1000
+
+// Map の挿入順を LRU の順序として使う
+const remoteImageCache = new Map<string, RemoteImageEntry>()
+const remoteImageQueue: string[] = []
+const remoteImageRequested = new Set<string>()
+let remoteImageActiveCount = 0
+
+/**
+ * Worker から受け取った data URI を blob URL に変換する。
+ * 再描画のたびに数百 KB の data URI を img.src へ入れ直すとデコードが毎回走るため、URL で使い回せる blob にする。
+ * 形式はここでもラスタ画像に限定し、Worker 側の検証だけに依存しない。
+ */
+function dataUriToImageSrc(dataUri: string): string | null {
+  const m = /^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/=]+)$/.exec(dataUri)
+  if (!m) return null
+  try {
+    const binary = atob(m[2])
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+    return URL.createObjectURL(new Blob([bytes], { type: m[1] }))
+  } catch {
+    // blob を作れない環境では data URI をそのまま使う（CSP は data: も許可している）
+    return dataUri
+  }
+}
+
+function releaseRemoteImageEntry(entry: RemoteImageEntry | undefined): void {
+  if (entry?.status === 'ok' && entry.src.startsWith('blob:')) {
+    URL.revokeObjectURL(entry.src)
+  }
+}
+
+function storeRemoteImageEntry(url: string, entry: RemoteImageEntry): void {
+  releaseRemoteImageEntry(remoteImageCache.get(url))
+  remoteImageCache.delete(url)
+  remoteImageCache.set(url, entry)
+  while (remoteImageCache.size > MAX_VIEW_IMAGE_CACHE) {
+    const oldest = remoteImageCache.keys().next().value
+    if (oldest === undefined) break
+    releaseRemoteImageEntry(remoteImageCache.get(oldest))
+    remoteImageCache.delete(oldest)
+  }
+}
+
+function imageFailureTitle(reason: string): string {
+  if (reason === 'too_large') return 'サイズが大きいためパネル内に表示できません。クリックでブラウザで開きます。'
+  if (reason === 'unsupported_type') return '対応していない画像形式です。クリックでブラウザで開きます。'
+  if (reason === 'skipped') return '画像が多いため読み込みを保留しています。クリックでブラウザで開きます。'
+  return '画像を取得できませんでした。クリックでブラウザで開きます。'
+}
+
+function applyRemoteImageEntry(img: HTMLImageElement, url: string, entry: RemoteImageEntry): void {
+  if (entry.status === 'ok') {
+    if (img.getAttribute('src') !== entry.src) img.src = entry.src
+    img.classList.remove('is-loading')
+    img.classList.add('is-loaded')
+    img.title = 'クリックで元の画像をブラウザで開く'
+    return
+  }
+  // 取得できなかった画像は壊れた画像アイコンを出さず、元の URL を開けるリンクに置き換える。
+  // URL は textContent と dataset で渡し、HTML 文字列には連結しない。
+  const chip = document.createElement('span')
+  chip.className = 'md-img-chip'
+  chip.setAttribute('role', 'link')
+  chip.tabIndex = 0
+  chip.dataset.externalUrl = url
+  chip.title = `${img.alt ? `${img.alt} — ` : ''}${imageFailureTitle(entry.reason)}`
+  chip.textContent = '🖼 画像をブラウザで開く ↗'
+  const wrap = img.closest('.md-img-wrap')
+  if (wrap) wrap.replaceChildren(chip)
+  else img.replaceWith(chip)
+}
+
+function pumpRemoteImageQueue(): void {
+  while (remoteImageActiveCount < MAX_CONCURRENT_IMAGE_REQUESTS && remoteImageQueue.length > 0) {
+    const url = remoteImageQueue.shift()
+    if (!url) break
+    remoteImageActiveCount += 1
+    void orca.plugin
+      .request('media.getImageDataUri', { url }, { timeoutMs: 30_000 })
+      .then((res): RemoteImageEntry => {
+        const src = res.dataUri ? dataUriToImageSrc(res.dataUri) : null
+        return src
+          ? { status: 'ok', src }
+          : { status: 'failed', reason: res.reason || 'fetch_failed', failedAt: Date.now() }
+      })
+      .catch((): RemoteImageEntry => ({ status: 'failed', reason: 'fetch_failed', failedAt: Date.now() }))
+      .then((entry) => {
+        storeRemoteImageEntry(url, entry)
+        for (const img of document.querySelectorAll<HTMLImageElement>('img.md-img[data-remote-src]')) {
+          if (img.dataset.remoteSrc === url) applyRemoteImageEntry(img, url, entry)
+        }
+      })
+      .finally(() => {
+        remoteImageActiveCount -= 1
+        remoteImageRequested.delete(url)
+        pumpRemoteImageQueue()
+      })
+  }
+}
+
+/**
+ * Markdown 内の画像（プレースホルダー）を実画像に差し替える。
+ * フレームの CSP で外部 URL を直接読めないため、Worker が取得した画像を RPC で受け取る。
+ * render() のたびに innerHTML ごと作り直されるので、取得済みの画像は同期的に差し替えてちらつきを防ぐ。
+ */
+function hydrateRemoteImagesInDom(): void {
+  const imgs = document.querySelectorAll<HTMLImageElement>('img.md-img[data-remote-src]')
+  if (imgs.length === 0) return
+  for (const img of imgs) {
+    const url = img.dataset.remoteSrc || ''
+    if (!url) continue
+
+    const hit = remoteImageCache.get(url)
+    if (hit) {
+      if (hit.status === 'failed' && Date.now() - hit.failedAt > IMAGE_FAILURE_RETRY_MS) {
+        remoteImageCache.delete(url)
+      } else {
+        // 参照された画像を LRU の末尾へ移す
+        remoteImageCache.delete(url)
+        remoteImageCache.set(url, hit)
+        applyRemoteImageEntry(img, url, hit)
+        continue
+      }
+    }
+
+    if (remoteImageRequested.has(url)) {
+      img.classList.add('is-loading')
+      continue
+    }
+    // 画像を大量に貼ったコメントで Worker に取得要求を積み上げないよう、待ち行列の長さを制限する。
+    // 溢れた分はキャッシュせずリンク表示にし、行列が空いた後の再描画で取得し直す。
+    if (remoteImageRequested.size >= MAX_PENDING_IMAGE_REQUESTS) {
+      applyRemoteImageEntry(img, url, { status: 'failed', reason: 'skipped', failedAt: Date.now() })
+      continue
+    }
+    img.classList.add('is-loading')
+    remoteImageRequested.add(url)
+    remoteImageQueue.push(url)
+  }
+  pumpRemoteImageQueue()
+}
+
+// render() は innerHTML ごと作り直すため、利用者が開閉した <details> の状態が再描画のたびに初期値へ戻ってしまう。
+// 開閉の操作を覚えておき、再描画後に同じ <details> へ戻す。キー → 開いているかどうか。
+const markdownDetailsOverrides = new Map<string, boolean>()
+const MAX_DETAILS_OVERRIDES = 300
+
+/** <details> を再描画の前後で同定するキーを作る。同じ要約文が複数あるときは出現順で区別する。 */
+function collectMarkdownDetailsKeys(): { el: HTMLDetailsElement; key: string }[] {
+  const prScope = state.selectedPrKey || '__none__'
+  const seen = new Map<string, number>()
+  const out: { el: HTMLDetailsElement; key: string }[] = []
+  for (const el of document.querySelectorAll<HTMLDetailsElement>('details.md-details')) {
+    const container = el.closest('[id]')?.id || ''
+    const summaryText = (el.querySelector(':scope > summary')?.textContent || '').trim().slice(0, 80)
+    const base = `${prScope}|${container}|${summaryText}`
+    const ordinal = seen.get(base) ?? 0
+    seen.set(base, ordinal + 1)
+    out.push({ el, key: `${base}|${ordinal}` })
+  }
+  return out
+}
+
+function rememberMarkdownDetailsToggle(target: HTMLDetailsElement): void {
+  const hit = collectMarkdownDetailsKeys().find((entry) => entry.el === target)
+  if (!hit) return
+  if (markdownDetailsOverrides.size >= MAX_DETAILS_OVERRIDES && !markdownDetailsOverrides.has(hit.key)) {
+    markdownDetailsOverrides.clear()
+  }
+  markdownDetailsOverrides.set(hit.key, target.open)
+}
+
+function restoreMarkdownDetailsOpenState(): void {
+  if (markdownDetailsOverrides.size === 0) return
+  for (const { el, key } of collectMarkdownDetailsKeys()) {
+    const override = markdownDetailsOverrides.get(key)
+    if (override !== undefined && el.open !== override) el.open = override
+  }
+}
+
 function isUserTypingInField(): boolean {
   if (isImeComposing || pickerState.open) return true
   const active = document.activeElement as HTMLElement | null
@@ -396,8 +601,19 @@ async function loadPrefs(): Promise<void> {
       if (typeof raw.wantLeftWidth === 'number' && Number.isFinite(raw.wantLeftWidth)) {
         state.prefs.wantLeftWidth = Math.min(480, Math.max(328, raw.wantLeftWidth))
       }
-      if (typeof raw.wantRightWidth === 'number' && raw.wantRightWidth >= 330 && raw.wantRightWidth <= 600) {
-        state.prefs.wantRightWidth = raw.wantRightWidth
+      if (typeof raw.upperCodeHeightPct === 'number' && Number.isFinite(raw.upperCodeHeightPct)) {
+        state.prefs.upperCodeHeightPct = clampNumber(
+          raw.upperCodeHeightPct,
+          UPPER_HEIGHT_PCT_MIN,
+          UPPER_HEIGHT_PCT_MAX
+        )
+      }
+      if (typeof raw.lowerLeftWidthPct === 'number' && Number.isFinite(raw.lowerLeftWidthPct)) {
+        state.prefs.lowerLeftWidthPct = clampNumber(
+          raw.lowerLeftWidthPct,
+          LOWER_LEFT_PCT_MIN,
+          LOWER_LEFT_PCT_MAX
+        )
       }
       if (raw.activeTab === 'inbox' || raw.activeTab === 'mine' || raw.activeTab === 'presets') {
         state.prefs.activeTab = raw.activeTab
@@ -440,10 +656,26 @@ function fontScaleButtonLabel(scale: FontScale): string {
   return '文字: 標準'
 }
 
-// --------------------------------------------------------------------------- 3-Column Width Solver
+// --------------------------------------------------------------------------- Layout Solver (左: PR 一覧 / 右: 上段コード + 下段サマリー・コメント履歴)
 
 const LEFT_MIN_WIDTH = 328
 const LEFT_MAX_WIDTH = 480
+const LEFT_RAIL_WIDTH = 44
+const TREE_PINNED_WIDTH = 248
+// ツリー 248px を固定表示しても差分側に 650px 前後が残る幅
+const TREE_PIN_MIN_MAIN_WIDTH = 900
+// 下段を左右 2 列に並べても、それぞれ 280px 以上を確保できる幅。これ未満ではタブ切り替えにする
+const LOWER_SPLIT_MIN_MAIN_WIDTH = 660
+// 一覧を開いたままだと作業領域がこの幅を割る場合は、自動で一覧をレール表示に畳む
+const MAIN_AUTO_RAIL_FLOOR = 480
+const UPPER_HEIGHT_PCT_MIN = 25
+const UPPER_HEIGHT_PCT_MAX = 78
+const LOWER_LEFT_PCT_MIN = 34
+const LOWER_LEFT_PCT_MAX = 68
+
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value))
+}
 
 function applyLayoutSolver(frameWidth?: number): void {
   const root = document.getElementById('app')
@@ -457,6 +689,23 @@ function applyLayoutSolver(frameWidth?: number): void {
 
   const hasPr = Boolean(state.selectedPrKey)
 
+  const applySharedDataset = () => {
+    root.dataset.treeOpen = state.treeOpen ? '1' : '0'
+    root.dataset.mpane = state.mediumPane
+    root.dataset.lowerTab = state.lowerTab
+    root.dataset.xspane = hasPr ? 'detail' : 'list'
+    root.dataset.notes = state.prefs.showAiNotes ? 'on' : 'off'
+    root.dataset.wrap = state.prefs.wrapDiff ? 'on' : 'off'
+    root.style.setProperty(
+      '--h-upper',
+      `${clampNumber(state.prefs.upperCodeHeightPct, UPPER_HEIGHT_PCT_MIN, UPPER_HEIGHT_PCT_MAX)}%`
+    )
+    root.style.setProperty(
+      '--w-lower-left',
+      `${clampNumber(state.prefs.lowerLeftWidthPct, LOWER_LEFT_PCT_MIN, LOWER_LEFT_PCT_MAX)}%`
+    )
+  }
+
   // 非表示タブでの初期化時 (measuredW <= 0) も dataset 未設定のまま放置せず安全に xs として初期化する
   if (measuredW <= 0) {
     state.layoutMode = 'xs'
@@ -464,11 +713,8 @@ function applyLayoutSolver(frameWidth?: number): void {
     root.dataset.fullList = hasPr ? '0' : '1'
     root.dataset.leftRail = '0'
     root.dataset.treeMode = 'popover'
-    root.dataset.treeOpen = state.treeOpen ? '1' : '0'
-    root.dataset.mpane = state.mediumPane
-    root.dataset.xspane = hasPr ? 'detail' : 'list'
-    root.dataset.notes = state.prefs.showAiNotes ? 'on' : 'off'
-    root.dataset.wrap = state.prefs.wrapDiff ? 'on' : 'off'
+    root.dataset.lowerMode = 'single'
+    applySharedDataset()
     return
   }
 
@@ -480,59 +726,30 @@ function applyLayoutSolver(frameWidth?: number): void {
   // PR 未選択かつ 1040px 未満（右サイドバーを広げた状態など）では右に黒い空白を作らず一覧を全幅表示する
   const fullListWithoutPr = !hasPr && W < 1040
 
-  let useRail =
-    !fullListWithoutPr &&
-    mode !== 'xs' &&
-    (state.leftRailForced === true ||
-      (state.leftRailForced === null && mode === 'l' && hasPr))
+  const wantLeftW = clampNumber(state.prefs.wantLeftWidth, LEFT_MIN_WIDTH, LEFT_MAX_WIDTH)
+  const canUseRail = !fullListWithoutPr && mode !== 'xs'
+  // 利用者が明示的に開閉していないときだけ、作業領域が狭すぎる幅で一覧を自動的に畳む
+  const autoRail =
+    state.leftRailForced === null && hasPr && W - wantLeftW - 5 < MAIN_AUTO_RAIL_FLOOR
+  const useRail = canUseRail && (state.leftRailForced === true || autoRail)
 
-  let leftW = useRail
-    ? 44
-    : Math.min(LEFT_MAX_WIDTH, Math.max(LEFT_MIN_WIDTH, state.prefs.wantLeftWidth))
-  let rightW =
-    mode === 'xs' || mode === 'm'
-      ? 0
-      : Math.min(540, Math.max(350, state.prefs.wantRightWidth))
-  let treePinned = mode === 'xxl' && hasPr
-  let treeW = treePinned ? 220 : 0
-
-  const CODE_FLOOR = 520
-  const OVERHEAD = 128
-
-  const calcCodeW = () =>
-    W - leftW - rightW - treeW - (useRail ? 0 : 5) - (rightW > 0 ? 5 : 0) - OVERHEAD
-
-  // PR 詳細表示中のみ中央コード幅確保の自動圧縮を行う（PR 未選択時に左カラムを無意味に縮めない）
-  if (hasPr && mode !== 'xs' && mode !== 'm') {
-    if (calcCodeW() < CODE_FLOOR && treePinned) {
-      treePinned = false
-      treeW = 0
-    }
-    if (calcCodeW() < CODE_FLOOR && rightW > 350) {
-      rightW = Math.max(350, rightW - (CODE_FLOOR - calcCodeW()))
-    }
-    if (calcCodeW() < CODE_FLOOR && !useRail && leftW > LEFT_MIN_WIDTH) {
-      leftW = Math.max(LEFT_MIN_WIDTH, leftW - (CODE_FLOOR - calcCodeW()))
-    }
-    if (calcCodeW() < CODE_FLOOR && !useRail && state.leftRailForced !== false) {
-      useRail = true
-      leftW = 44
-    }
-  }
+  const leftW = useRail ? LEFT_RAIL_WIDTH : wantLeftW
+  // 作業領域（上段コード + 下段）の幅。3 列目がなくなったため、ツリーの固定と下段の 2 列化はこの幅だけで決まる
+  const mainW = mode === 'xs' ? W : Math.max(0, W - leftW - (useRail ? 0 : 5))
+  const treePinned = mode !== 'xs' && hasPr && mainW >= TREE_PIN_MIN_MAIN_WIDTH
+  const lowerSplit = mode !== 'xs' && mainW >= LOWER_SPLIT_MIN_MAIN_WIDTH
 
   root.dataset.layout = mode
   root.dataset.fullList = fullListWithoutPr ? '1' : '0'
   root.dataset.leftRail = useRail ? '1' : '0'
   root.dataset.treeMode = treePinned ? 'pinned' : 'popover'
-  root.dataset.treeOpen = state.treeOpen ? '1' : '0'
-  root.dataset.mpane = state.mediumPane
-  root.dataset.xspane = hasPr ? 'detail' : 'list'
-  root.dataset.notes = state.prefs.showAiNotes ? 'on' : 'off'
-  root.dataset.wrap = state.prefs.wrapDiff ? 'on' : 'off'
+  // xs はヘッダーの 3 タブで 1 ペインだけを出すため、下段のタブ切り替え（tabs）とは別のモードにする。
+  // tabs のままにすると、下段タブ用の表示制御が xs の「コメント」ペインまで隠してしまう。
+  root.dataset.lowerMode = mode === 'xs' ? 'single' : lowerSplit ? 'split' : 'tabs'
+  applySharedDataset()
 
   root.style.setProperty('--w-left', `${leftW}px`)
-  root.style.setProperty('--w-right', `${rightW}px`)
-  root.style.setProperty('--w-tree', `${treeW}px`)
+  root.style.setProperty('--w-tree', `${treePinned ? TREE_PINNED_WIDTH : 0}px`)
 }
 
 // --------------------------------------------------------------------------- State & Actions
@@ -625,9 +842,11 @@ async function openPrDetail(
     state.expandedOverviewKeys.clear()
     state.openLineDraftKey = null
     state.linkedTarget = null
-    state.rightTab = 'summary'
+    state.lowerTab = 'summary'
     state.timelineAuthorFilter = null
     state.openTimelineReplyThreadId = null
+    state.showResolvedInTimeline = false
+    state.expandedTimelineThreadIds.clear()
     state.mediumPane = options?.reveal ? 'diff' : 'summary'
   }
   if (options?.reveal) {
@@ -700,6 +919,8 @@ async function openPrDetail(
 
 async function loadDeferredFilePatch(prKey: string, file: PrChangedFile): Promise<void> {
   if (!file.patchDeferred || state.loadingPatchFile === file.filename) return
+  const actionKey = `load-patch:${file.filename}`
+  if (!beginSharedAction(actionKey, '読み込み中...')) return
   state.loadingPatchFile = file.filename
   render()
   try {
@@ -730,6 +951,7 @@ async function loadDeferredFilePatch(prKey: string, file: PrChangedFile): Promis
       }
     }
   } finally {
+    endSharedAction(actionKey)
     if (state.loadingPatchFile === file.filename) {
       state.loadingPatchFile = null
     }
@@ -756,7 +978,8 @@ function revealInCenterDiff(params: {
     }
   }
 
-  if (state.layoutMode === 'm' || state.layoutMode === 'xs') {
+  // 760px 以上は上段のコードが常に見えているためペインを切り替えない。1 ペインの xs だけ差分へ切り替える。
+  if (state.layoutMode === 'xs') {
     state.mediumPane = 'diff'
   }
   state.treeOpen = false
@@ -864,6 +1087,11 @@ function upsertFindingToStack(findingKey: string, finding: AiFinding): void {
   state.pendingStacksByPr[prKey] = list
   state.stackDockExpanded = true
   syncPrStackToWorker(prKey, true)
+  flashFeedback(
+    existingIdx >= 0
+      ? `stack-finding-updated:${findingKey}`
+      : `stack-finding-added:${findingKey}`
+  )
   render()
 }
 
@@ -907,6 +1135,8 @@ function addDiffLineCommentToStack(
   state.openLineDraftKey = null
   state.stackDockExpanded = true
   syncPrStackToWorker(prKey, true)
+  // 入力欄は追加と同時に閉じるため、結果は下部ドックの見出しに出す
+  flashFeedback('stack-added')
   render()
 }
 
@@ -933,11 +1163,93 @@ function saveEditedStackItem(prKey: string, stackId: string): void {
   render()
 }
 
+// --------------------------------------------------------------------------- Pending Actions & Feedback
+
+function isActionPending(key: string): boolean {
+  return Object.hasOwn(state.pendingActions, key)
+}
+
+function hasPendingActions(): boolean {
+  return Object.keys(state.pendingActions).length > 0
+}
+
+/**
+ * GitHub へ書き込む操作の開始を記録する。
+ * state.busy は書き込みを同時に 1 つしか走らせないための排他で、pendingActions はどのボタンが実行中かを示す表示用。
+ * 排他に引っかかったときは false を返す。押したのに何も起きないように見えるのを避けるため、理由をバナーで伝える。
+ */
+function beginExclusiveAction(key: string, busyLabel: string): boolean {
+  if (state.busy || isActionPending(key)) {
+    state.banner = {
+      tone: 'warning',
+      message: '別の操作を実行中です。完了してからもう一度実行してください。'
+    }
+    render()
+    return false
+  }
+  state.busy = true
+  state.pendingActions[key] = busyLabel
+  return true
+}
+
+function endExclusiveAction(key: string): void {
+  state.busy = false
+  delete state.pendingActions[key]
+}
+
+/** 排他を取らない操作（読み取りや AI の起動）用。同じキーの二重起動だけを防ぐ。 */
+function beginSharedAction(key: string, busyLabel: string): boolean {
+  if (isActionPending(key)) return false
+  state.pendingActions[key] = busyLabel
+  return true
+}
+
+function endSharedAction(key: string): void {
+  delete state.pendingActions[key]
+}
+
+function spinnerLabelHtml(label: string): string {
+  return `<span class="btn-spinner" aria-hidden="true"></span><span>${esc(label)}</span>`
+}
+
+/** 実行中ならスピナー付きの実行中ラベルを、そうでなければ通常のラベルを返す。 */
+function actionLabelHtml(key: string, idleLabel: string): string {
+  return isActionPending(key) ? spinnerLabelHtml(state.pendingActions[key]) : esc(idleLabel)
+}
+
+/** 実行中のボタンを押せなくするための属性。同じ操作の二重送信を UI 側でも止める。 */
+function actionBusyAttrs(key: string): string {
+  return isActionPending(key) ? ' disabled aria-busy="true"' : ''
+}
+
+const FLASH_FEEDBACK_MS = 1400
+let flashFeedbackTimer = 0
+
+/**
+ * 同期的に終わる操作（整形・スタック追加など）の結果を、押したボタンの横に短時間だけ表示する。
+ * 消すときは再描画せず DOM から直接外す。入力中に再描画を走らせるとカーソル位置や IME の変換が乱れるため。
+ */
+function flashFeedback(key: string): void {
+  state.flashFeedbackKey = key
+  if (flashFeedbackTimer) window.clearTimeout(flashFeedbackTimer)
+  flashFeedbackTimer = window.setTimeout(() => {
+    flashFeedbackTimer = 0
+    state.flashFeedbackKey = null
+    for (const el of document.querySelectorAll('[data-flash-pill]')) {
+      el.remove()
+    }
+  }, FLASH_FEEDBACK_MS)
+}
+
+function flashPillHtml(key: string, label: string): string {
+  if (state.flashFeedbackKey !== key) return ''
+  return `<span class="flash-pill" data-flash-pill="1" role="status">✓ ${esc(label)}</span>`
+}
+
 // --------------------------------------------------------------------------- GitHub RPC Handlers
 
 async function handleRefresh(): Promise<void> {
-  if (state.busy) return
-  state.busy = true
+  if (!beginExclusiveAction('refresh', '同期中...')) return
   state.banner = null
   render()
   try {
@@ -962,12 +1274,15 @@ async function handleRefresh(): Promise<void> {
       message: `同期エラー: ${err instanceof Error ? err.message : String(err)}`
     }
   } finally {
-    state.busy = false
+    endExclusiveAction('refresh')
     render()
   }
 }
 
 async function handleRunAiCheck(prKey: string, refreshNotion = false): Promise<void> {
+  const actionKey = `run-ai:${prKey}`
+  if (!beginSharedAction(actionKey, 'AI解析中...')) return
+  render()
   try {
     const res = await orca.plugin.request('pr.runAiCheck', { prKey, refreshNotion })
     if (state.selectedPrKey === prKey) {
@@ -989,19 +1304,20 @@ async function handleRunAiCheck(prKey: string, refreshNotion = false): Promise<v
         )
       }
     }
-    render()
   } catch (err) {
     state.banner = {
       tone: 'danger',
       message: `AI チェック起動失敗: ${err instanceof Error ? err.message : String(err)}`
     }
+  } finally {
+    endSharedAction(actionKey)
     render()
   }
 }
 
 async function handleAssignSelf(prKey: string): Promise<void> {
-  if (state.busy) return
-  state.busy = true
+  const actionKey = `assign-self:${prKey}`
+  if (!beginExclusiveAction(actionKey, 'アサイン中...')) return
   render()
   try {
     const res = await orca.plugin.request('pr.assignSelf', { prKey }, { timeoutMs: 90_000 })
@@ -1021,14 +1337,14 @@ async function handleAssignSelf(prKey: string): Promise<void> {
       message: `アサイン失敗: ${err instanceof Error ? err.message : String(err)}`
     }
   } finally {
-    state.busy = false
+    endExclusiveAction(actionKey)
     render()
   }
 }
 
 async function handleApplyPreset(prKey: string, presetId: string): Promise<void> {
-  if (state.busy) return
-  state.busy = true
+  const actionKey = `apply-preset:${prKey}:${presetId}`
+  if (!beginExclusiveAction(actionKey, 'セット中...')) return
   render()
   try {
     const res = await orca.plugin.request(
@@ -1053,16 +1369,16 @@ async function handleApplyPreset(prKey: string, presetId: string): Promise<void>
       message: `レビュアー設定失敗: ${err instanceof Error ? err.message : String(err)}`
     }
   } finally {
-    state.busy = false
+    endExclusiveAction(actionKey)
     render()
   }
 }
 
 async function handleSubmitBatchReview(): Promise<void> {
-  if (state.busy) return
   const det = state.detail
   if (!det) return
   const prKey = det.summary.key
+  const actionKey = `submit-review:${prKey}`
   const isAuthor = det.summary.roles.isAuthor
   const event = isAuthor ? 'COMMENT' : getReviewEventForPr(det.summary, state.analysis)
   const rawReviewDraft = state.reviewDraftsByPr[prKey] || ''
@@ -1105,12 +1421,13 @@ async function handleSubmitBatchReview(): Promise<void> {
     }
   }
 
+  if (!beginExclusiveAction(actionKey, 'レビュー送信中...')) return
+
   const clientRequestId =
     state.pendingSubmitRequestIdByPr[prKey] ||
     `sub:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`
   state.pendingSubmitRequestIdByPr[prKey] = clientRequestId
 
-  state.busy = true
   render()
   try {
     const res = await orca.plugin.request(
@@ -1173,20 +1490,20 @@ async function handleSubmitBatchReview(): Promise<void> {
       message: `レビュー一括送信失敗: ${errText}`
     }
   } finally {
-    state.busy = false
+    endExclusiveAction(actionKey)
     render()
   }
 }
 
 async function handlePostGeneralComment(): Promise<void> {
-  if (state.busy) return
   const det = state.detail
   if (!det) return
   const prKey = det.summary.key
   const body = (state.generalCommentDraftsByPr[prKey] || '').trim()
   if (!body) return
 
-  state.busy = true
+  const actionKey = `post-comment:${prKey}`
+  if (!beginExclusiveAction(actionKey, '投稿中...')) return
   render()
   try {
     const res = await orca.plugin.request(
@@ -1206,20 +1523,20 @@ async function handlePostGeneralComment(): Promise<void> {
       message: `コメント投稿失敗: ${err instanceof Error ? err.message : String(err)}`
     }
   } finally {
-    state.busy = false
+    endExclusiveAction(actionKey)
     render()
   }
 }
 
 async function handleReplyThread(threadId: string): Promise<void> {
-  if (state.busy) return
   const det = state.detail
   const body = (state.threadReplyDrafts[threadId] || '').trim()
   if (!det || !body) return
   const targetKey = det.summary.key
   const resolveThread = Boolean(state.threadResolveFlags[threadId])
 
-  state.busy = true
+  const actionKey = `reply-thread:${threadId}`
+  if (!beginExclusiveAction(actionKey, '送信中...')) return
   render()
   try {
     const res = await orca.plugin.request(
@@ -1233,6 +1550,8 @@ async function handleReplyThread(threadId: string): Promise<void> {
     if (state.openTimelineReplyThreadId === threadId) {
       state.openTimelineReplyThreadId = null
     }
+    // 返信した直後に自分の返信が折りたたまれて見えなくなるのを避けるため、返信一覧を開いておく
+    state.expandedTimelineThreadIds.add(threadId)
     state.banner = {
       tone: 'success',
       message: resolveThread ? 'スレッドに返信し Resolve しました' : 'スレッドに返信しました'
@@ -1243,17 +1562,17 @@ async function handleReplyThread(threadId: string): Promise<void> {
       message: `返信失敗: ${err instanceof Error ? err.message : String(err)}`
     }
   } finally {
-    state.busy = false
+    endExclusiveAction(actionKey)
     render()
   }
 }
 
 async function handleToggleThreadResolved(threadId: string, resolved: boolean): Promise<void> {
-  if (state.busy) return
   const det = state.detail
   if (!det) return
   const targetKey = det.summary.key
-  state.busy = true
+  const actionKey = `resolve-thread:${threadId}`
+  if (!beginExclusiveAction(actionKey, resolved ? 'Resolve中...' : '解除中...')) return
   render()
   try {
     const res = await orca.plugin.request(
@@ -1263,15 +1582,27 @@ async function handleToggleThreadResolved(threadId: string, resolved: boolean): 
     )
     applySnapshot(res.snapshot)
     if (state.selectedPrKey === targetKey) state.detail = res.detail
+    state.banner = {
+      tone: 'success',
+      message: resolved
+        ? state.showResolvedInTimeline
+          ? 'スレッドを Resolve しました'
+          : 'スレッドを Resolve しました（「解決済みを表示」で再表示できます）'
+        : 'スレッドの Resolve を解除しました'
+    }
   } catch (err) {
     state.banner = {
       tone: 'danger',
       message: `スレッド状態更新失敗: ${err instanceof Error ? err.message : String(err)}`
     }
   } finally {
-    state.busy = false
+    endExclusiveAction(actionKey)
     render()
   }
+}
+
+function presetSaveActionKey(presetId: string | undefined | null): string {
+  return `save-preset:${presetId || 'new'}`
 }
 
 async function handleSavePresetDirect(params?: {
@@ -1295,10 +1626,11 @@ async function handleSavePresetDirect(params?: {
     return
   }
 
-  state.busy = true
+  const editId = params ? params.id : state.presetEditId
+  const actionKey = presetSaveActionKey(editId)
+  if (!beginExclusiveAction(actionKey, '保存中...')) return
   render()
   try {
-    const editId = params ? params.id : state.presetEditId
     const res = await orca.plugin.request('presets.save', {
       preset: {
         ...(editId ? { id: editId } : {}),
@@ -1322,35 +1654,46 @@ async function handleSavePresetDirect(params?: {
       message: `プリセット保存失敗: ${err instanceof Error ? err.message : String(err)}`
     }
   } finally {
-    state.busy = false
+    endExclusiveAction(actionKey)
     render()
   }
 }
 
 async function handleDeletePreset(presetId: string): Promise<void> {
-  state.busy = true
+  const actionKey = `delete-preset:${presetId}`
+  if (!beginExclusiveAction(actionKey, '削除中...')) return
   render()
   try {
     const res = await orca.plugin.request('presets.delete', { presetId })
     applySnapshot(res.snapshot)
+    state.banner = { tone: 'success', message: 'プリセットを削除しました' }
   } catch (err) {
     state.banner = {
       tone: 'danger',
       message: `削除失敗: ${err instanceof Error ? err.message : String(err)}`
     }
   } finally {
-    state.busy = false
+    endExclusiveAction(actionKey)
     render()
   }
 }
 
 async function handleMarkAllRead(): Promise<void> {
+  if (!beginSharedAction('mark-all-read', '処理中...')) return
+  render()
   try {
     const res = await orca.plugin.request('notifications.markRead', { all: true })
     applySnapshot(res.snapshot)
+    state.banner = { tone: 'success', message: '未読通知をクリアしました' }
+  } catch (err) {
+    // 既読化は次回同期でも再試行されるが、押した結果が分からないままにしないため失敗も伝える
+    state.banner = {
+      tone: 'danger',
+      message: `未読クリア失敗: ${err instanceof Error ? err.message : String(err)}`
+    }
+  } finally {
+    endSharedAction('mark-all-read')
     render()
-  } catch {
-    // 次回同期に委ねる
   }
 }
 
@@ -1549,49 +1892,71 @@ async function confirmReviewerPicker(alsoSaveDefault = false): Promise<void> {
     return
   }
 
-  if (alsoSaveDefault && selectedLogins.length > 0) {
-    // ユーザーが独自名で作成した別プリセット（「backend」等）を勝手に上書きせず、デフォルトプリセットのみ更新する
-    const defaultPresetId = `preset:default:${repo.toLowerCase()}`
-    const existingDefault = state.snapshot?.presets.find(
-      (p) =>
-        p.id === defaultPresetId ||
-        (p.repo.toLowerCase() === repo.toLowerCase() && p.label === 'デフォルトレビュアー')
-    )
-    await handleSavePresetDirect({
-      id: existingDefault?.id || defaultPresetId,
-      repo,
-      label: 'デフォルトレビュアー',
-      reviewers: selectedLogins
-    })
-  }
-
+  const willSaveDefault = alsoSaveDefault && selectedLogins.length > 0
   const add = selectedLogins.filter((l) => !baseline.has(l.toLowerCase()))
   const remove = Array.from(baseline).filter((l) => !stagedSnapshot.has(l))
-  if (add.length === 0 && remove.length === 0) return
+  if (!willSaveDefault && add.length === 0 && remove.length === 0) return
 
-  state.busy = true
+  // ピッカーは確定と同時に閉じるため、処理中であることは PR ヘッダーの「レビュアー ⚙」ボタンに出す。
+  // デフォルト保存とレビュー依頼の更新を 1 つの操作として扱い、2 つの RPC の間でボタンが一瞬戻らないようにする。
+  const actionKey = `update-reviewers:${prKey}`
+  if (!beginExclusiveAction(actionKey, '保存中...')) return
   render()
+
+  const notes: string[] = []
+  const errors: string[] = []
   try {
-    const res = await orca.plugin.request(
-      'pr.updateReviewRequests',
-      { prKey, add, remove },
-      { timeoutMs: 90_000 }
-    )
-    applySnapshot(res.snapshot)
-    if (res.detail && state.selectedPrKey === prKey) {
-      state.detail = res.detail
+    if (willSaveDefault) {
+      // ユーザーが独自名で作成した別プリセット（「backend」等）を勝手に上書きせず、デフォルトプリセットのみ更新する
+      const defaultPresetId = `preset:default:${repo.toLowerCase()}`
+      const existingDefault = state.snapshot?.presets.find(
+        (p) =>
+          p.id === defaultPresetId ||
+          (p.repo.toLowerCase() === repo.toLowerCase() && p.label === 'デフォルトレビュアー')
+      )
+      try {
+        const saved = await orca.plugin.request('presets.save', {
+          preset: {
+            id: existingDefault?.id || defaultPresetId,
+            repo,
+            label: 'デフォルトレビュアー',
+            reviewers: selectedLogins
+          }
+        })
+        applySnapshot(saved.snapshot)
+        notes.push(`${repo} の「デフォルトレビュアー」(${selectedLogins.length}名) を保存しました`)
+      } catch (err) {
+        // デフォルトの保存に失敗しても、この PR へのレビュー依頼は続けて反映する
+        errors.push(`プリセット保存失敗: ${err instanceof Error ? err.message : String(err)}`)
+      }
     }
-    state.banner = {
-      tone: 'success',
-      message: `レビュアーを更新しました${res.added.length > 0 ? ` (+${res.added.join(', ')})` : ''}${res.removed.length > 0 ? ` (-${res.removed.join(', ')})` : ''}`
+
+    if (add.length > 0 || remove.length > 0) {
+      try {
+        const res = await orca.plugin.request(
+          'pr.updateReviewRequests',
+          { prKey, add, remove },
+          { timeoutMs: 90_000 }
+        )
+        applySnapshot(res.snapshot)
+        if (res.detail && state.selectedPrKey === prKey) {
+          state.detail = res.detail
+        }
+        notes.unshift(
+          `レビュアーを更新しました${res.added.length > 0 ? ` (+${res.added.join(', ')})` : ''}${res.removed.length > 0 ? ` (-${res.removed.join(', ')})` : ''}`
+        )
+      } catch (err) {
+        errors.unshift(`レビュアー更新失敗: ${err instanceof Error ? err.message : String(err)}`)
+      }
     }
-  } catch (err) {
-    state.banner = {
-      tone: 'danger',
-      message: `レビュアー更新失敗: ${err instanceof Error ? err.message : String(err)}`
+
+    if (errors.length > 0) {
+      state.banner = { tone: 'danger', message: [...errors, ...notes].join(' / ') }
+    } else if (notes.length > 0) {
+      state.banner = { tone: 'success', message: notes.join(' / ') }
     }
   } finally {
-    state.busy = false
+    endExclusiveAction(actionKey)
     render()
   }
 }
@@ -1917,6 +2282,9 @@ function renderPrCardHtml(
     Boolean(viewer) && pr.assignees.some((a) => a.toLowerCase() === viewer!.toLowerCase())
   const aiRunning = pr.aiStatus === 'running' || pr.aiStatus === 'queued'
   const stackedCount = getStackForPr(pr.key).length
+  const runAiKey = `run-ai:${pr.key}`
+  const assignKey = `assign-self:${pr.key}`
+  const aiBusy = aiRunning || isActionPending(runAiKey)
 
   const unreadBadges: string[] = []
   if (pr.unread.neverViewed) unreadBadges.push(`<span class="pill unread-label">未読</span>`)
@@ -1935,8 +2303,10 @@ function renderPrCardHtml(
       ? presets
           .slice(0, 1)
           .map(
-            (p) =>
-              `<button type="button" class="btn xs" data-action="apply-preset" data-pr="${esc(pr.key)}" data-preset="${esc(p.id)}" title="${esc(p.reviewers.join(', '))}">${esc(p.label)}をセット</button>`
+            (p) => {
+              const applyKey = `apply-preset:${pr.key}:${p.id}`
+              return `<button type="button" class="btn xs" data-action="apply-preset" data-pr="${esc(pr.key)}" data-preset="${esc(p.id)}" title="${esc(p.reviewers.join(', '))}"${actionBusyAttrs(applyKey)}>${actionLabelHtml(applyKey, `${p.label}をセット`)}</button>`
+            }
           )
           .join('')
       : ''
@@ -1968,12 +2338,12 @@ function renderPrCardHtml(
 
       <div class="pr-card-top">
         <div class="badges-row">
-          <button type="button" class="btn xs ghost" data-action="run-ai" data-pr="${esc(pr.key)}" ${aiRunning ? 'disabled' : ''}>${aiRunning ? 'AI実行中' : 'AIチェック'}</button>
+          <button type="button" class="btn xs ghost" data-action="run-ai" data-pr="${esc(pr.key)}" ${aiBusy ? 'disabled aria-busy="true"' : ''}>${aiBusy ? spinnerLabelHtml('AI解析中...') : 'AIチェック'}</button>
         </div>
         <div class="badges-row">
           ${
             pr.roles.isAuthor && !isSelfAssigned
-              ? `<button type="button" class="btn xs" data-action="assign-self" data-pr="${esc(pr.key)}">自分アサイン</button>`
+              ? `<button type="button" class="btn xs" data-action="assign-self" data-pr="${esc(pr.key)}"${actionBusyAttrs(assignKey)}>${actionLabelHtml(assignKey, '自分アサイン')}</button>`
               : ''
           }
           ${presetButtons}
@@ -2045,8 +2415,9 @@ function renderPresetsAndNotificationsHtml(snap: DashboardSnapshot): string {
               class="btn xs"
               data-action="open-preset-member-picker"
               data-preset="${esc(p.id)}"
-            >メンバー検索で編集</button>
-            <button type="button" class="btn xs ghost" data-action="delete-preset" data-preset="${esc(p.id)}">削除</button>
+              ${actionBusyAttrs(presetSaveActionKey(p.id))}
+            >${actionLabelHtml(presetSaveActionKey(p.id), 'メンバー検索で編集')}</button>
+            <button type="button" class="btn xs ghost" data-action="delete-preset" data-preset="${esc(p.id)}"${actionBusyAttrs(`delete-preset:${p.id}`)}>${actionLabelHtml(`delete-preset:${p.id}`, '削除')}</button>
           </div>
         </div>
         <div class="badges-row">
@@ -2099,7 +2470,8 @@ function renderPresetsAndNotificationsHtml(snap: DashboardSnapshot): string {
           type="button"
           class="btn primary"
           data-action="open-new-preset-picker"
-        >メンバーを検索して設定 ⚙</button>
+          ${actionBusyAttrs(presetSaveActionKey(null))}
+        >${actionLabelHtml(presetSaveActionKey(null), 'メンバーを検索して設定 ⚙')}</button>
       </div>
       ${presetRows}
     </div>
@@ -2107,7 +2479,7 @@ function renderPresetsAndNotificationsHtml(snap: DashboardSnapshot): string {
     <div class="section-card">
       <div class="pr-card-top">
         <h3 class="section-card-title">通知・アクティビティ履歴</h3>
-        ${snap.unreadTotal > 0 ? `<button type="button" class="btn xs" data-action="mark-all-read">すべて既読にする</button>` : ''}
+        ${snap.unreadTotal > 0 || isActionPending('mark-all-read') ? `<button type="button" class="btn xs" data-action="mark-all-read"${actionBusyAttrs('mark-all-read')}>${actionLabelHtml('mark-all-read', 'すべて既読にする')}</button>` : ''}
       </div>
       ${notifRows}
     </div>
@@ -2283,6 +2655,8 @@ function renderInlineThreadHtml(
 ): string {
   const draft = state.threadReplyDrafts[thread.id] ?? ''
   const resolveChecked = Boolean(state.threadResolveFlags[thread.id])
+  const resolveKey = `resolve-thread:${thread.id}`
+  const replyKey = `reply-thread:${thread.id}`
   const isCollapsedResolved =
     thread.isResolved && !state.expandedOverviewKeys.has(`thread:${thread.id}`)
 
@@ -2296,7 +2670,7 @@ function renderInlineThreadHtml(
             <button type="button" class="btn xs ghost" data-action="toggle-ov-expand" data-ov-key="thread:${esc(thread.id)}">開く</button>
             ${
               thread.viewerCanUnresolve !== false
-                ? `<button type="button" class="btn xs ghost" data-action="set-thread-resolved" data-thread="${esc(thread.id)}" data-resolved="0">Unresolve</button>`
+                ? `<button type="button" class="btn xs ghost" data-action="set-thread-resolved" data-thread="${esc(thread.id)}" data-resolved="0"${actionBusyAttrs(resolveKey)}>${actionLabelHtml(resolveKey, 'Unresolve')}</button>`
                 : ''
             }
           </div>
@@ -2323,7 +2697,7 @@ function renderInlineThreadHtml(
                     <span class="pill ${validityBadge.tone}">AI妥当性: ${esc(validityBadge.label)}</span>
                     ${
                       ev.draftReply
-                        ? `<button type="button" class="btn xs" data-action="insert-comment-reply" data-thread="${esc(thread.id)}" data-comment-id="${esc(ev.commentId)}">AI 返信案をセット</button>`
+                        ? `<span class="badges-row">${flashPillHtml(`insert-reply:${ev.commentId}`, 'セットしました')}<button type="button" class="btn xs" data-action="insert-comment-reply" data-thread="${esc(thread.id)}" data-comment-id="${esc(ev.commentId)}">AI 返信案をセット</button></span>`
                         : ''
                     }
                   </div>
@@ -2344,10 +2718,10 @@ function renderInlineThreadHtml(
           ${
             thread.isResolved
               ? thread.viewerCanUnresolve !== false
-                ? `<button type="button" class="btn xs ghost" data-action="set-thread-resolved" data-thread="${esc(thread.id)}" data-resolved="0">Unresolve</button>`
+                ? `<button type="button" class="btn xs ghost" data-action="set-thread-resolved" data-thread="${esc(thread.id)}" data-resolved="0"${actionBusyAttrs(resolveKey)}>${actionLabelHtml(resolveKey, 'Unresolve')}</button>`
                 : ''
               : thread.viewerCanResolve !== false
-                ? `<button type="button" class="btn xs ghost" data-action="set-thread-resolved" data-thread="${esc(thread.id)}" data-resolved="1">Resolve のみ実行</button>`
+                ? `<button type="button" class="btn xs ghost" data-action="set-thread-resolved" data-thread="${esc(thread.id)}" data-resolved="1"${actionBusyAttrs(resolveKey)}>${actionLabelHtml(resolveKey, 'Resolve のみ実行')}</button>`
                 : ''
           }
         </div>
@@ -2367,8 +2741,9 @@ function renderInlineThreadHtml(
                   : `<span></span>`
               }
               <div class="badges-row">
+                ${flashPillHtml(`format-thread:${thread.id}`, '整形しました')}
                 <button type="button" class="btn xs ghost" data-action="format-thread-draft" data-thread="${esc(thread.id)}">句点整形</button>
-                <button type="button" class="btn xs primary" data-action="send-thread-reply" data-thread="${esc(thread.id)}" ${state.busy ? 'disabled' : ''}>返信</button>
+                <button type="button" class="btn xs primary" data-action="send-thread-reply" data-thread="${esc(thread.id)}"${actionBusyAttrs(replyKey)}>${actionLabelHtml(replyKey, '返信')}</button>
               </div>
             </div>
           `
@@ -2475,11 +2850,7 @@ function renderCenterDiffColumnHtml(
             .join('')
           bodyHtml = `
             <div style="padding:14px">
-              ${
-                state.loadingPatchFile === file.filename
-                  ? `<span class="pr-repo-num">差分を読み込んでいます...</span>`
-                  : `<button type="button" class="btn xs" data-action="load-deferred-patch" data-file="${esc(file.filename)}">差分を読み込む (+${file.additions} / -${file.deletions})</button>`
-              }
+              <button type="button" class="btn xs" data-action="load-deferred-patch" data-file="${esc(file.filename)}"${actionBusyAttrs(`load-patch:${file.filename}`)}>${actionLabelHtml(`load-patch:${file.filename}`, `差分を読み込む (+${file.additions} / -${file.deletions})`)}</button>
             </div>
             ${threadsOnDeferred ? `<div class="d-table">${threadsOnDeferred}</div>` : ''}
           `
@@ -2618,7 +2989,10 @@ function renderCenterDiffColumnHtml(
                         placeholder="指摘や質問を入力... (⌘Enter でスタックに追加 / Esc で閉じる)"
                       >${esc(state.lineCommentDrafts[draftKey] || '')}</textarea>
                       <div class="pr-card-top" style="margin-top:6px">
-                        <button type="button" class="btn xs ghost" data-action="format-line-draft" data-draft-key="${esc(draftKey)}">句点ごとに空行整形</button>
+                        <span class="badges-row">
+                          <button type="button" class="btn xs ghost" data-action="format-line-draft" data-draft-key="${esc(draftKey)}">句点ごとに空行整形</button>
+                          ${flashPillHtml(`format-line:${draftKey}`, '整形しました')}
+                        </span>
                         <div class="badges-row">
                           <button type="button" class="btn xs ghost" data-action="close-line-comment">キャンセル</button>
                           <button
@@ -2656,7 +3030,7 @@ function renderCenterDiffColumnHtml(
             <div class="d-file-head-left" data-action="toggle-diff-file" data-file="${esc(file.filename)}">
               <span class="ft-chevron">${isCollapsed ? '▸' : '▾'}</span>
               ${renderFileTypeIconSvg(file.filename)}
-              <span style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+              <span class="d-file-path">
                 ${dir ? `<span style="color:var(--fg-faint)">${esc(dir)}/</span>` : ''}<strong style="color:var(--fg-strong)">${esc(base)}</strong>
               </span>
               ${renderFileStatusMiniTag(file.status)}
@@ -2681,7 +3055,7 @@ function renderCenterDiffColumnHtml(
     .join('')
 
   return `
-    <section class="col-center">
+    <section class="pane-upper-code">
       <div class="center-toolbar">
         <div class="center-toolbar-left">
           <button type="button" class="btn xs" data-action="toggle-tree-popover">
@@ -2795,7 +3169,7 @@ function renderRightSummaryTabHtml(
         <span>この PR でそもそも何をやったのか</span>
         ${
           vm.format === 'legacy'
-            ? `<button type="button" class="btn xs ghost" data-action="run-ai" data-pr="${esc(prKey)}" title="新しい簡潔形式と5観点チェックで再生成">新形式で再生成 ↻</button>`
+            ? `<button type="button" class="btn xs ghost" data-action="run-ai" data-pr="${esc(prKey)}" title="新しい簡潔形式と5観点チェックで再生成"${actionBusyAttrs(`run-ai:${prKey}`)}>${actionLabelHtml(`run-ai:${prKey}`, '新形式で再生成 ↻')}</button>`
             : ''
         }
       </div>
@@ -2893,8 +3267,8 @@ function renderRightSummaryTabHtml(
     : `<div class="pr-repo-num">※ 5観点チェック（実装場所・セキュリティ・パフォーマンス・既存準拠・仕様整合）は「AI 再チェック」を実行すると表示されます。</div>`
 
   // 見るべき指摘カード（AI自動生成コメント欄 ＋ スタック追加ボタンつき）
-  const showInlineSnippetInRight =
-    state.layoutMode === 'xs' || (state.layoutMode === 'm' && state.mediumPane === 'summary')
+  // 760px 以上では上段のコード差分が同時に見えているため、指摘カード内の抜粋は 1 ペインの xs だけで出す
+  const showInlineSnippetInRight = state.layoutMode === 'xs' 
 
   const renderRightFindingCard = (f: AiFinding, findingKey: string) => {
     const isCrit = f.severity === 'critical'
@@ -2973,7 +3347,10 @@ function renderRightSummaryTabHtml(
         <div class="finding-reply-box">
           <div class="finding-reply-head">
             <span>AI 自動生成レビューコメント案（編集可・即送信されません）</span>
-            <button type="button" class="btn xs ghost" data-action="format-finding-draft" data-finding-key="${esc(findingKey)}">句点整形</button>
+            <span class="badges-row">
+              ${flashPillHtml(`format-finding:${findingKey}`, '整形しました')}
+              <button type="button" class="btn xs ghost" data-action="format-finding-draft" data-finding-key="${esc(findingKey)}">句点整形</button>
+            </span>
           </div>
           <textarea
             class="textarea-input"
@@ -2984,7 +3361,11 @@ function renderRightSummaryTabHtml(
             ${
               stackedEntry
                 ? `
-                  <span class="pill warning">✓ スタック追加済</span>
+                  <span class="badges-row">
+                    <span class="pill warning">✓ スタック追加済</span>
+                    ${flashPillHtml(`stack-finding-added:${findingKey}`, '追加しました')}
+                    ${flashPillHtml(`stack-finding-updated:${findingKey}`, '更新しました')}
+                  </span>
                   <div class="badges-row">
                     <button type="button" class="btn xs ghost" data-action="remove-stack-item" data-stack-id="${esc(stackedEntry.id)}">外す</button>
                     <button type="button" class="btn xs" data-action="stack-finding-comment" data-finding-key="${esc(findingKey)}">文面を更新</button>
@@ -3117,6 +3498,225 @@ function renderRightSummaryTabHtml(
   `
 }
 
+function renderAiValidityCalloutHtml(
+  ev: AiCommentEvaluation | undefined,
+  lang: SyntaxLanguage,
+  target: { threadId?: string }
+): string {
+  if (!ev) return ''
+  const badge = commentValidityBadgeInfo(ev.validity)
+  if (!badge) return ''
+  const insertButton = ev.draftReply
+    ? `<span class="badges-row">
+        ${flashPillHtml(`insert-reply:${ev.commentId}`, 'セットしました')}
+        ${
+          target.threadId
+            ? `<button type="button" class="btn xs" data-action="insert-comment-reply" data-thread="${esc(target.threadId)}" data-open-tl-reply="1" data-comment-id="${esc(ev.commentId)}">返信案をセット</button>`
+            : `<button type="button" class="btn xs" data-action="insert-comment-reply" data-general="1" data-comment-id="${esc(ev.commentId)}">返信案をセット</button>`
+        }
+      </span>`
+    : ''
+  return `
+    <div class="callout-box ${badge.tone}">
+      <div class="pr-card-top">
+        <span class="pill ${badge.tone}">AI妥当性: ${esc(badge.label)}</span>
+        ${insertButton}
+      </div>
+      <div class="md-prose muted">${renderRichAiProseHtml(ev.rationale, lang)}</div>
+    </div>
+  `
+}
+
+/** タイムラインのスレッドカード内に出す返信欄。差分ペインの同じスレッドの入力欄と区別するため data-thread-scope を付ける。 */
+function renderTimelineThreadComposerHtml(item: PrTimelineItem): string {
+  const threadId = item.threadId || ''
+  if (!threadId || item.viewerCanReply === false) return ''
+  const threadDraft = state.threadReplyDrafts[threadId] ?? ''
+  const resolveChecked = Boolean(state.threadResolveFlags[threadId])
+  const replyKey = `reply-thread:${threadId}`
+  return `
+    <div class="tl-thread-composer">
+      <textarea class="textarea-input" rows="2" data-thread-input="${esc(threadId)}" data-thread-scope="tl" placeholder="このスレッドへ返信...">${esc(threadDraft)}</textarea>
+      <div class="pr-card-top">
+        ${
+          !item.isResolved && item.viewerCanResolve !== false
+            ? `<label class="author-inline">
+                <input type="checkbox" data-thread-resolve="${esc(threadId)}" ${resolveChecked ? 'checked' : ''} />
+                <span class="pr-repo-num">返信と同時に Resolve</span>
+              </label>`
+            : `<span></span>`
+        }
+        <div class="badges-row">
+          ${flashPillHtml(`format-thread-tl:${threadId}`, '整形しました')}
+          <button type="button" class="btn xs ghost" data-action="format-thread-draft" data-thread="${esc(threadId)}" data-thread-scope="tl">句点整形</button>
+          <button type="button" class="btn xs primary" data-action="send-thread-reply" data-thread="${esc(threadId)}"${actionBusyAttrs(replyKey)}>${actionLabelHtml(replyKey, '返信')}</button>
+        </div>
+      </div>
+    </div>
+  `
+}
+
+function renderTimelineThreadItemHtml(
+  item: PrTimelineItem,
+  evalMap: Map<string, AiCommentEvaluation>,
+  dominantLang: SyntaxLanguage,
+  activeAuthorFilter: string | null
+): string {
+  const threadId = item.threadId || ''
+  const root = item.rootComment
+  if (!threadId || !root) return ''
+  const replies = item.replies ?? []
+  const commentCount = item.commentCount ?? replies.length + 1
+  const itemLang = item.path ? detectSyntaxLanguage(item.path) || dominantLang : dominantLang
+  const filterLower = (activeAuthorFilter || '').toLowerCase()
+  const isExpanded = state.expandedTimelineThreadIds.has(threadId)
+  const isComposerOpen = isExpanded || state.openTimelineReplyThreadId === threadId
+  const resolveKey = `resolve-thread:${threadId}`
+
+  const locLabel = item.path
+    ? `${baseNameOf(item.path)}${item.line ? `:L${item.line}` : ''}`
+    : ''
+
+  const resolveButtonHtml = item.isResolved
+    ? item.viewerCanUnresolve !== false
+      ? `<button type="button" class="btn xs ghost" data-action="set-thread-resolved" data-thread="${esc(threadId)}" data-resolved="0"${actionBusyAttrs(resolveKey)}>${actionLabelHtml(resolveKey, '↺ Unresolve')}</button>`
+      : ''
+    : item.viewerCanResolve !== false
+      ? `<button type="button" class="btn xs" data-action="set-thread-resolved" data-thread="${esc(threadId)}" data-resolved="1"${actionBusyAttrs(resolveKey)}>${actionLabelHtml(resolveKey, '✓ Resolve')}</button>`
+      : ''
+
+  const jumpButtonHtml = item.path
+    ? `<div>
+        <button
+          type="button"
+          class="tl-loc-btn"
+          data-action="reveal-diff-line"
+          data-file="${esc(item.path)}"
+          data-side="${item.side ?? 'RIGHT'}"
+          data-line="${item.line ?? ''}"
+          title="${esc(item.path)} の該当コード行を上段のコード差分で開く"
+        >
+          ${renderFileTypeIconSvg(item.path)}
+          <span class="tl-loc-path">${esc(locLabel)}</span>
+          <span class="tl-loc-jump">· コードへジャンプ →</span>
+        </button>
+      </div>`
+    : ''
+
+  let repliesSectionHtml = ''
+  if (replies.length > 0) {
+    const replyAuthors: string[] = []
+    for (const reply of replies) {
+      if (!replyAuthors.some((login) => login.toLowerCase() === reply.authorLogin.toLowerCase())) {
+        replyAuthors.push(reply.authorLogin)
+      }
+    }
+    const miniAvatarsHtml = replyAuthors
+      .slice(0, 4)
+      .map((login) => renderAvatarImg(login))
+      .join('')
+    const latestReply = replies[replies.length - 1]
+
+    const expandBarHtml = `
+      <button
+        type="button"
+        class="tl-thread-expand-bar ${isExpanded ? 'expanded' : ''}"
+        data-action="toggle-tl-thread-expand"
+        data-thread="${esc(threadId)}"
+        aria-expanded="${isExpanded ? 'true' : 'false'}"
+      >
+        <span class="tl-mini-avatars">${miniAvatarsHtml}</span>
+        <span class="tl-expand-label">${
+          isExpanded
+            ? `▾ 返信を折りたたむ（全${commentCount}件）`
+            : `▸ ${replies.length}件の返信を表示（全${commentCount}件のコメント）`
+        }</span>
+        <span class="tl-expand-time">最新 ${esc(formatRelativeTime(latestReply.createdAt))}</span>
+      </button>
+    `
+
+    const repliesHtml = isExpanded
+      ? `<div class="tl-thread-replies">
+          ${replies
+            .map((reply) => {
+              const isMatch = Boolean(filterLower) && reply.authorLogin.toLowerCase() === filterLower
+              return `
+                <div class="tl-reply ${isMatch ? 'is-match' : ''}">
+                  <div class="tl-reply-head">
+                    <span class="author-inline">${renderAvatarImg(reply.authorLogin, 'md')}<strong>${esc(reply.authorLogin)}</strong></span>
+                    <span class="pr-repo-num">${esc(formatRelativeTime(reply.createdAt))}</span>
+                  </div>
+                  ${
+                    reply.body.trim()
+                      ? `<div class="md-prose">${renderSafeMarkdownHtml(reply.body, itemLang)}</div>`
+                      : ''
+                  }
+                  ${renderAiValidityCalloutHtml(evalMap.get(reply.id), itemLang, { threadId })}
+                </div>
+              `
+            })
+            .join('')}
+        </div>`
+      : ''
+
+    repliesSectionHtml = `
+      ${expandBarHtml}
+      ${repliesHtml}
+      ${isComposerOpen ? renderTimelineThreadComposerHtml(item) : ''}
+    `
+  } else if (item.viewerCanReply !== false) {
+    repliesSectionHtml = `
+      <div>
+        <button type="button" class="btn xs ghost" data-action="toggle-tl-thread-reply" data-thread="${esc(threadId)}">${isComposerOpen ? '返信欄を閉じる' : '↩ 返信する'}</button>
+      </div>
+      ${isComposerOpen ? renderTimelineThreadComposerHtml(item) : ''}
+    `
+  }
+
+  return `
+    <article class="tl-item tl-thread" data-tl-thread="${esc(threadId)}">
+      <button
+        type="button"
+        class="tl-node ${item.tone}"
+        data-action="filter-timeline-author"
+        data-author="${esc(root.authorLogin)}"
+        title="@${esc(root.authorLogin)} で絞り込む"
+      >
+        ${renderAvatarImg(root.authorLogin)}
+      </button>
+      <div class="tl-card ${item.tone}">
+        <div class="tl-card-head">
+          <div class="badges-row">
+            <strong class="tl-author">${esc(root.authorLogin)}</strong>
+            <span class="pr-repo-num">${esc(formatRelativeTime(root.createdAt))}</span>
+            <span class="pill ${item.isResolved ? 'success' : 'warning'}">${
+              item.isResolved ? '✓ 解決済み' : '未解決'
+            }${item.isOutdated ? ' (旧行)' : ''}</span>
+            ${
+              item.matchedByReplyOnly && activeAuthorFilter
+                ? `<span class="pill accent">@${esc(activeAuthorFilter)} が返信</span>`
+                : ''
+            }
+          </div>
+          <div class="badges-row tl-thread-actions">${resolveButtonHtml}</div>
+        </div>
+
+        ${jumpButtonHtml}
+
+        ${
+          root.body.trim()
+            ? `<div class="md-prose">${renderSafeMarkdownHtml(root.body, itemLang)}</div>`
+            : ''
+        }
+
+        ${renderAiValidityCalloutHtml(evalMap.get(root.id), itemLang, { threadId })}
+
+        ${repliesSectionHtml}
+      </div>
+    </article>
+  `
+}
+
 function renderRightConversationTabHtml(
   detail: PrDetailData,
   analysis: AiPrAnalysisResult | null,
@@ -3127,10 +3727,12 @@ function renderRightConversationTabHtml(
     (analysis?.commentEvaluations ?? []).map((e) => [e.commentId, e])
   )
   const draft = state.generalCommentDraftsByPr[prKey] || ''
+  const postKey = `post-comment:${prKey}`
 
   const timeline = buildPrActivityTimeline(detail, {
     authorFilter: state.timelineAuthorFilter,
-    sortOrder: state.timelineSortOrder
+    sortOrder: state.timelineSortOrder,
+    includeResolved: state.showResolvedInTimeline
   })
 
   const participantChipsHtml = timeline.participants
@@ -3150,7 +3752,7 @@ function renderRightConversationTabHtml(
           class="tl-actor-btn ${isAct ? 'active' : ''}"
           data-action="filter-timeline-author"
           data-author="${esc(p.login)}"
-          title="@${esc(p.login)} のレビュー・コメントに絞り込む (${p.eventCount}件)"
+          title="@${esc(p.login)} のレビュー・コメント・返信に絞り込む (${p.eventCount}件)"
         >
           ${renderAvatarImg(p.login)}
           <span>${esc(p.login)}</span>
@@ -3161,16 +3763,33 @@ function renderRightConversationTabHtml(
     })
     .join('')
 
+  const resolvedToggleHtml =
+    timeline.resolvedThreadCount > 0 || state.showResolvedInTimeline
+      ? `<button
+          type="button"
+          class="filter-toggle ${state.showResolvedInTimeline ? 'active' : ''}"
+          data-action="toggle-timeline-resolved"
+          title="解決済み (Resolved) のスレッドを表示するか切り替え"
+        >${
+          state.showResolvedInTimeline
+            ? `✓ 解決済みも表示中 (${timeline.resolvedThreadCount})`
+            : `解決済みを表示 (${timeline.resolvedThreadCount})`
+        }</button>`
+      : ''
+
   const filterBarHtml = `
     <section class="tl-filter-card">
       <div class="tl-filter-head">
-        <span>コメント・レビュー参加者（アイコンクリックで絞り込み）</span>
-        <button
-          type="button"
-          class="btn xs ghost"
-          data-action="toggle-timeline-sort"
-          title="時系列の並び順を切り替え"
-        >${state.timelineSortOrder === 'asc' ? '古い順 ↑' : '新しい順 ↓'}</button>
+        <span>参加者（アイコンをクリックして絞り込み）</span>
+        <div class="badges-row">
+          ${resolvedToggleHtml}
+          <button
+            type="button"
+            class="btn xs ghost"
+            data-action="toggle-timeline-sort"
+            title="時系列の並び順を切り替え"
+          >${state.timelineSortOrder === 'asc' ? '古い順 ↑' : '新しい順 ↓'}</button>
+        </div>
       </div>
       ${
         timeline.participants.length > 0
@@ -3188,12 +3807,16 @@ function renderRightConversationTabHtml(
               ${participantChipsHtml}
             </div>
           `
-          : `<div class="pr-repo-num">まだコメントやレビューはありません。</div>`
+          : `<div class="pr-repo-num">${
+              timeline.resolvedThreadCount > 0 && !state.showResolvedInTimeline
+                ? '未解決のコメントやレビューはありません。'
+                : 'まだコメントやレビューはありません。'
+            }</div>`
       }
       ${
         timeline.activeAuthorFilter
           ? `<div class="pr-card-top" style="padding-top:4px;border-top:1px solid var(--border-subtle)">
-              <span class="pr-repo-num"><strong>@${esc(timeline.activeAuthorFilter)}</strong> のアクティビティを表示中 (${timeline.items.length} / ${timeline.totalCount}件)</span>
+              <span class="pr-repo-num"><strong>@${esc(timeline.activeAuthorFilter)}</strong> が発言したレビュー・スレッドを表示中 (${timeline.items.length} / ${timeline.totalCount}件)</span>
               <button type="button" class="btn xs ghost" data-action="filter-timeline-author" data-author="">絞り込み解除</button>
             </div>`
           : ''
@@ -3203,17 +3826,11 @@ function renderRightConversationTabHtml(
 
   const feedItemsHtml = timeline.items
     .map((item) => {
-      const ev = item.commentId ? evalMap.get(item.commentId) : undefined
-      const badge = ev ? commentValidityBadgeInfo(ev.validity) : null
-      const itemLang = item.path ? detectSyntaxLanguage(item.path) || dominantLang : dominantLang
-      const locLabel = item.path
-        ? `${baseNameOf(item.path)}${item.line ? `:L${item.line}` : ''}`
-        : ''
-      const isReplyOpen =
-        Boolean(item.threadId) && state.openTimelineReplyThreadId === item.threadId
-      const threadDraft = item.threadId ? state.threadReplyDrafts[item.threadId] ?? '' : ''
-      const resolveChecked = item.threadId ? Boolean(state.threadResolveFlags[item.threadId]) : false
+      if (item.kind === 'thread') {
+        return renderTimelineThreadItemHtml(item, evalMap, dominantLang, timeline.activeAuthorFilter)
+      }
 
+      const ev = item.commentId ? evalMap.get(item.commentId) : undefined
       const statusPill =
         item.kind === 'review'
           ? `<span class="pill ${item.tone}">${
@@ -3223,11 +3840,7 @@ function renderRightConversationTabHtml(
                   ? '! Changes Requested'
                   : 'Review'
             }</span>`
-          : item.kind === 'thread_comment'
-            ? `<span class="pill ${item.isResolved ? 'success' : 'warning'}">${
-                item.isResolved ? 'Resolved' : '未解決'
-              }${item.isOutdated ? ' (旧行)' : ''}</span>`
-            : `<span class="pill neutral">全体</span>`
+          : `<span class="pill neutral">全体</span>`
 
       return `
         <article class="tl-item">
@@ -3243,124 +3856,44 @@ function renderRightConversationTabHtml(
           <div class="tl-card ${item.tone}">
             <div class="tl-card-head">
               <div class="badges-row">
-                <strong style="color:var(--fg-strong);font-size:12.5px">${esc(item.authorLogin)}</strong>
+                <strong class="tl-author">${esc(item.authorLogin)}</strong>
                 <span class="pr-repo-num">${esc(item.actionLabel)}</span>
                 ${statusPill}
               </div>
               <span class="pr-repo-num">${esc(formatRelativeTime(item.timestampIso))}</span>
             </div>
-
-            ${
-              item.kind === 'thread_comment' && item.path
-                ? `<div>
-                    <button
-                      type="button"
-                      class="tl-loc-btn"
-                      data-action="reveal-diff-line"
-                      data-file="${esc(item.path)}"
-                      data-side="${item.side ?? 'RIGHT'}"
-                      data-line="${item.line ?? ''}"
-                      title="${esc(item.path)} の該当コード行を中央ペインで開く"
-                    >
-                      ${renderFileTypeIconSvg(item.path)}
-                      <span>${esc(locLabel)} をコードで見る →</span>
-                    </button>
-                  </div>`
-                : ''
-            }
-
             ${
               item.body.trim()
-                ? `<div class="md-prose">${renderSafeMarkdownHtml(item.body, itemLang)}</div>`
+                ? `<div class="md-prose">${renderSafeMarkdownHtml(item.body, dominantLang)}</div>`
                 : ''
             }
-
-            ${
-              ev && badge
-                ? `<div class="callout-box ${badge.tone}">
-                    <div class="pr-card-top">
-                      <span class="pill ${badge.tone}">AI妥当性: ${esc(badge.label)}</span>
-                      ${
-                        ev.draftReply
-                          ? item.threadId
-                            ? `<button type="button" class="btn xs" data-action="insert-comment-reply" data-thread="${esc(item.threadId)}" data-open-tl-reply="1" data-comment-id="${esc(ev.commentId)}">返信案をセット</button>`
-                            : `<button type="button" class="btn xs" data-action="insert-comment-reply" data-general="1" data-comment-id="${esc(ev.commentId)}">返信案をセット</button>`
-                          : ''
-                      }
-                    </div>
-                    <div class="md-prose muted">${renderRichAiProseHtml(ev.rationale, itemLang)}</div>
-                  </div>`
-                : ''
-            }
-
-            ${
-              item.kind === 'thread_comment' && item.threadId
-                ? `
-                  <div class="pr-card-top" style="padding-top:2px">
-                    <div class="badges-row">
-                      ${
-                        item.viewerCanReply !== false
-                          ? `<button type="button" class="btn xs ghost" data-action="toggle-tl-thread-reply" data-thread="${esc(item.threadId)}">${isReplyOpen ? '返信欄を閉じる' : '↩ スレッドに返信'}</button>`
-                          : ''
-                      }
-                    </div>
-                    <div class="badges-row">
-                      ${
-                        item.isResolved
-                          ? item.viewerCanUnresolve !== false
-                            ? `<button type="button" class="btn xs ghost" data-action="set-thread-resolved" data-thread="${esc(item.threadId)}" data-resolved="0">Unresolve</button>`
-                            : ''
-                          : item.viewerCanResolve !== false
-                            ? `<button type="button" class="btn xs ghost" data-action="set-thread-resolved" data-thread="${esc(item.threadId)}" data-resolved="1">Resolve</button>`
-                            : ''
-                      }
-                    </div>
-                  </div>
-                  ${
-                    isReplyOpen && item.viewerCanReply !== false
-                      ? `
-                        <div style="display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:1px dashed var(--border)">
-                          <textarea class="textarea-input" rows="2" data-thread-input="${esc(item.threadId)}" placeholder="このスレッドへ返信...">${esc(threadDraft)}</textarea>
-                          <div class="pr-card-top">
-                            ${
-                              !item.isResolved && item.viewerCanResolve !== false
-                                ? `<label class="author-inline">
-                                    <input type="checkbox" data-thread-resolve="${esc(item.threadId)}" ${resolveChecked ? 'checked' : ''} />
-                                    <span class="pr-repo-num">返信と同時に Resolve</span>
-                                  </label>`
-                                : `<span></span>`
-                            }
-                            <div class="badges-row">
-                              <button type="button" class="btn xs ghost" data-action="format-thread-draft" data-thread="${esc(item.threadId)}">句点整形</button>
-                              <button type="button" class="btn xs primary" data-action="send-thread-reply" data-thread="${esc(item.threadId)}" ${state.busy ? 'disabled' : ''}>返信</button>
-                            </div>
-                          </div>
-                        </div>
-                      `
-                      : ''
-                  }
-                `
-                : ''
-            }
+            ${renderAiValidityCalloutHtml(ev, dominantLang, {})}
           </div>
         </article>
       `
     })
     .join('')
 
+  const emptyFeedHtml =
+    timeline.resolvedThreadCount > 0 && !state.showResolvedInTimeline
+      ? `<div class="empty-box">
+          <div>未解決のコメントやレビューはありません</div>
+          <div class="pr-repo-num">解決済みのスレッド ${timeline.resolvedThreadCount}件は「解決済みを表示」で確認できます。</div>
+        </div>`
+      : `<div class="empty-box">表示対象のコメントやレビューはありません</div>`
+
   return `
     ${filterBarHtml}
-    ${
-      timeline.items.length > 0
-        ? `<div class="tl-feed">${feedItemsHtml}</div>`
-        : `<div class="empty-box">表示対象のコメントやレビューはありません</div>`
-    }
+    ${timeline.items.length > 0 ? `<div class="tl-feed">${feedItemsHtml}</div>` : emptyFeedHtml}
     <section class="section-card">
       <h3 class="section-card-title">単発の全体コメントを投稿</h3>
       <textarea id="general-comment-input" class="textarea-input" rows="3" placeholder="PR 全体へのコメントを入力...">${esc(draft)}</textarea>
       <div class="pr-card-top">
-        <button type="button" class="btn xs ghost" data-action="format-general-draft">句点整形</button>
-        <button type="button" class="btn primary" data-action="send-general-comment" ${state.busy ? 'disabled' : ''}>コメントのみ投稿</button>
+        <span class="badges-row">
+          <button type="button" class="btn xs ghost" data-action="format-general-draft">句点整形</button>
+          ${flashPillHtml('format-general', '整形しました')}
+        </span>
+        <button type="button" class="btn primary" data-action="send-general-comment"${actionBusyAttrs(postKey)}>${actionLabelHtml(postKey, 'コメントのみ投稿')}</button>
       </div>
     </section>
   `
@@ -3376,6 +3909,8 @@ function renderReviewStackDockHtml(
   const stack = getStackForPr(prKey)
   const reviewDraft = state.reviewDraftsByPr[prKey] || ''
   const isOpen = state.stackDockExpanded
+  const submitKey = `submit-review:${prKey}`
+  const evLabel = ev === 'APPROVE' ? '承認' : ev === 'REQUEST_CHANGES' ? '修正依頼' : 'コメント'
 
   const stackedCards = stack
     .map((item) => {
@@ -3403,12 +3938,13 @@ function renderReviewStackDockHtml(
       <div class="stack-dock-bar" data-action="toggle-stack-dock">
         <div class="badges-row">
           <span class="ft-chevron">${isOpen ? '▾' : '▸'}</span>
-          <strong style="color:var(--fg-strong);font-size:12.5px">まとめてレビュー送信</strong>
+          <strong class="stack-dock-title">まとめてレビュー送信</strong>
           ${
             stack.length > 0
               ? `<span class="count-circle red">${stack.length}</span><span class="pill warning">スタック中 ${stack.length}件</span>`
               : `<span class="pr-repo-num">スタック 0件</span>`
           }
+          ${flashPillHtml('stack-added', '追加しました')}
         </div>
         <span class="btn xs ${stack.length > 0 ? 'primary' : ''}">${isOpen ? '閉じる' : '開いて送信'}</span>
       </div>
@@ -3444,18 +3980,21 @@ function renderReviewStackDockHtml(
                       : ''
                   }
                   <button type="button" class="btn xs ghost" data-action="format-review-draft">句点整形</button>
+                  ${flashPillHtml('insert-ai-review', 'セットしました')}
+                  ${flashPillHtml('format-review', '整形しました')}
                 </div>
                 <button
                   type="button"
                   class="btn ${ev === 'APPROVE' ? 'success' : ev === 'REQUEST_CHANGES' ? 'danger' : 'primary'}"
                   data-action="submit-batch-review"
-                  ${state.busy ? 'disabled' : ''}
+                  ${actionBusyAttrs(submitKey)}
                 >
-                  ${
+                  ${actionLabelHtml(
+                    submitKey,
                     stack.length > 0
-                      ? `まとめて送信（スタック${stack.length}件＋${ev === 'APPROVE' ? '承認' : ev === 'REQUEST_CHANGES' ? '修正依頼' : 'コメント'}）`
-                      : `レビューを送信 (${ev === 'APPROVE' ? '承認' : ev === 'REQUEST_CHANGES' ? '修正依頼' : 'コメント'})`
-                  }
+                      ? `まとめて送信（スタック${stack.length}件＋${evLabel}）`
+                      : `レビューを送信 (${evLabel})`
+                  )}
                 </button>
               </div>
             </div>
@@ -3472,7 +4011,7 @@ function renderPrMainShellHtml(snap: DashboardSnapshot): string {
       <main class="pr-main-shell">
         <div class="detail-empty">
           <strong>PR が選択されていません</strong>
-          <div>左のリストから PR タイトルをクリック（または ↑↓ キーと Enter）すると、中央にコード差分、右に2分サマリー・承認判定・コメントスタックが表示されます。</div>
+          <div>左のリストから PR タイトルをクリック（または ↑↓ キーと Enter）すると、上段にコード差分、下段の左に2分サマリー・承認判定・コメントスタック、右にコメント履歴が表示されます。</div>
         </div>
       </main>
     `
@@ -3493,8 +4032,14 @@ function renderPrMainShellHtml(snap: DashboardSnapshot): string {
   const aiRunningHere = Boolean(
     (activeJobForPr && activeJobForPr.stage !== 'completed' && activeJobForPr.stage !== 'failed') ||
       summary.aiStatus === 'running' ||
-      summary.aiStatus === 'queued'
+      summary.aiStatus === 'queued' ||
+      isActionPending(`run-ai:${summary.key}`)
   )
+  const updateReviewersKey = `update-reviewers:${summary.key}`
+  // 件数は解決済みの表示設定に合わせる。隠しているスレッドを数に含めると、開いたときの件数と食い違う
+  const timelineCounts = detail
+    ? buildPrActivityTimeline(detail, { includeResolved: state.showResolvedInTimeline })
+    : null
 
   const stackCount = getStackForPr(summary.key).length
   const headerReviewerModel = buildCardReviewerRowModel({
@@ -3554,6 +4099,7 @@ function renderPrMainShellHtml(snap: DashboardSnapshot): string {
           <div class="pane-mode-switch">
             <button type="button" class="filter-toggle ${state.mediumPane === 'summary' ? 'active' : ''}" data-action="set-mpane" data-mpane="summary">サマリー・判定${stackCount > 0 ? ` (${stackCount})` : ''}</button>
             <button type="button" class="filter-toggle ${state.mediumPane === 'diff' ? 'active' : ''}" data-action="set-mpane" data-mpane="diff">差分 (${detail ? detail.files.length : summary.changedFiles})</button>
+            <button type="button" class="filter-toggle ${state.mediumPane === 'comments' ? 'active' : ''}" data-action="set-mpane" data-mpane="comments">コメント (${timelineCounts ? timelineCounts.totalCount : summary.commentCount})</button>
           </div>
           <button
             type="button"
@@ -3561,16 +4107,17 @@ function renderPrMainShellHtml(snap: DashboardSnapshot): string {
             data-action="open-pr-reviewer-picker"
             data-pr="${esc(summary.key)}"
             title="リポジトリメンバーを検索してレビュアーを設定 (ショートカット: q)"
-          >レビュアー ⚙</button>
+            ${actionBusyAttrs(updateReviewersKey)}
+          >${actionLabelHtml(updateReviewersKey, 'レビュアー ⚙')}</button>
           <button
             type="button"
             class="btn xs"
             data-action="run-ai"
             data-pr="${esc(summary.key)}"
             data-refresh-notion="1"
-            ${aiRunningHere ? 'disabled' : ''}
+            ${aiRunningHere ? 'disabled aria-busy="true"' : ''}
             title="${esc(activeJobForPr?.stageLabel || '')}"
-          >${aiRunningHere ? 'AI 解析中...' : state.analysis ? 'AI 再チェック' : 'AI チェック実行'}</button>
+          >${aiRunningHere ? spinnerLabelHtml('AI解析中...') : state.analysis ? 'AI 再チェック' : 'AI チェック実行'}</button>
           ${state.layoutMode !== 'xs' ? `<a href="#" role="link" tabindex="0" class="ext-link" data-external-url="${esc(summary.url)}">GitHub ↗</a>` : ''}
         </div>
       </div>
@@ -3614,8 +4161,15 @@ function renderPrMainShellHtml(snap: DashboardSnapshot): string {
   const dominantLang = dominantPrLanguage(detail.files)
   const vm = state.analysis ? toAnalysisViewModel(state.analysis, detail.summary, detail.files) : null
   const inlineNotes = vm?.inlineNotes ?? []
-  const timelineCount = buildPrActivityTimeline(detail).totalCount
+  const visibleTimelineCount = timelineCounts?.totalCount ?? 0
+  const unresolvedThreadCount = timelineCounts?.unresolvedThreadCount ?? 0
+  const timelineCountPillsHtml = `
+    ${unresolvedThreadCount > 0 ? `<span class="pill warning">未解決 ${unresolvedThreadCount}</span>` : ''}
+    <span class="pill neutral">表示 ${visibleTimelineCount}件</span>
+  `
 
+  // 横 3 列だとコードもサマリーも幅が足りなくなるため、上段をコード確認、下段をサマリー（左）とコメント履歴（右）に分ける。
+  // 3 つのペインは常に DOM に置き、幅に応じた出し分け（2 列・タブ・xs の 1 ペイン）は CSS の data 属性で切り替える。
   return `
     <main class="pr-main-shell">
       ${headerHtml}
@@ -3624,23 +4178,37 @@ function renderPrMainShellHtml(snap: DashboardSnapshot): string {
           ? `<div class="status-strip danger"><span>AI チェックエラー: ${esc(state.job.stageLabel)}</span></div>`
           : ''
       }
-      <div class="pr-columns-body">
+      <div class="pr-workbench-vsplit" id="pr-workbench">
         ${renderCenterDiffColumnHtml(detail, state.analysis, inlineNotes)}
-        <div class="splitter-v splitter-right" data-splitter="right" title="ドラッグして右カラム幅を調整"></div>
-        <aside class="col-right">
-          <nav class="right-tabs">
-            <button type="button" class="nav-tab ${state.rightTab === 'summary' ? 'active' : ''}" data-action="set-right-tab" data-rtab="summary">サマリー・判定</button>
-            <button type="button" class="nav-tab ${state.rightTab === 'conversation' ? 'active' : ''}" data-action="set-right-tab" data-rtab="conversation">コメント・履歴 (${timelineCount})</button>
+        <div class="splitter-h" data-splitter="upper-h" title="ドラッグして上段（コード）と下段の高さを調整"></div>
+        <div class="pane-lower-split" id="pane-lower-split">
+          <nav class="nav-tabs lower-tabs">
+            <button type="button" class="nav-tab ${state.lowerTab === 'summary' ? 'active' : ''}" data-action="set-lower-tab" data-ltab="summary">サマリー・判定</button>
+            <button type="button" class="nav-tab ${state.lowerTab === 'conversation' ? 'active' : ''}" data-action="set-lower-tab" data-ltab="conversation">
+              コメント・履歴 (${visibleTimelineCount})
+              ${unresolvedThreadCount > 0 ? `<span class="count-circle red" title="未解決スレッド">${unresolvedThreadCount}</span>` : ''}
+            </button>
           </nav>
-          <div class="right-scroll" id="right-summary-scroll">
-            ${
-              state.rightTab === 'summary'
-                ? renderRightSummaryTabHtml(detail, state.analysis, dominantLang)
-                : renderRightConversationTabHtml(detail, state.analysis, dominantLang)
-            }
-          </div>
-          ${renderReviewStackDockHtml(detail, state.analysis)}
-        </aside>
+          <section class="lower-pane-summary">
+            <header class="lower-pane-head">
+              <span class="lower-pane-title">サマリー・AI判定</span>
+            </header>
+            <div class="right-scroll" id="right-summary-scroll">
+              ${renderRightSummaryTabHtml(detail, state.analysis, dominantLang)}
+            </div>
+            ${renderReviewStackDockHtml(detail, state.analysis)}
+          </section>
+          <div class="splitter-lower-v" data-splitter="lower-v" title="ドラッグしてサマリーとコメント履歴の幅を調整"></div>
+          <section class="lower-pane-timeline">
+            <header class="lower-pane-head">
+              <span class="lower-pane-title">コメント・履歴</span>
+              <span class="badges-row">${timelineCountPillsHtml}</span>
+            </header>
+            <div class="right-scroll" id="lower-timeline-scroll">
+              ${renderRightConversationTabHtml(detail, state.analysis, dominantLang)}
+            </div>
+          </section>
+        </div>
       </div>
     </main>
   `
@@ -3665,7 +4233,10 @@ function captureFocusedInput(): FocusedInputSnapshot | null {
   } else if (active.dataset.lineDraft) {
     selector = `[data-line-draft="${CSS.escape(active.dataset.lineDraft)}"]`
   } else if (active.dataset.threadInput) {
-    selector = `[data-thread-input="${CSS.escape(active.dataset.threadInput)}"]`
+    // 同じスレッドの返信欄が差分ペインとタイムラインの両方にあるため、入力していた側へフォーカスを戻す
+    selector = active.dataset.threadScope
+      ? `[data-thread-input="${CSS.escape(active.dataset.threadInput)}"][data-thread-scope="${CSS.escape(active.dataset.threadScope)}"]`
+      : `[data-thread-input="${CSS.escape(active.dataset.threadInput)}"]:not([data-thread-scope])`
   } else if (active.dataset.stackEdit) {
     selector = `[data-stack-edit="${CSS.escape(active.dataset.stackEdit)}"]`
   }
@@ -3706,6 +4277,43 @@ function renderListSlotOnly(): void {
   scrollEl.innerHTML = buildLeftListContentHtml(state.snapshot)
   fitReviewerRowsInDom()
   hydrateMissingAvatarsInDom()
+  hydrateRemoteImagesInDom()
+}
+
+// スクロール位置を覚えておく領域。id → scrollMemory のキー接頭辞
+const SCROLL_REGIONS: { id: string; prefix: string }[] = [
+  { id: 'center-diff-scroll', prefix: 'diff' },
+  { id: 'center-tree-scroll', prefix: 'tree' },
+  { id: 'right-summary-scroll', prefix: 'summary' },
+  { id: 'lower-timeline-scroll', prefix: 'timeline' }
+]
+
+/**
+ * 各スクロール領域の位置を記録する。
+ * display:none のペインは scrollTop が 0 として読めてしまうため、表示中の領域だけを記録して覚えた位置を潰さない。
+ */
+function saveScrollPositions(): void {
+  const leftEl = document.getElementById('left-scroll')
+  if (leftEl && leftEl.clientHeight > 0) {
+    scrollMemory.set(`left:${state.prefs.activeTab}`, leftEl.scrollTop)
+  }
+  for (const region of SCROLL_REGIONS) {
+    const el = document.getElementById(region.id)
+    if (el && el.dataset.prScope && el.clientHeight > 0) {
+      scrollMemory.set(`${region.prefix}:${el.dataset.prScope}`, el.scrollTop)
+    }
+  }
+}
+
+function restoreScrollPositions(prScope: string): void {
+  const leftEl = document.getElementById('left-scroll')
+  if (leftEl) leftEl.scrollTop = scrollMemory.get(`left:${state.prefs.activeTab}`) ?? 0
+  for (const region of SCROLL_REGIONS) {
+    const el = document.getElementById(region.id)
+    if (!el) continue
+    el.dataset.prScope = prScope
+    el.scrollTop = scrollMemory.get(`${region.prefix}:${prScope}`) ?? 0
+  }
 }
 
 function render(): void {
@@ -3721,22 +4329,13 @@ function render(): void {
   if (!snap) return
 
   const prScope = state.selectedPrKey || '__none__'
-  const leftEl = document.getElementById('left-scroll')
-  if (leftEl) scrollMemory.set(`left:${state.prefs.activeTab}`, leftEl.scrollTop)
-  const diffEl = document.getElementById('center-diff-scroll')
-  if (diffEl && diffEl.dataset.prScope) {
-    scrollMemory.set(`diff:${diffEl.dataset.prScope}`, diffEl.scrollTop)
-  }
-  const treeEl = document.getElementById('center-tree-scroll')
-  if (treeEl && treeEl.dataset.prScope) {
-    scrollMemory.set(`tree:${treeEl.dataset.prScope}`, treeEl.scrollTop)
-  }
-  const rightEl = document.getElementById('right-summary-scroll')
-  if (rightEl && rightEl.dataset.prScope) {
-    scrollMemory.set(`right:${rightEl.dataset.prScope}:${state.rightTab}`, rightEl.scrollTop)
-  }
+  saveScrollPositions()
 
   const focusSnap = captureFocusedInput()
+
+  const isSyncBusy = snap.isSyncing || isActionPending('refresh')
+  // 個々のボタンが画面外にあっても何かが進行中だと分かるよう、トップバーの下端に不定進捗バーを出す
+  const showTopProgress = hasPendingActions() || state.detailLoading || snap.isSyncing
 
   root.innerHTML = `
     <header class="topbar">
@@ -3750,11 +4349,16 @@ function render(): void {
       </div>
       <div class="topbar-right">
         <button type="button" class="btn xs ghost" data-action="cycle-font-scale" title="文字サイズを切り替え">${esc(fontScaleButtonLabel(currentEffectiveFontScale()))}</button>
-        ${snap.unreadTotal > 0 ? `<button type="button" class="btn xs ghost" data-action="mark-all-read">未読クリア</button>` : ''}
-        <button type="button" class="btn xs" data-action="refresh" ${state.busy || snap.isSyncing ? 'disabled' : ''}>
-          ${snap.isSyncing ? '同期中...' : '同期'}
+        ${
+          snap.unreadTotal > 0 || isActionPending('mark-all-read')
+            ? `<button type="button" class="btn xs ghost" data-action="mark-all-read"${actionBusyAttrs('mark-all-read')}>${actionLabelHtml('mark-all-read', '未読クリア')}</button>`
+            : ''
+        }
+        <button type="button" class="btn xs" data-action="refresh" ${state.busy || isSyncBusy ? 'disabled' : ''} ${isSyncBusy ? 'aria-busy="true"' : ''}>
+          ${isSyncBusy ? spinnerLabelHtml('同期中...') : '同期'}
         </button>
       </div>
+      ${showTopProgress ? `<div class="topbar-progress" role="progressbar" aria-label="処理中"></div>` : ''}
     </header>
 
     ${
@@ -3765,7 +4369,7 @@ function render(): void {
 
     ${
       state.banner
-        ? `<div class="status-strip ${state.banner.tone}">
+        ? `<div class="status-strip ${state.banner.tone}" role="status">
             <span>${esc(state.banner.message)}</span>
             <button type="button" class="btn xs ghost" data-action="close-banner">閉じる</button>
           </div>`
@@ -3780,29 +4384,12 @@ function render(): void {
   `
 
   applyLayoutSolver()
-
-  const nextLeft = document.getElementById('left-scroll')
-  if (nextLeft) nextLeft.scrollTop = scrollMemory.get(`left:${state.prefs.activeTab}`) ?? 0
-
-  const nextDiff = document.getElementById('center-diff-scroll')
-  if (nextDiff) {
-    nextDiff.dataset.prScope = prScope
-    nextDiff.scrollTop = scrollMemory.get(`diff:${prScope}`) ?? 0
-  }
-  const nextTree = document.getElementById('center-tree-scroll')
-  if (nextTree) {
-    nextTree.dataset.prScope = prScope
-    nextTree.scrollTop = scrollMemory.get(`tree:${prScope}`) ?? 0
-  }
-  const nextRight = document.getElementById('right-summary-scroll')
-  if (nextRight) {
-    nextRight.dataset.prScope = prScope
-    nextRight.scrollTop = scrollMemory.get(`right:${prScope}:${state.rightTab}`) ?? 0
-  }
-
+  restoreScrollPositions(prScope)
+  restoreMarkdownDetailsOpenState()
   restoreFocusedInput(focusSnap)
   fitReviewerRowsInDom()
   hydrateMissingAvatarsInDom()
+  hydrateRemoteImagesInDom()
 }
 
 // --------------------------------------------------------------------------- Event Delegation & Full Keyboard Handling
@@ -4087,6 +4674,14 @@ function wireDomEvents(): void {
       return
     }
 
+    // リンクで包まれていない画像は、クリックで元の URL をブラウザで開く（パネル内では縮小表示のため）
+    const mdImg = target.closest<HTMLImageElement>('img.md-img.is-loaded')
+    if (mdImg?.dataset.remoteSrc) {
+      ev.preventDefault()
+      openSafeExternalUrl(mdImg.dataset.remoteSrc)
+      return
+    }
+
     const btn = target.closest<HTMLElement>('[data-action]')
     if (!btn) return
     const action = btn.dataset.action
@@ -4153,14 +4748,15 @@ function wireDomEvents(): void {
         const mp = btn.dataset.mpane as MediumPaneMode
         if (mp) {
           state.mediumPane = mp
-          applyLayoutSolver()
+          render()
+          flushPendingDiffReveal()
         }
         break
       }
-      case 'set-right-tab': {
-        const rt = btn.dataset.rtab as RightSubTab
-        if (rt) {
-          state.rightTab = rt
+      case 'set-lower-tab': {
+        const lt = btn.dataset.ltab as LowerSubTab
+        if (lt === 'summary' || lt === 'conversation') {
+          state.lowerTab = lt
           render()
         }
         break
@@ -4348,6 +4944,7 @@ function wireDomEvents(): void {
           state.lineCommentDrafts[dKey] = formatJapanesePrComment(
             state.lineCommentDrafts[dKey] || ''
           )
+          flashFeedback(`format-line:${dKey}`)
           render()
         }
         break
@@ -4368,6 +4965,7 @@ function wireDomEvents(): void {
             const cur = getFindingDraftText(prKey, fKey, hit)
             state.findingReplyDrafts[findingDraftStateKey(prKey, fKey)] =
               formatJapanesePrComment(cur)
+            flashFeedback(`format-finding:${fKey}`)
             render()
           }
         }
@@ -4427,6 +5025,7 @@ function wireDomEvents(): void {
           const prKey = state.detail.summary.key
           state.reviewDraftsByPr[prKey] = state.analysis.overallVerdict.suggestedReviewBody
           syncPrStackToWorker(prKey, true)
+          flashFeedback('insert-ai-review')
           render()
         }
         break
@@ -4437,6 +5036,7 @@ function wireDomEvents(): void {
             state.reviewDraftsByPr[prKey] || ''
           )
           syncPrStackToWorker(prKey, true)
+          flashFeedback('format-review')
           render()
         }
         break
@@ -4455,6 +5055,18 @@ function wireDomEvents(): void {
         } else {
           state.timelineAuthorFilter = author
         }
+        // 返信だけが一致したスレッドは、畳んだままだと一致した発言が見えないため開いておく
+        if (state.timelineAuthorFilter && state.detail) {
+          const filtered = buildPrActivityTimeline(state.detail, {
+            authorFilter: state.timelineAuthorFilter,
+            includeResolved: state.showResolvedInTimeline
+          })
+          for (const item of filtered.items) {
+            if (item.matchedByReplyOnly && item.threadId) {
+              state.expandedTimelineThreadIds.add(item.threadId)
+            }
+          }
+        }
         render()
         break
       }
@@ -4462,6 +5074,24 @@ function wireDomEvents(): void {
         state.timelineSortOrder = state.timelineSortOrder === 'asc' ? 'desc' : 'asc'
         render()
         break
+      case 'toggle-timeline-resolved':
+        state.showResolvedInTimeline = !state.showResolvedInTimeline
+        render()
+        break
+      case 'toggle-tl-thread-expand': {
+        const tid = btn.dataset.thread
+        if (tid) {
+          if (state.expandedTimelineThreadIds.has(tid)) {
+            state.expandedTimelineThreadIds.delete(tid)
+            // 折りたたんだあとに返信欄だけが残らないよう、開いていた返信欄も閉じる
+            if (state.openTimelineReplyThreadId === tid) state.openTimelineReplyThreadId = null
+          } else {
+            state.expandedTimelineThreadIds.add(tid)
+          }
+          render()
+        }
+        break
+      }
       case 'toggle-tl-thread-reply': {
         const tid = btn.dataset.thread || null
         state.openTimelineReplyThreadId = state.openTimelineReplyThreadId === tid ? null : tid
@@ -4481,6 +5111,7 @@ function wireDomEvents(): void {
           } else if (btn.dataset.general === '1') {
             state.generalCommentDraftsByPr[state.detail.summary.key] = evObj.draftReply
           }
+          if (commentId) flashFeedback(`insert-reply:${commentId}`)
           render()
         }
         break
@@ -4490,6 +5121,12 @@ function wireDomEvents(): void {
         if (threadId) {
           state.threadReplyDrafts[threadId] = formatJapanesePrComment(
             state.threadReplyDrafts[threadId] || ''
+          )
+          // 同じスレッドの返信欄が差分とタイムラインの両方にあるため、押した側にだけ結果を出す
+          flashFeedback(
+            btn.dataset.threadScope === 'tl'
+              ? `format-thread-tl:${threadId}`
+              : `format-thread:${threadId}`
           )
           render()
         }
@@ -4512,6 +5149,7 @@ function wireDomEvents(): void {
           state.generalCommentDraftsByPr[prKey] = formatJapanesePrComment(
             state.generalCommentDraftsByPr[prKey] || ''
           )
+          flashFeedback('format-general')
           render()
         }
         break
@@ -4559,7 +5197,19 @@ function wireDomEvents(): void {
     }
   })
 
-  // 左右スプリッターのリサイズドラッグ
+  // <details> の開閉を覚えて再描画後に復元する。toggle はバブリングしないためキャプチャで拾う
+  root.addEventListener(
+    'toggle',
+    (ev) => {
+      const el = ev.target as HTMLElement | null
+      if (el instanceof HTMLDetailsElement && el.classList.contains('md-details')) {
+        rememberMarkdownDetailsToggle(el)
+      }
+    },
+    true
+  )
+
+  // スプリッターのリサイズドラッグ（左カラム幅・上下の高さ・下段の左右幅）
   let fitRafId = 0
   const scheduleFitReviewerRows = () => {
     if (fitRafId) return
@@ -4598,19 +5248,39 @@ function wireDomEvents(): void {
   root.addEventListener('mousedown', (ev) => {
     const target = ev.target as HTMLElement | null
     const splitterKind = target?.dataset?.splitter
-    if (!target || (splitterKind !== 'left' && splitterKind !== 'right')) return
+    if (
+      !target ||
+      (splitterKind !== 'left' && splitterKind !== 'upper-h' && splitterKind !== 'lower-v')
+    ) {
+      return
+    }
     ev.preventDefault()
     target.classList.add('dragging')
 
     const onMove = (moveEv: MouseEvent) => {
-      const rect = root.getBoundingClientRect()
       if (splitterKind === 'left') {
-        state.prefs.wantLeftWidth = Math.min(
-          LEFT_MAX_WIDTH,
-          Math.max(LEFT_MIN_WIDTH, moveEv.clientX - rect.left)
+        const rect = root.getBoundingClientRect()
+        state.prefs.wantLeftWidth = clampNumber(
+          moveEv.clientX - rect.left,
+          LEFT_MIN_WIDTH,
+          LEFT_MAX_WIDTH
+        )
+      } else if (splitterKind === 'upper-h') {
+        const rect = document.getElementById('pr-workbench')?.getBoundingClientRect()
+        if (!rect || rect.height <= 0) return
+        state.prefs.upperCodeHeightPct = clampNumber(
+          Math.round(((moveEv.clientY - rect.top) / rect.height) * 1000) / 10,
+          UPPER_HEIGHT_PCT_MIN,
+          UPPER_HEIGHT_PCT_MAX
         )
       } else {
-        state.prefs.wantRightWidth = Math.min(540, Math.max(350, rect.right - moveEv.clientX))
+        const rect = document.getElementById('pane-lower-split')?.getBoundingClientRect()
+        if (!rect || rect.width <= 0) return
+        state.prefs.lowerLeftWidthPct = clampNumber(
+          Math.round(((moveEv.clientX - rect.left) / rect.width) * 1000) / 10,
+          LOWER_LEFT_PCT_MIN,
+          LOWER_LEFT_PCT_MAX
+        )
       }
       applyLayoutSolver()
       scheduleFitReviewerRows()

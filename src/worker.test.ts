@@ -2,6 +2,12 @@ import { afterEach, assert, describe, mockHost, mountWorker, test } from 'orca/t
 import { extractNotionUrls, parseGitHubRepoFromRemote, parseRepositorySettingList } from './exec'
 import { GitHubClient } from './github'
 import { chunkTextByLines, formatJapanesePrComment, utf8ByteLength } from './japanese-format'
+import {
+  createImageResolver,
+  MAX_IMAGE_BYTES,
+  type ImageTransport,
+  type ImageTransportResponse
+} from './media'
 import { computeStatusBarState, evaluatePrStateTransitions } from './state-diff'
 import type { PrSummaryCard } from './types'
 import * as workerModule from './worker'
@@ -1199,6 +1205,416 @@ describe('worker 統合リクエスト処理', () => {
       )
 
       await worker.deactivate()
+    })
+  })
+})
+
+describe('createImageResolver / media.getImageDataUri', () => {
+  const FAKE_GH_TOKEN = 'fake-gh-token-for-tests-0123456789'
+  // PNG のシグネチャで始まる最小限のバイト列。中身の形式判定はマジックバイトだけを見る
+  const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d])
+  const SVG_BYTES = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>')
+
+  type TransportCall = { url: string; authorization: string | null }
+
+  function okPng(overrides: Partial<ImageTransportResponse> = {}): ImageTransportResponse {
+    return {
+      status: 200,
+      location: null,
+      contentType: 'image/png',
+      tooLarge: false,
+      bytes: PNG_BYTES,
+      ...overrides
+    }
+  }
+
+  function redirectTo(location: string): ImageTransportResponse {
+    return { status: 302, location, contentType: null, tooLarge: false, bytes: null }
+  }
+
+  /** URL ごとの応答を返し、送られた Authorization ヘッダーを記録する偽の transport。 */
+  function makeFakeTransport(
+    routes: Record<string, (call: TransportCall) => ImageTransportResponse>
+  ): { transport: ImageTransport; calls: TransportCall[] } {
+    const calls: TransportCall[] = []
+    const transport: ImageTransport = async (url, init) => {
+      const call = { url, authorization: init.headers.Authorization ?? null }
+      calls.push(call)
+      const route = routes[url]
+      if (!route) return { status: 404, location: null, contentType: null, tooLarge: false, bytes: null }
+      return route(call)
+    }
+    return { transport, calls }
+  }
+
+  function makeResolver(
+    routes: Record<string, (call: TransportCall) => ImageTransportResponse>,
+    options: { addressesByHost?: Record<string, string[]> } = {}
+  ) {
+    const fake = makeFakeTransport(routes)
+    let tokenReadCount = 0
+    const resolver = createImageResolver({
+      getGitHubToken: async () => {
+        tokenReadCount += 1
+        return FAKE_GH_TOKEN
+      },
+      transport: fake.transport,
+      resolveHostAddresses: async (hostname) =>
+        options.addressesByHost?.[hostname] ?? ['93.184.216.34']
+    })
+    return { resolver, calls: fake.calls, tokenReadCount: () => tokenReadCount }
+  }
+
+  describe('github.com と *.githubusercontent.com の画像 URL を渡した場合', () => {
+    test('GitHub のトークンを Authorization に付けて取得し、PNG の data URI を返すこと', async () => {
+      const { resolver, calls } = makeResolver({
+        'https://github.com/user-attachments/assets/abc.png': () => okPng(),
+        'https://private-user-images.githubusercontent.com/1/a.png': () => okPng()
+      })
+
+      const res = await resolver.resolve('https://github.com/user-attachments/assets/abc.png')
+      assert.ok(res.dataUri?.startsWith('data:image/png;base64,iVBORw0KGgo'))
+      await resolver.resolve('https://private-user-images.githubusercontent.com/1/a.png')
+
+      assert.deepEqual(
+        calls.map((c) => c.authorization),
+        [`Bearer ${FAKE_GH_TOKEN}`, `Bearer ${FAKE_GH_TOKEN}`]
+      )
+    })
+
+    test('署名付きクエリ（jwt・X-Amz-Signature）を持つ URL にはトークンを重ねて送らないこと', async () => {
+      const signedJwt = 'https://private-user-images.githubusercontent.com/1/a.png?jwt=eyJhbGciOi'
+      const signedAmz =
+        'https://objects.githubusercontent.com/github-production/a.png?X-Amz-Signature=abc&X-Amz-Expires=300'
+      const { resolver, calls } = makeResolver({
+        [signedJwt]: () => okPng(),
+        [signedAmz]: () => okPng()
+      })
+
+      await resolver.resolve(signedJwt)
+      await resolver.resolve(signedAmz)
+      assert.deepEqual(
+        calls.map((c) => c.authorization),
+        [null, null]
+      )
+    })
+
+    test('同じ URL の 2 回目はキャッシュから返し、再取得しないこと', async () => {
+      const url = 'https://github.com/user-attachments/assets/cached.png'
+      const { resolver, calls } = makeResolver({ [url]: () => okPng() })
+
+      const first = await resolver.resolve(url)
+      const second = await resolver.resolve(url)
+      assert.equal(second.dataUri, first.dataUri)
+      assert.equal(calls.length, 1)
+    })
+  })
+
+  describe('GitHub 以外のホストの画像 URL を渡した場合', () => {
+    test('GitHub のトークンを読み出さず、Authorization なしで取得すること', async () => {
+      const { resolver, calls, tokenReadCount } = makeResolver({
+        'https://example.com/pic.png': () => okPng()
+      })
+
+      const res = await resolver.resolve('https://example.com/pic.png')
+      assert.ok(res.dataUri?.startsWith('data:image/png;base64,'))
+      assert.deepEqual(calls, [{ url: 'https://example.com/pic.png', authorization: null }])
+      assert.equal(tokenReadCount(), 0)
+    })
+
+    test('GitHub に似せたホスト名や標準以外のポートにはトークンを送らないこと', async () => {
+      const lookalikes = [
+        'https://github.com.evil.example/a.png',
+        'https://evilgithubusercontent.com/a.png',
+        'https://githubusercontent.com.evil.example/a.png',
+        'https://notgithub.com/a.png',
+        'https://raw.githubusercontent.com.evil.example/a.png',
+        'https://github.com:8443/a.png',
+        'https://evil.example/a.png?host=github.com',
+        'https://evil.example/github.com/a.png',
+        'https://evil.example/a.png#@github.com'
+      ]
+      const routes: Record<string, () => ImageTransportResponse> = {}
+      for (const url of lookalikes) {
+        routes[url] = () => okPng()
+      }
+      const { resolver, calls, tokenReadCount } = makeResolver(routes)
+
+      for (const url of lookalikes) {
+        await resolver.resolve(url)
+      }
+      assert.equal(calls.length, lookalikes.length)
+      for (const call of calls) {
+        assert.equal(call.authorization, null, `トークンが送られた: ${call.url}`)
+      }
+      assert.equal(tokenReadCount(), 0)
+    })
+
+    test('資格情報を埋め込んだ URL（github.com@evil.example）は取得せず invalid_url を返すこと', async () => {
+      const { resolver, calls } = makeResolver({})
+      const res = await resolver.resolve('https://github.com@evil.example/a.png')
+      assert.deepEqual(res, { dataUri: null, reason: 'invalid_url' })
+      assert.equal(calls.length, 0)
+    })
+  })
+
+  describe('GitHub の URL が外部ホストへリダイレクトされる場合', () => {
+    test('転送先にはトークンを付けず、最初の GitHub へのリクエストにだけ付けること', async () => {
+      const start = 'https://github.com/user-attachments/assets/redirect.png'
+      const external = 'https://cdn.evil.example/stolen.png'
+      const { resolver, calls } = makeResolver({
+        [start]: () => redirectTo(external),
+        [external]: () => okPng()
+      })
+
+      const res = await resolver.resolve(start)
+      assert.ok(res.dataUri)
+      assert.deepEqual(calls, [
+        { url: start, authorization: `Bearer ${FAKE_GH_TOKEN}` },
+        { url: external, authorization: null }
+      ])
+    })
+
+    test('http や内部アドレスへの転送は追わずに fetch_failed を返すこと', async () => {
+      const toHttp = 'https://github.com/user-attachments/assets/to-http.png'
+      const toLoopback = 'https://github.com/user-attachments/assets/to-loopback.png'
+      const toMetadata = 'https://github.com/user-attachments/assets/to-metadata.png'
+      const { resolver, calls } = makeResolver({
+        [toHttp]: () => redirectTo('http://example.com/a.png'),
+        [toLoopback]: () => redirectTo('https://127.0.0.1/a.png'),
+        [toMetadata]: () => redirectTo('https://169.254.169.254/latest/meta-data')
+      })
+
+      for (const url of [toHttp, toLoopback, toMetadata]) {
+        assert.deepEqual(await resolver.resolve(url), { dataUri: null, reason: 'fetch_failed' })
+      }
+      // 転送先へのリクエストは 1 件も出ていない
+      assert.deepEqual(
+        calls.map((c) => c.url),
+        [toHttp, toLoopback, toMetadata]
+      )
+    })
+
+    test('転送が 5 回を超えて続く場合は打ち切って fetch_failed を返すこと', async () => {
+      const loop = 'https://example.com/loop.png'
+      const { resolver, calls } = makeResolver({ [loop]: () => redirectTo(loop) })
+      assert.deepEqual(await resolver.resolve(loop), { dataUri: null, reason: 'fetch_failed' })
+      assert.equal(calls.length, 6)
+    })
+  })
+
+  describe('https 以外・内部向けの URL を渡した場合', () => {
+    test('リクエストを 1 件も出さずに invalid_url を返すこと', async () => {
+      const { resolver, calls } = makeResolver(
+        {},
+        { addressesByHost: { 'intranet.example': ['10.0.0.5'], 'rebind.example': ['93.184.216.34', '127.0.0.1'] } }
+      )
+      const blocked = [
+        'http://example.com/a.png',
+        'file:///etc/passwd',
+        'data:image/png;base64,AAAA',
+        'javascript:alert(1)',
+        'https://localhost/a.png',
+        'https://127.0.0.1/a.png',
+        'https://[::1]/a.png',
+        'https://10.1.2.3/a.png',
+        'https://192.168.0.1/a.png',
+        'https://169.254.169.254/latest/meta-data',
+        'https://service.internal/a.png',
+        // 名前解決の結果に内部アドレスが 1 つでも含まれるホストは拒否する
+        'https://intranet.example/a.png',
+        'https://rebind.example/a.png',
+        'not a url',
+        ''
+      ]
+      for (const url of blocked) {
+        assert.deepEqual(
+          await resolver.resolve(url),
+          { dataUri: null, reason: 'invalid_url' },
+          `拒否されなかった: ${url}`
+        )
+      }
+      assert.equal(calls.length, 0)
+    })
+  })
+
+  describe('画像以外・SVG・上限を超えるサイズの応答が返った場合', () => {
+    test('Content-Type が許可リスト外の応答と SVG を unsupported_type として拒否すること', async () => {
+      const { resolver } = makeResolver({
+        'https://example.com/page.png': () =>
+          okPng({ contentType: 'text/html; charset=utf-8', bytes: new TextEncoder().encode('<html></html>') }),
+        'https://example.com/vector.svg': () => okPng({ contentType: 'image/svg+xml', bytes: SVG_BYTES }),
+        // Content-Type を PNG と偽っても、中身が画像でなければ拒否する
+        'https://example.com/fake.png': () => okPng({ contentType: 'image/png', bytes: SVG_BYTES }),
+        'https://example.com/no-type.png': () => okPng({ contentType: null })
+      })
+
+      for (const url of [
+        'https://example.com/page.png',
+        'https://example.com/vector.svg',
+        'https://example.com/fake.png',
+        'https://example.com/no-type.png'
+      ]) {
+        assert.deepEqual(
+          await resolver.resolve(url),
+          { dataUri: null, reason: 'unsupported_type' },
+          `拒否されなかった: ${url}`
+        )
+      }
+    })
+
+    test('600 KB を超える応答を too_large として拒否し、上限ちょうどは受け入れること', async () => {
+      const atLimit = new Uint8Array(MAX_IMAGE_BYTES)
+      atLimit.set(PNG_BYTES)
+      const overLimit = new Uint8Array(MAX_IMAGE_BYTES + 1)
+      overLimit.set(PNG_BYTES)
+
+      const { resolver } = makeResolver({
+        'https://example.com/at-limit.png': () => okPng({ bytes: atLimit }),
+        'https://example.com/over-limit.png': () => okPng({ bytes: overLimit }),
+        // transport が読み込みを途中で打ち切った場合
+        'https://example.com/aborted.png': () => okPng({ tooLarge: true, bytes: null })
+      })
+
+      assert.equal(MAX_IMAGE_BYTES, 600 * 1024)
+      const ok = await resolver.resolve('https://example.com/at-limit.png')
+      assert.ok(ok.dataUri)
+      // base64 にした応答が plugin.request の上限 1 MiB に収まること
+      assert.ok((ok.dataUri?.length ?? 0) < 1024 * 1024)
+      assert.deepEqual(await resolver.resolve('https://example.com/over-limit.png'), {
+        dataUri: null,
+        reason: 'too_large'
+      })
+      assert.deepEqual(await resolver.resolve('https://example.com/aborted.png'), {
+        dataUri: null,
+        reason: 'too_large'
+      })
+    })
+
+    test('404 や transport の例外を fetch_failed として返すこと', async () => {
+      const { resolver } = makeResolver({
+        'https://example.com/boom.png': () => {
+          throw new Error('socket hang up')
+        }
+      })
+      assert.deepEqual(await resolver.resolve('https://example.com/missing.png'), {
+        dataUri: null,
+        reason: 'fetch_failed'
+      })
+      assert.deepEqual(await resolver.resolve('https://example.com/boom.png'), {
+        dataUri: null,
+        reason: 'fetch_failed'
+      })
+    })
+  })
+
+  describe('パネルから media.getImageDataUri を呼んだ場合', () => {
+    test('gh auth token で得たトークンを GitHub のホストにだけ送り、外部ホストと不正な URL には送らないこと', async () => {
+      const ghCalls: string[][] = []
+      const fake = makeFakeTransport({
+        'https://github.com/user-attachments/assets/abc.png': () => okPng(),
+        'https://example.com/pic.png': () => okPng(),
+        'https://example.com/vector.svg': () => okPng({ contentType: 'image/svg+xml', bytes: SVG_BYTES })
+      })
+
+      workerModule.__setWorkerTestConfig({
+        disableTimers: true,
+        imageTransport: fake.transport,
+        imageHostResolver: async () => ['93.184.216.34'],
+        runner: async (spec) => {
+          if (spec.command === 'gh') ghCalls.push(spec.args)
+          if (spec.command === 'gh' && spec.args[0] === 'auth' && spec.args[1] === 'token') {
+            return { exitCode: 0, stdout: `${FAKE_GH_TOKEN}\n`, stderr: '', timedOut: false }
+          }
+          return { exitCode: 0, stdout: '', stderr: '', timedOut: false }
+        }
+      })
+
+      const host = mockHost({
+        settings: { autoAiCheck: false, autoAssignSelf: false },
+        results: {
+          'project.list': { projects: [], truncated: false },
+          'workspace.list': { workspaces: [], truncated: false },
+          'workspace.readContext': null,
+          'statusBar.update': { ok: true },
+          'notifications.show': { delivered: true }
+        }
+      })
+      const worker = await mountWorker(workerModule, { host })
+
+      const external = await worker.request('media.getImageDataUri', {
+        url: 'https://example.com/pic.png'
+      })
+      assert.ok(external.dataUri?.startsWith('data:image/png;base64,'))
+      // 外部ホストの画像だけなら、トークンの読み出し自体をしない
+      assert.equal(
+        ghCalls.some((args) => args[0] === 'auth' && args[1] === 'token'),
+        false
+      )
+
+      const github = await worker.request('media.getImageDataUri', {
+        url: 'https://github.com/user-attachments/assets/abc.png'
+      })
+      assert.ok(github.dataUri?.startsWith('data:image/png;base64,'))
+
+      const svg = await worker.request('media.getImageDataUri', {
+        url: 'https://example.com/vector.svg'
+      })
+      assert.deepEqual(svg, { dataUri: null, reason: 'unsupported_type' })
+
+      const invalid = await worker.request('media.getImageDataUri', { url: 'http://127.0.0.1/a.png' })
+      assert.deepEqual(invalid, { dataUri: null, reason: 'invalid_url' })
+
+      assert.deepEqual(fake.calls, [
+        { url: 'https://example.com/pic.png', authorization: null },
+        {
+          url: 'https://github.com/user-attachments/assets/abc.png',
+          authorization: `Bearer ${FAKE_GH_TOKEN}`
+        },
+        { url: 'https://example.com/vector.svg', authorization: null }
+      ])
+    })
+
+    test('gh auth token の出力がトークンの形式でない場合は Authorization を付けずに取得すること', async () => {
+      const fake = makeFakeTransport({
+        'https://github.com/user-attachments/assets/abc.png': () => okPng()
+      })
+      workerModule.__setWorkerTestConfig({
+        disableTimers: true,
+        imageTransport: fake.transport,
+        runner: async (spec) => {
+          if (spec.command === 'gh' && spec.args[0] === 'auth' && spec.args[1] === 'token') {
+            // 改行を挟んだ値をそのままヘッダーに入れると、ヘッダーの差し込みになる
+            return {
+              exitCode: 0,
+              stdout: 'fake-gh-token\r\nX-Injected: 1 2 3 4 5 6 7 8 9',
+              stderr: '',
+              timedOut: false
+            }
+          }
+          return { exitCode: 0, stdout: '', stderr: '', timedOut: false }
+        }
+      })
+
+      const host = mockHost({
+        settings: { autoAiCheck: false, autoAssignSelf: false },
+        results: {
+          'project.list': { projects: [], truncated: false },
+          'workspace.list': { workspaces: [], truncated: false },
+          'workspace.readContext': null,
+          'statusBar.update': { ok: true },
+          'notifications.show': { delivered: true }
+        }
+      })
+      const worker = await mountWorker(workerModule, { host })
+
+      const res = await worker.request('media.getImageDataUri', {
+        url: 'https://github.com/user-attachments/assets/abc.png'
+      })
+      assert.ok(res.dataUri)
+      assert.deepEqual(fake.calls, [
+        { url: 'https://github.com/user-attachments/assets/abc.png', authorization: null }
+      ])
     })
   })
 })

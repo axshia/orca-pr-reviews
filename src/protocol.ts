@@ -19,6 +19,13 @@ declare module 'orca' {
       input: { logins: string[] }
       output: { avatars: Record<string, string> }
     }
+    'media.getImageDataUri': {
+      input: { url: string }
+      output: {
+        dataUri: string | null
+        reason?: 'invalid_url' | 'too_large' | 'unsupported_type' | 'fetch_failed'
+      }
+    }
     'repo.getReviewerDirectory': {
       input: { repo: string; forceRefresh?: boolean }
       output: {

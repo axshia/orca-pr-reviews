@@ -1,0 +1,138 @@
+{
+  "manifestVersion": 2,
+  "id": "pr-reviews",
+  "name": "PR Reviews",
+  "version": "0.1.0",
+  "description": "アサインされた PR の監視、自分の PR のレビュー状況確認、ワンクリックレビュアー設定、Gemini×Claude＋Notion 連携による自動レビュー妥当性チェックを行うプラグイン。",
+  "homepage": "https://github.com/axshia/orca-pr-reviews",
+  "repository": "https://github.com/axshia/orca-pr-reviews",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "pr-reviews",
+        "title": "PR Reviews",
+        "icon": "branch",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "prReviews.refresh",
+        "title": "PR Reviews: 最新状態に同期"
+      },
+      {
+        "id": "prReviews.runAiPending",
+        "title": "PR Reviews: 未解析 PR の AI 自動チェックを実行"
+      },
+      {
+        "id": "prReviews.togglePanel",
+        "title": "PR Reviews: 右サイドバーを開閉",
+        "action": "sidebar.right.toggle"
+      }
+    ],
+    "events": [
+      { "on": "workspace.changed" },
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" }
+    ],
+    "statusBarItems": [
+      {
+        "id": "pr-status",
+        "text": "PRs",
+        "icon": "branch",
+        "tone": "neutral",
+        "tooltip": "PR レビュー状況と未読通知",
+        "alignment": "right",
+        "command": "prReviews.refresh"
+      }
+    ],
+    "settings": [
+      {
+        "key": "repositories",
+        "title": "追加監視リポジトリ",
+        "description": "1行またはカンマ区切りで owner/repo を指定。Orca 登録プロジェクトのリポジトリと合算して監視する。",
+        "type": "string",
+        "default": "",
+        "multiline": true,
+        "maxLength": 4000,
+        "placeholder": "owner/repo"
+      },
+      {
+        "key": "autoDiscoverOrcaProjects",
+        "title": "Orca 登録プロジェクトを自動監視",
+        "description": "Orca に登録されている Git プロジェクトの origin リモートから GitHub リポジトリを自動抽出する。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "pollIntervalSeconds",
+        "title": "バックグラウンド監視間隔（秒）",
+        "description": "GitHub の PR・コメント・承認状態を定期確認する間隔。",
+        "type": "integer",
+        "default": 180,
+        "minimum": 60,
+        "maximum": 3600
+      },
+      {
+        "key": "autoAssignSelf",
+        "title": "自分の未アサイン PR を自動アサイン",
+        "description": "自分が作成した Open PR に自分が Assignee として未設定の場合、自動で自分をアサインする。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "desktopNotifications",
+        "title": "デスクトップ通知を有効化",
+        "description": "新着コメント・承認・変更要求・AI 重大指摘の検知時に OS デスクトップ通知を表示する。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "autoAiCheck",
+        "title": "バックグラウンド AI 自動チェック",
+        "description": "新規 PR・新コミット・新着コメント検知時に Gemini ドライバー＋Claude 分析をバックグラウンド実行する。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "analystCli",
+        "title": "調査・分析委任先 CLI",
+        "description": "Gemini ドライバー（agy）からコード差分・Notion チケット調査を委任するアナリスト CLI。",
+        "type": "string",
+        "default": "claude",
+        "enum": ["claude", "codex"],
+        "enumLabels": ["Claude Code (Notion MCP 連携)", "Codex"]
+      },
+      {
+        "key": "notionToolPrefix",
+        "title": "Claude Notion MCP ツール接頭辞",
+        "description": "Claude Code で有効な Notion コネクタの MCP ツール名プレフィックス。",
+        "type": "string",
+        "default": "mcp__claude_ai_Notion__",
+        "placeholder": "mcp__claude_ai_Notion__"
+      },
+      {
+        "key": "aiTimeoutSeconds",
+        "title": "AI ステップタイムアウト（秒）",
+        "description": "AI パイプライン各ステップの最大実行時間。",
+        "type": "integer",
+        "default": 300,
+        "minimum": 60,
+        "maximum": 1800
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "workspace:read" },
+    { "kind": "notifications:show" }
+  ]
+}

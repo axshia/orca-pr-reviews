@@ -1,0 +1,890 @@
+import {
+  extractNotionUrls,
+  parseGitHubRepoFromRemote,
+  parseReviewerList,
+  type CommandRunner
+} from './exec'
+import { chunkTextByLines, safeShortText, truncateForOrca } from './japanese-format'
+import type {
+  CiRollupState,
+  PrChangedFile,
+  PrDetailData,
+  PrIssueComment,
+  PrReviewRecord,
+  PrReviewThread,
+  PrSummaryCard,
+  ReviewDecision,
+  ReviewerStatusEntry
+} from './types'
+
+const PR_LIST_QUERY = `
+query PrList($authored: String!, $assigned: String!, $requested: String!, $reviewed: String!, $n: Int = 35) {
+  viewer { login }
+  authored: search(query: $authored, type: ISSUE, first: $n) { nodes { ...PrCard } }
+  assigned: search(query: $assigned, type: ISSUE, first: $n) { nodes { ...PrCard } }
+  requested: search(query: $requested, type: ISSUE, first: $n) { nodes { ...PrCard } }
+  reviewed: search(query: $reviewed, type: ISSUE, first: $n) { nodes { ...PrCard } }
+}
+fragment PrCard on PullRequest {
+  id
+  number
+  title
+  body
+  url
+  state
+  isDraft
+  createdAt
+  updatedAt
+  headRefName
+  baseRefName
+  headRefOid
+  additions
+  deletions
+  changedFiles
+  mergeable
+  reviewDecision
+  repository { nameWithOwner }
+  author { login }
+  assignees(first: 15) { nodes { login } }
+  reviewRequests(first: 20) {
+    nodes {
+      requestedReviewer {
+        __typename
+        ... on User { login }
+        ... on Team { slug organization { login } }
+        ... on Bot { login }
+      }
+    }
+  }
+  latestReviews(first: 20) {
+    nodes {
+      author { login }
+      state
+      submittedAt
+    }
+  }
+  reviews(last: 5) {
+    totalCount
+    nodes {
+      id
+      state
+      body
+      author { login }
+    }
+  }
+  comments(last: 3) {
+    totalCount
+    nodes {
+      id
+      author { login }
+    }
+  }
+  reviewThreads(last: 40) {
+    totalCount
+    nodes {
+      isResolved
+      comments(last: 1) {
+        totalCount
+        nodes {
+          id
+          author { login }
+        }
+      }
+    }
+  }
+  commits(last: 1) {
+    nodes {
+      commit {
+        oid
+        statusCheckRollup { state }
+      }
+    }
+  }
+}
+`
+
+const PR_DETAIL_QUERY = `
+query PrDetail($owner: String!, $name: String!, $number: Int!) {
+  viewer { login }
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      id
+      number
+      title
+      body
+      url
+      state
+      isDraft
+      createdAt
+      updatedAt
+      headRefName
+      baseRefName
+      headRefOid
+      additions
+      deletions
+      changedFiles
+      mergeable
+      reviewDecision
+      repository { nameWithOwner }
+      author { login }
+      assignees(first: 20) { nodes { login } }
+      reviewRequests(first: 20) {
+        nodes {
+          requestedReviewer {
+            __typename
+            ... on User { login }
+            ... on Team { slug organization { login } }
+            ... on Bot { login }
+          }
+        }
+      }
+      latestReviews(first: 20) {
+        nodes {
+          author { login }
+          state
+          submittedAt
+        }
+      }
+      reviews(last: 100) {
+        totalCount
+        nodes {
+          id
+          databaseId
+          author { login }
+          state
+          body
+          submittedAt
+          url
+        }
+      }
+      comments(last: 100) {
+        totalCount
+        nodes {
+          id
+          databaseId
+          author { login }
+          body
+          createdAt
+          url
+        }
+      }
+      reviewThreads(last: 100) {
+        totalCount
+        nodes {
+          id
+          isResolved
+          isOutdated
+          path
+          line
+          originalLine
+          comments(last: 50) {
+            nodes {
+              id
+              databaseId
+              body
+              path
+              line
+              originalLine
+              diffHunk
+              createdAt
+              url
+              author { login }
+              replyTo { databaseId }
+            }
+          }
+        }
+      }
+      commits(last: 1) {
+        nodes {
+          commit {
+            oid
+            statusCheckRollup { state }
+          }
+        }
+      }
+    }
+  }
+}
+`
+
+const REPLY_THREAD_MUTATION = `
+mutation ReplyThread($threadId: ID!, $body: String!) {
+  addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) {
+    comment { id databaseId url }
+  }
+}
+`
+
+const RESOLVE_THREAD_MUTATION = `
+mutation ResolveThread($threadId: ID!) {
+  resolveReviewThread(input: { threadId: $threadId }) {
+    thread { id isResolved }
+  }
+}
+`
+
+export function makePrKey(repo: string, number: number): string {
+  return `${repo}#${number}`
+}
+
+export function splitPrKey(prKey: string): {
+  repo: string
+  owner: string
+  name: string
+  number: number
+} {
+  const match = prKey.match(/^([^/#\s]+)\/([^/#\s]+)#(\d+)$/)
+  if (!match) {
+    throw new Error(`不正な PR キー形式: ${safeShortText(prKey, 80)}`)
+  }
+  return {
+    repo: `${match[1]}/${match[2]}`,
+    owner: match[1],
+    name: match[2],
+    number: Number(match[3])
+  }
+}
+
+type RawPrNode = Record<string, any>
+
+export class GitHubClient {
+  private readonly runner: CommandRunner
+  private readonly ghBin: string
+  private readonly gitBin: string
+
+  constructor(runner: CommandRunner, options?: { ghBin?: string; gitBin?: string }) {
+    this.runner = runner
+    this.ghBin = options?.ghBin || 'gh'
+    this.gitBin = options?.gitBin || 'git'
+  }
+
+  async resolveRepoFromLocalPath(localPath: string): Promise<string | null> {
+    try {
+      const res = await this.runner({
+        command: this.gitBin,
+        args: ['-C', localPath, 'remote', 'get-url', 'origin'],
+        timeoutMs: 5_000
+      })
+      if (res.exitCode !== 0) return null
+      return parseGitHubRepoFromRemote(res.stdout)
+    } catch {
+      return null
+    }
+  }
+
+  private async graphql<T = any>(query: string, variables: Record<string, unknown>): Promise<T> {
+    const payload = JSON.stringify({ query, variables })
+    const res = await this.runner({
+      command: this.ghBin,
+      args: ['api', 'graphql', '--input', '-'],
+      stdin: payload,
+      timeoutMs: 45_000
+    })
+
+    if (res.timedOut) {
+      throw new Error('gh api graphql がタイムアウトした')
+    }
+    if (res.truncated) {
+      throw new Error('gh api graphql の応答が上限サイズを超過した')
+    }
+    if (res.exitCode !== 0) {
+      throw new Error(`gh api graphql 失敗: ${safeShortText(res.stderr || res.stdout)}`)
+    }
+
+    const parsed = JSON.parse(res.stdout) as { data?: T; errors?: { message: string }[] }
+    if (parsed.errors && parsed.errors.length > 0 && !parsed.data) {
+      throw new Error(
+        `GitHub GraphQL エラー: ${safeShortText(parsed.errors.map((e) => e.message).join('; '))}`
+      )
+    }
+    if (!parsed.data) {
+      throw new Error('GitHub GraphQL からデータが返されなかった')
+    }
+    return parsed.data
+  }
+
+  async fetchPullRequests(repos: string[]): Promise<{ viewerLogin: string; prs: PrSummaryCard[] }> {
+    const repoChunks: string[][] = []
+    if (repos.length === 0) {
+      repoChunks.push([])
+    } else {
+      for (let i = 0; i < repos.length; i += 20) {
+        repoChunks.push(repos.slice(i, i + 20))
+      }
+    }
+
+    let viewerLogin = ''
+    const byKey = new Map<
+      string,
+      {
+        node: RawPrNode
+        roles: {
+          isAuthor: boolean
+          isAssigned: boolean
+          isReviewRequested: boolean
+          isReviewedByMe: boolean
+        }
+      }
+    >()
+
+    for (const chunk of repoChunks) {
+      const repoFilter = chunk.map((r) => `repo:${r}`).join(' ')
+      const base = ['is:pr', 'is:open', 'archived:false', 'sort:updated-desc', repoFilter]
+        .filter(Boolean)
+        .join(' ')
+
+      const data = await this.graphql<{
+        viewer: { login: string }
+        authored: { nodes: RawPrNode[] }
+        assigned: { nodes: RawPrNode[] }
+        requested: { nodes: RawPrNode[] }
+        reviewed: { nodes: RawPrNode[] }
+      }>(PR_LIST_QUERY, {
+        authored: `${base} author:@me`,
+        assigned: `${base} assignee:@me`,
+        requested: `${base} review-requested:@me`,
+        reviewed: `${base} reviewed-by:@me -author:@me`,
+        n: 35
+      })
+
+      viewerLogin = data.viewer?.login || viewerLogin
+
+      const mergeNodes = (
+        nodes: RawPrNode[] | undefined,
+        roleKey: 'isAuthor' | 'isAssigned' | 'isReviewRequested' | 'isReviewedByMe'
+      ) => {
+        for (const node of nodes ?? []) {
+          if (!node || typeof node.number !== 'number' || !node.repository?.nameWithOwner) continue
+          const key = makePrKey(node.repository.nameWithOwner, node.number)
+          const existing = byKey.get(key)
+          if (existing) {
+            existing.roles[roleKey] = true
+          } else {
+            byKey.set(key, {
+              node,
+              roles: {
+                isAuthor: roleKey === 'isAuthor',
+                isAssigned: roleKey === 'isAssigned',
+                isReviewRequested: roleKey === 'isReviewRequested',
+                isReviewedByMe: roleKey === 'isReviewedByMe'
+              }
+            })
+          }
+        }
+      }
+
+      mergeNodes(data.authored?.nodes, 'isAuthor')
+      mergeNodes(data.assigned?.nodes, 'isAssigned')
+      mergeNodes(data.requested?.nodes, 'isReviewRequested')
+      mergeNodes(data.reviewed?.nodes, 'isReviewedByMe')
+    }
+
+    const prs: PrSummaryCard[] = []
+    for (const [, entry] of byKey) {
+      prs.push(normalizePrSummaryCard(entry.node, viewerLogin, entry.roles))
+    }
+
+    prs.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+    return { viewerLogin, prs }
+  }
+
+  async fetchPullRequestDetail(prKey: string): Promise<PrDetailData> {
+    const { owner, name, repo, number } = splitPrKey(prKey)
+
+    // --paginate --slurp を使うことで複数ページの JSON 配列を正規表現破壊なしに [[...], [...]] として結合する
+    const [graphqlData, filesRes] = await Promise.all([
+      this.graphql<{
+        viewer: { login: string }
+        repository: { pullRequest: RawPrNode | null } | null
+      }>(PR_DETAIL_QUERY, { owner, name, number }),
+      this.runner({
+        command: this.ghBin,
+        args: ['api', '--paginate', '--slurp', `repos/${repo}/pulls/${number}/files?per_page=100`],
+        timeoutMs: 45_000
+      })
+    ])
+
+    const prNode = graphqlData.repository?.pullRequest
+    if (!prNode) {
+      throw new Error(`PR が見つからない: ${prKey}`)
+    }
+
+    if (filesRes.timedOut || filesRes.truncated || filesRes.exitCode !== 0) {
+      throw new Error(
+        `PR ファイル差分の取得に失敗 (${prKey}): ${safeShortText(
+          filesRes.timedOut
+            ? 'タイムアウト'
+            : filesRes.truncated
+              ? '応答サイズ上限超過'
+              : filesRes.stderr || filesRes.stdout
+        )}`
+      )
+    }
+
+    let rawFiles: any[] = []
+    const filesStdout = filesRes.stdout.trim()
+    if (filesStdout) {
+      let parsedFiles: unknown
+      try {
+        parsedFiles = JSON.parse(filesStdout)
+      } catch (err) {
+        throw new Error(
+          `PR ファイル差分 JSON の解析に失敗 (${prKey}): ${safeShortText(
+            err instanceof Error ? err.message : String(err)
+          )}`
+        )
+      }
+      if (Array.isArray(parsedFiles)) {
+        rawFiles = Array.isArray(parsedFiles[0]) ? parsedFiles.flat() : parsedFiles
+      }
+    }
+
+    const viewerLogin = graphqlData.viewer?.login || ''
+    const viewerLower = viewerLogin.toLowerCase()
+    const authorLogin = prNode.author?.login || ''
+    const isAuthor = Boolean(viewerLower && authorLogin.toLowerCase() === viewerLower)
+    const assignees: string[] = (prNode.assignees?.nodes ?? [])
+      .map((a: any) => a?.login)
+      .filter(Boolean)
+    const requestedReviewers = extractRequestedReviewers(prNode.reviewRequests?.nodes ?? [])
+    const latestReviews: { authorLogin: string; state: string }[] = (
+      prNode.latestReviews?.nodes ?? []
+    ).map((r: any) => ({ authorLogin: r?.author?.login || '', state: r?.state || '' }))
+
+    const summary = normalizePrSummaryCard(prNode, viewerLogin, {
+      isAuthor,
+      isAssigned: Boolean(viewerLower && assignees.some((l) => l.toLowerCase() === viewerLower)),
+      isReviewRequested: Boolean(
+        viewerLower && requestedReviewers.some((r) => r.login.toLowerCase() === viewerLower)
+      ),
+      isReviewedByMe: Boolean(
+        !isAuthor &&
+          viewerLower &&
+          latestReviews.some((r) => r.authorLogin.toLowerCase() === viewerLower)
+      )
+    })
+
+    const reviews: PrReviewRecord[] = (prNode.reviews?.nodes ?? [])
+      .filter((r: any) => Boolean(r) && String(r.state || '').toUpperCase() !== 'PENDING')
+      .map((r: any) => ({
+        id: String(r.id || ''),
+        databaseId: typeof r.databaseId === 'number' ? r.databaseId : null,
+        authorLogin: r.author?.login || 'ghost',
+        state: String(r.state || 'COMMENTED'),
+        body: truncateForOrca(String(r.body || ''), 6_000),
+        submittedAt: r.submittedAt ?? null,
+        url: String(r.url || summary.url)
+      }))
+
+    const issueComments: PrIssueComment[] = (prNode.comments?.nodes ?? [])
+      .filter(Boolean)
+      .map((c: any) => ({
+        id: String(c.id || ''),
+        databaseId: typeof c.databaseId === 'number' ? c.databaseId : null,
+        authorLogin: c.author?.login || 'ghost',
+        body: truncateForOrca(String(c.body || ''), 6_000),
+        createdAt: String(c.createdAt || ''),
+        url: String(c.url || summary.url)
+      }))
+
+    const reviewThreads: PrReviewThread[] = (prNode.reviewThreads?.nodes ?? [])
+      .filter(Boolean)
+      .map((t: any) => ({
+        id: String(t.id || ''),
+        isResolved: Boolean(t.isResolved),
+        isOutdated: Boolean(t.isOutdated),
+        path: String(t.path || ''),
+        line: typeof t.line === 'number' ? t.line : null,
+        originalLine: typeof t.originalLine === 'number' ? t.originalLine : null,
+        comments: (t.comments?.nodes ?? []).filter(Boolean).map((c: any) => ({
+          id: String(c.id || ''),
+          databaseId: typeof c.databaseId === 'number' ? c.databaseId : null,
+          authorLogin: c.author?.login || 'ghost',
+          body: truncateForOrca(String(c.body || ''), 6_000),
+          path: String(c.path || t.path || ''),
+          line: typeof c.line === 'number' ? c.line : null,
+          originalLine: typeof c.originalLine === 'number' ? c.originalLine : null,
+          diffHunk: truncateForOrca(String(c.diffHunk || ''), 4_000),
+          createdAt: String(c.createdAt || ''),
+          url: String(c.url || summary.url),
+          replyToDatabaseId:
+            typeof c.replyTo?.databaseId === 'number' ? c.replyTo.databaseId : null
+        }))
+      }))
+
+    const files: PrChangedFile[] = rawFiles.map((f: any) => {
+      const patch = typeof f.patch === 'string' ? f.patch : ''
+      const patchChunks = patch ? chunkTextByLines(patch, 11_000) : []
+      const missingReason: 'empty' | 'binary_or_large' =
+        Number(f.changes || 0) === 0 ? 'empty' : 'binary_or_large'
+      return {
+        filename: String(f.filename || ''),
+        ...(typeof f.previous_filename === 'string'
+          ? { previousFilename: f.previous_filename }
+          : {}),
+        status: String(f.status || 'modified'),
+        additions: Number(f.additions || 0),
+        deletions: Number(f.deletions || 0),
+        changes: Number(f.changes || 0),
+        patchChunks,
+        ...(!patch ? { patchMissingReason: missingReason } : {})
+      }
+    })
+
+    return {
+      summary,
+      body: truncateForOrca(String(prNode.body || '')),
+      reviews,
+      issueComments,
+      reviewThreads,
+      files,
+      fetchedAt: Date.now()
+    }
+  }
+
+  async assignSelf(prKey: string): Promise<void> {
+    const { repo, number } = splitPrKey(prKey)
+    const res = await this.runner({
+      command: this.ghBin,
+      args: ['pr', 'edit', String(number), '-R', repo, '--add-assignee', '@me'],
+      timeoutMs: 25_000
+    })
+    if (res.exitCode !== 0) {
+      throw new Error(`自動アサイン失敗 (${prKey}): ${safeShortText(res.stderr || res.stdout)}`)
+    }
+  }
+
+  async requestReviewers(
+    prKey: string,
+    reviewers: string[],
+    excludeLogins: string[] = []
+  ): Promise<string[]> {
+    const { repo, number } = splitPrKey(prKey)
+    const excluded = new Set(excludeLogins.filter(Boolean).map((l) => l.toLowerCase()))
+    const targets = parseReviewerList(reviewers).filter((r) => !excluded.has(r.toLowerCase()))
+    if (targets.length === 0) {
+      return []
+    }
+
+    const res = await this.runner({
+      command: this.ghBin,
+      args: ['pr', 'edit', String(number), '-R', repo, '--add-reviewer', targets.join(',')],
+      timeoutMs: 30_000
+    })
+    if (res.exitCode !== 0) {
+      throw new Error(`レビュアー設定失敗 (${prKey}): ${safeShortText(res.stderr || res.stdout)}`)
+    }
+    return targets
+  }
+
+  async createPullRequest(params: {
+    workspacePath: string
+    repo: string
+    headBranch: string
+    baseBranch: string
+    title: string
+    body: string
+    isDraft: boolean
+    reviewers: string[]
+    viewerLogin?: string | null
+    pushFirst: boolean
+  }): Promise<{ url: string }> {
+    if (params.pushFirst && params.workspacePath) {
+      const pushRes = await this.runner({
+        command: this.gitBin,
+        args: ['-C', params.workspacePath, 'push', '-u', 'origin', params.headBranch],
+        timeoutMs: 60_000
+      })
+      if (pushRes.exitCode !== 0) {
+        throw new Error(
+          `ブランチの push に失敗: ${safeShortText(pushRes.stderr || pushRes.stdout)}`
+        )
+      }
+    }
+
+    const filteredReviewers = parseReviewerList(params.reviewers).filter(
+      (r) => !params.viewerLogin || r.toLowerCase() !== params.viewerLogin.toLowerCase()
+    )
+
+    const args = [
+      'pr',
+      'create',
+      '-R',
+      params.repo,
+      '--head',
+      params.headBranch,
+      '--base',
+      params.baseBranch,
+      '--title',
+      params.title,
+      '--body-file',
+      '-',
+      '--assignee',
+      '@me'
+    ]
+
+    if (params.isDraft) {
+      args.push('--draft')
+    }
+    if (filteredReviewers.length > 0) {
+      args.push('--reviewer', filteredReviewers.join(','))
+    }
+
+    const res = await this.runner({
+      command: this.ghBin,
+      args,
+      cwd: params.workspacePath || undefined,
+      stdin: params.body || '',
+      timeoutMs: 45_000
+    })
+
+    if (res.exitCode !== 0) {
+      throw new Error(`PR 作成失敗: ${safeShortText(res.stderr || res.stdout)}`)
+    }
+
+    const urlMatch = res.stdout.trim().match(/https:\/\/github\.com\/[^\s]+/)
+    return { url: urlMatch ? urlMatch[0] : safeShortText(res.stdout.trim(), 200) }
+  }
+
+  async submitReview(
+    prKey: string,
+    event: 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT',
+    body: string
+  ): Promise<void> {
+    const { repo, number } = splitPrKey(prKey)
+    const trimmedBody = body.trim()
+    if (event !== 'APPROVE' && !trimmedBody) {
+      throw new Error('Request Changes または Comment にはコメント本文が必要')
+    }
+
+    const flag =
+      event === 'APPROVE'
+        ? '--approve'
+        : event === 'REQUEST_CHANGES'
+          ? '--request-changes'
+          : '--comment'
+
+    const args = ['pr', 'review', String(number), '-R', repo, flag]
+    if (trimmedBody) {
+      args.push('--body-file', '-')
+    }
+
+    const res = await this.runner({
+      command: this.ghBin,
+      args,
+      stdin: trimmedBody ? trimmedBody : undefined,
+      timeoutMs: 30_000
+    })
+
+    if (res.exitCode !== 0) {
+      throw new Error(`レビュー送信失敗 (${prKey}): ${safeShortText(res.stderr || res.stdout)}`)
+    }
+  }
+
+  async postGeneralComment(prKey: string, body: string): Promise<void> {
+    const trimmed = body.trim()
+    if (!trimmed) {
+      throw new Error('空のコメントは投稿できない')
+    }
+    const { repo, number } = splitPrKey(prKey)
+    const res = await this.runner({
+      command: this.ghBin,
+      args: ['pr', 'comment', String(number), '-R', repo, '--body-file', '-'],
+      stdin: trimmed,
+      timeoutMs: 30_000
+    })
+    if (res.exitCode !== 0) {
+      throw new Error(`コメント投稿失敗 (${prKey}): ${safeShortText(res.stderr || res.stdout)}`)
+    }
+  }
+
+  async replyToReviewThread(
+    threadId: string,
+    body: string,
+    resolveThread = false
+  ): Promise<{ resolveError?: string }> {
+    const trimmed = body.trim()
+    if (!trimmed) {
+      throw new Error('空の返信は投稿できない')
+    }
+    await this.graphql(REPLY_THREAD_MUTATION, { threadId, body: trimmed })
+    if (resolveThread) {
+      try {
+        await this.graphql(RESOLVE_THREAD_MUTATION, { threadId })
+      } catch (err) {
+        // 返信自体は投稿済みのため再送による二重投稿を防ぎ、Resolve 失敗のみを呼び出し元へ伝える
+        return {
+          resolveError: safeShortText(err instanceof Error ? err.message : String(err), 240)
+        }
+      }
+    }
+    return {}
+  }
+}
+
+function extractRequestedReviewers(nodes: any[]): { login: string; isTeam: boolean }[] {
+  const out: { login: string; isTeam: boolean }[] = []
+  for (const item of nodes) {
+    const rr = item?.requestedReviewer
+    if (!rr) continue
+    if (rr.__typename === 'Team' && rr.slug) {
+      const org = rr.organization?.login
+      out.push({ login: org ? `${org}/${rr.slug}` : String(rr.slug), isTeam: true })
+    } else if (rr.login) {
+      out.push({ login: String(rr.login), isTeam: false })
+    }
+  }
+  return out
+}
+
+function collectActivityTokens(node: RawPrNode): { id: string; authorLogin: string }[] {
+  const tokens: { id: string; authorLogin: string }[] = []
+  for (const c of node.comments?.nodes ?? []) {
+    if (c?.id) {
+      tokens.push({ id: `ic:${c.id}`, authorLogin: String(c.author?.login || '') })
+    }
+  }
+  for (const r of node.reviews?.nodes ?? []) {
+    const state = String(r?.state || '').toUpperCase()
+    if (r?.id && state !== 'PENDING' && (state === 'COMMENTED' || String(r?.body || '').trim())) {
+      tokens.push({ id: `rv:${r.id}`, authorLogin: String(r.author?.login || '') })
+    }
+  }
+  for (const t of node.reviewThreads?.nodes ?? []) {
+    for (const tc of t?.comments?.nodes ?? []) {
+      if (tc?.id) {
+        tokens.push({ id: `tc:${tc.id}`, authorLogin: String(tc.author?.login || '') })
+      }
+    }
+  }
+  return tokens
+}
+
+function normalizePrSummaryCard(
+  node: RawPrNode,
+  viewerLogin: string,
+  roles: PrSummaryCard['roles']
+): PrSummaryCard {
+  const viewerLower = viewerLogin.toLowerCase()
+  const repo = String(node.repository?.nameWithOwner || '')
+  const number = Number(node.number)
+  const key = makePrKey(repo, number)
+  const authorLogin = String(node.author?.login || 'ghost')
+  const assignees: string[] = (node.assignees?.nodes ?? [])
+    .map((a: any) => a?.login)
+    .filter(Boolean)
+
+  const requestedEntries = extractRequestedReviewers(node.reviewRequests?.nodes ?? [])
+  const requestedReviewers = requestedEntries.map((r) => r.login)
+
+  const statusMap = new Map<string, ReviewerStatusEntry>()
+  for (const rev of node.latestReviews?.nodes ?? []) {
+    const login = rev?.author?.login
+    if (!login) continue
+    const rawState = String(rev.state || '').toUpperCase()
+    if (rawState === 'PENDING') continue
+    const normalizedState: ReviewerStatusEntry['state'] =
+      rawState === 'APPROVED' ||
+      rawState === 'CHANGES_REQUESTED' ||
+      rawState === 'COMMENTED' ||
+      rawState === 'DISMISSED'
+        ? rawState
+        : 'COMMENTED'
+    statusMap.set(login.toLowerCase(), {
+      login,
+      state: normalizedState,
+      submittedAt: rev.submittedAt ?? null
+    })
+  }
+
+  for (const req of requestedEntries) {
+    statusMap.set(req.login.toLowerCase(), {
+      login: req.login,
+      state: 'PENDING',
+      submittedAt: null,
+      isTeam: req.isTeam
+    })
+  }
+
+  const threadNodes: any[] = node.reviewThreads?.nodes ?? []
+  const totalThreadCount = Number(node.reviewThreads?.totalCount ?? threadNodes.length)
+  const unresolvedThreadCount = threadNodes.filter((t) => t && !t.isResolved).length
+
+  const lastCommit = (node.commits?.nodes ?? [])[0]?.commit
+  const rawRollup = lastCommit?.statusCheckRollup?.state
+  const ciState: CiRollupState =
+    rawRollup === 'SUCCESS' ||
+    rawRollup === 'FAILURE' ||
+    rawRollup === 'ERROR' ||
+    rawRollup === 'PENDING' ||
+    rawRollup === 'EXPECTED'
+      ? rawRollup
+      : null
+
+  const rawDecision = node.reviewDecision
+  const reviewDecision: ReviewDecision =
+    rawDecision === 'APPROVED' ||
+    rawDecision === 'CHANGES_REQUESTED' ||
+    rawDecision === 'REVIEW_REQUIRED'
+      ? rawDecision
+      : null
+
+  const isAuthor =
+    roles.isAuthor || Boolean(viewerLower && authorLogin.toLowerCase() === viewerLower)
+  const isAssigned =
+    roles.isAssigned ||
+    Boolean(viewerLower && assignees.some((a) => a.toLowerCase() === viewerLower))
+  const isReviewRequested =
+    roles.isReviewRequested ||
+    Boolean(viewerLower && requestedReviewers.some((r) => r.toLowerCase() === viewerLower))
+  const activityTokens = collectActivityTokens(node)
+
+  return {
+    key,
+    graphqlId: String(node.id || ''),
+    repo,
+    number,
+    title: String(node.title || ''),
+    url: String(node.url || ''),
+    state: String(node.state || 'OPEN'),
+    isDraft: Boolean(node.isDraft),
+    createdAt: String(node.createdAt || ''),
+    updatedAt: String(node.updatedAt || ''),
+    headRefName: String(node.headRefName || ''),
+    baseRefName: String(node.baseRefName || ''),
+    headRefOid: String(node.headRefOid || lastCommit?.oid || ''),
+    additions: Number(node.additions || 0),
+    deletions: Number(node.deletions || 0),
+    changedFiles: Number(node.changedFiles || 0),
+    mergeable: typeof node.mergeable === 'string' ? node.mergeable : null,
+    reviewDecision,
+    ciState,
+    authorLogin,
+    assignees,
+    requestedReviewers,
+    reviewerStatuses: Array.from(statusMap.values()),
+    commentCount: Number(node.comments?.totalCount || 0),
+    totalThreadCount,
+    unresolvedThreadCount,
+    ...(activityTokens.length > 0 ? { latestActivityTokens: activityTokens } : {}),
+    notionUrls: extractNotionUrls(String(node.body || '')),
+    roles: {
+      isAuthor,
+      isAssigned,
+      isReviewRequested,
+      isReviewedByMe: !isAuthor && roles.isReviewedByMe
+    },
+    unread: {
+      unreadCount: 0,
+      hasNewApproval: false,
+      hasNewChangesRequested: false,
+      hasNewComment: false,
+      hasNewReviewRequest: false,
+      hasAiAlert: false
+    },
+    aiStatus: 'idle',
+    aiVerdict: null,
+    aiVerdictHeadline: null,
+    aiAnalyzedHeadOid: null
+  }
+}

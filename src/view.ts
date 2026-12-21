@@ -27,10 +27,14 @@ import {
   countHiddenInboxPrs,
   filterInboxPrs,
   filterMyPrs,
+  filterReleaseRequestedPrs,
+  hasReleaseRequestedPrs,
   isAuthorSelfExplanatoryThread,
   isAutomatedBotLogin,
   isAutomatedBotReviewer,
+  type LeftTab,
   matchingPresetsForRepo,
+  resolveEffectiveLeftTab,
   reviewDecisionBadgeInfo,
   reviewerStatusPresentation,
   stripCiAiTriggerComments,
@@ -72,7 +76,6 @@ const orca = (window as unknown as { orca: OrcaFrameApi }).orca
 const PREFS_STORAGE_KEY = 'prReviews.uiPrefs.v3'
 const STACK_STORAGE_KEY = 'prReviews.pendingStacks.v1'
 
-type LeftTab = 'inbox' | 'mine' | 'presets'
 type LowerSubTab = 'summary' | 'conversation'
 // xs（1 ペイン）で表示するペイン。760px 以上ではコード・サマリー・コメント履歴を同時に出すため使わない
 type MediumPaneMode = 'summary' | 'diff' | 'comments'
@@ -618,7 +621,12 @@ async function loadPrefs(): Promise<void> {
           LOWER_LEFT_PCT_MAX
         )
       }
-      if (raw.activeTab === 'inbox' || raw.activeTab === 'mine' || raw.activeTab === 'presets') {
+      if (
+        raw.activeTab === 'inbox' ||
+        raw.activeTab === 'mine' ||
+        raw.activeTab === 'release' ||
+        raw.activeTab === 'presets'
+      ) {
         state.prefs.activeTab = raw.activeTab
       }
       if (typeof raw.includeApprovedByMe === 'boolean') {
@@ -2262,18 +2270,42 @@ function renderPrCardReviewerRowHtml(pr: PrSummaryCard, viewerLogin: string | nu
   `
 }
 
+/**
+ * 左カラムで実際に表示するタブを返す。
+ * 「リリース申請中」を選んだままリリース申請中の PR が 0 件になると、タブ自体を出さなくなる。
+ * そのとき左カラムが空にならないよう「自分の PR」を表示する。
+ * 保存している選択（state.prefs.activeTab）は書き換えないので、申請中の PR が戻れば元のタブに戻る。
+ */
+function getEffectiveLeftTab(snap: DashboardSnapshot | null): LeftTab {
+  return resolveEffectiveLeftTab(state.prefs.activeTab, snap?.prs ?? [])
+}
+
 function getVisibleLeftPrList(snap: DashboardSnapshot): PrSummaryCard[] {
-  if (state.prefs.activeTab === 'inbox') {
+  const activeTab = getEffectiveLeftTab(snap)
+  if (activeTab === 'inbox') {
     return filterInboxPrs(snap.prs, {
       query: state.searchQuery,
       includeApprovedByMe: state.prefs.includeApprovedByMe,
       includeDrafts: state.prefs.includeDrafts
     })
   }
-  if (state.prefs.activeTab === 'mine') {
+  if (activeTab === 'mine') {
     return filterMyPrs(snap.prs, state.searchQuery)
   }
+  if (activeTab === 'release') {
+    return filterReleaseRequestedPrs(snap.prs, state.searchQuery)
+  }
   return []
+}
+
+/**
+ * リリース申請のスレッドを開くリンクのピルを返す。リリース申請がない PR では空文字を返す。
+ * カードのタイトルボタンの外に置くので、押しても PR は開かない。
+ */
+function renderReleaseRequestPillHtml(pr: PrSummaryCard): string {
+  const url = pr.releaseRequest?.url
+  if (!url) return ''
+  return `<a href="#" role="link" tabindex="0" class="pill accent ext-link" data-external-url="${esc(url)}" title="リリース申請スレッドを開く">リリース申請 ↗</a>`
 }
 
 function renderPrCardHtml(
@@ -2340,6 +2372,7 @@ function renderPrCardHtml(
         ${pr.unresolvedThreadCount > 0 ? `<span class="pill warning">未解決 ${pr.unresolvedThreadCount}</span>` : ''}
         ${decisionBadge ? `<span class="pill ${decisionBadge.tone}">${esc(decisionBadge.label)}</span>` : ''}
         ${ciBadge ? `<span class="pill ${ciBadge.tone}">${esc(ciBadge.label)}</span>` : ''}
+        ${renderReleaseRequestPillHtml(pr)}
       </div>
 
       ${renderPrCardReviewerRowHtml(pr, viewer)}
@@ -2363,8 +2396,9 @@ function renderPrCardHtml(
 
 function buildLeftListContentHtml(snap: DashboardSnapshot): string {
   const hiddenCounts = countHiddenInboxPrs(snap.prs)
+  const activeTab = getEffectiveLeftTab(snap)
 
-  if (state.prefs.activeTab === 'inbox') {
+  if (activeTab === 'inbox') {
     const inboxList = getVisibleLeftPrList(snap)
     return inboxList.length === 0
       ? `<div class="empty-box">
@@ -2382,11 +2416,29 @@ function buildLeftListContentHtml(snap: DashboardSnapshot): string {
           .join('')
   }
 
-  if (state.prefs.activeTab === 'mine') {
+  if (activeTab === 'mine') {
     const myPrs = getVisibleLeftPrList(snap)
-    return myPrs.length === 0
-      ? `<div class="empty-box"><div>自分が作成した Open PR はありません</div></div>`
-      : myPrs
+    if (myPrs.length === 0) {
+      // リリース申請中の PR は「リリース申請中」タブに分けたので、ここが空でも自分の PR が残っていることがある
+      const releaseCount = filterReleaseRequestedPrs(snap.prs, '').length
+      return `<div class="empty-box">
+          <div>${releaseCount > 0 ? 'リリース申請していない自分の Open PR はありません' : '自分が作成した Open PR はありません'}</div>
+          ${releaseCount > 0 ? `<div class="pr-repo-num">リリース申請中の ${releaseCount}件は「リリース申請中」タブにあります。</div>` : ''}
+        </div>`
+    }
+    return myPrs
+      .map((pr, idx) =>
+        renderPrCardHtml(pr, matchingPresetsForRepo(snap.presets, pr.repo), idx === state.kbdPrIndex)
+      )
+      .join('')
+  }
+
+  if (activeTab === 'release') {
+    const releasePrs = getVisibleLeftPrList(snap)
+    // このタブは申請中の PR が 1 件以上あるときだけ出るので、空になるのは検索で絞り込んだときだけ
+    return releasePrs.length === 0
+      ? `<div class="empty-box"><div>検索条件に合うリリース申請中の PR はありません</div></div>`
+      : releasePrs
           .map((pr, idx) =>
             renderPrCardHtml(
               pr,
@@ -2494,6 +2546,10 @@ function renderPresetsAndNotificationsHtml(snap: DashboardSnapshot): string {
   `
 }
 
+// 「設定・通知」タブの歯車アイコン。タブの文字色に合わせるため currentColor で描く。
+// ラベルは button の aria-label と title に持たせるので、アイコン自体は読み上げの対象から外す。
+const SETTINGS_GEAR_ICON_SVG = `<svg class="nav-tab-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>`
+
 function renderLeftColumnHtml(snap: DashboardSnapshot): string {
   const badgeStats = computeTabBadgeStats(snap.prs)
   const hiddenCounts = countHiddenInboxPrs(snap.prs)
@@ -2510,8 +2566,25 @@ function renderLeftColumnHtml(snap: DashboardSnapshot): string {
         : ''
   const notifBadgeHtml = snap.unreadTotal > 0 ? renderCountCircle(snap.unreadTotal, true) : ''
 
+  const activeTab = getEffectiveLeftTab(snap)
+  // 「リリース申請中」タブは、申請中の PR が 1 件以上あるときだけ DOM に出す。
+  // 検索の絞り込みでは判定しないので、検索中にタブが消えることはない。
+  const showReleaseTab = hasReleaseRequestedPrs(snap.prs)
+  const releaseBadgeHtml =
+    badgeStats.releaseUnreadOrNewCount > 0
+      ? renderCountCircle(badgeStats.releaseUnreadOrNewCount, true)
+      : renderCountCircle(badgeStats.releaseTotalCount, false)
+  // 幅が狭いときは CSS のコンテナクエリで短いラベル（申請中）に切り替える。
+  // 読み上げとツールチップには、常に正式な名前を出す。
+  const releaseTabHtml = showReleaseTab
+    ? `
+        <button type="button" class="nav-tab ${activeTab === 'release' ? 'active' : ''}" data-action="switch-tab" data-tab="release" aria-label="リリース申請中" title="リリース申請中">
+          <span class="nav-tab-label"><span class="label-long">リリース申請中</span><span class="label-short">申請中</span></span>${releaseBadgeHtml}
+        </button>`
+    : ''
+
   const filterBar =
-    state.prefs.activeTab === 'inbox'
+    activeTab === 'inbox'
       ? `
       <div class="filter-bar">
         <button type="button" class="filter-toggle ${state.prefs.includeApprovedByMe ? 'active' : ''}" data-action="toggle-approved">
@@ -2551,14 +2624,14 @@ function renderLeftColumnHtml(snap: DashboardSnapshot): string {
       </div>
 
       <nav class="nav-tabs" aria-label="PR メニュー">
-        <button type="button" class="nav-tab ${state.prefs.activeTab === 'inbox' ? 'active' : ''}" data-action="switch-tab" data-tab="inbox">
-          <span>レビュー依頼</span>${inboxBadgeHtml}
+        <button type="button" class="nav-tab ${activeTab === 'inbox' ? 'active' : ''}" data-action="switch-tab" data-tab="inbox">
+          <span class="nav-tab-label">レビュー依頼</span>${inboxBadgeHtml}
         </button>
-        <button type="button" class="nav-tab ${state.prefs.activeTab === 'mine' ? 'active' : ''}" data-action="switch-tab" data-tab="mine">
-          <span>自分の PR</span>${myBadgeHtml}
-        </button>
-        <button type="button" class="nav-tab ${state.prefs.activeTab === 'presets' ? 'active' : ''}" data-action="switch-tab" data-tab="presets">
-          <span>設定・通知</span>${notifBadgeHtml}
+        <button type="button" class="nav-tab ${activeTab === 'mine' ? 'active' : ''}" data-action="switch-tab" data-tab="mine">
+          <span class="nav-tab-label">自分の PR</span>${myBadgeHtml}
+        </button>${releaseTabHtml}
+        <button type="button" class="nav-tab icon-tab ${activeTab === 'presets' ? 'active' : ''}" data-action="switch-tab" data-tab="presets" aria-label="設定・通知" title="設定・通知">
+          ${SETTINGS_GEAR_ICON_SVG}${notifBadgeHtml}
         </button>
       </nav>
 
@@ -4174,6 +4247,11 @@ function renderPrMainShellHtml(snap: DashboardSnapshot): string {
 
   const detail = state.detail
   const ciBadge = ciBadgeInfo(summary.ciState)
+  // 詳細はキャッシュされるので、取得後に書かれたリリース申請は一覧のカードにしかないことがある。
+  // どちらかで検出できていればリンクを出す。
+  const releasePillPr = summary.releaseRequest?.url
+    ? summary
+    : (snap.prs.find((p) => p.key === summary.key) ?? summary)
   const activeJobForPr =
     state.job && state.job.prKey === summary.key
       ? state.job
@@ -4277,6 +4355,7 @@ function renderPrMainShellHtml(snap: DashboardSnapshot): string {
           <span>${esc(summary.headRefName)} → ${esc(summary.baseRefName)}</span>
           <span>+${summary.additions} / -${summary.deletions}</span>
           ${ciBadge ? `<span class="pill ${ciBadge.tone}">${esc(ciBadge.label)}</span>` : ''}
+          ${renderReleaseRequestPillHtml(releasePillPr)}
         </div>
         <div class="pr-top-reviewers">
           <div
@@ -4444,7 +4523,7 @@ const SCROLL_REGIONS: { id: string; prefix: string }[] = [
 function saveScrollPositions(): void {
   const leftEl = document.getElementById('left-scroll')
   if (leftEl && leftEl.clientHeight > 0) {
-    scrollMemory.set(`left:${state.prefs.activeTab}`, leftEl.scrollTop)
+    scrollMemory.set(`left:${getEffectiveLeftTab(state.snapshot)}`, leftEl.scrollTop)
   }
   for (const region of SCROLL_REGIONS) {
     const el = document.getElementById(region.id)
@@ -4456,7 +4535,7 @@ function saveScrollPositions(): void {
 
 function restoreScrollPositions(prScope: string): void {
   const leftEl = document.getElementById('left-scroll')
-  if (leftEl) leftEl.scrollTop = scrollMemory.get(`left:${state.prefs.activeTab}`) ?? 0
+  if (leftEl) leftEl.scrollTop = scrollMemory.get(`left:${getEffectiveLeftTab(state.snapshot)}`) ?? 0
   for (const region of SCROLL_REGIONS) {
     const el = document.getElementById(region.id)
     if (!el) continue

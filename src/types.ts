@@ -97,6 +97,11 @@ export type PrSummaryCard = {
   unresolvedThreadCount: number
   latestActivityTokens?: { id: string; authorLogin: string }[]
   notionUrls: string[]
+  // PR の作成者が全体コメントに書いたリリース申請（「リリース申請: <URL>」）。自分の PR でだけ検出する
+  releaseRequest?: {
+    url: string
+    commentedAt: string
+  } | null
   roles: {
     isAuthor: boolean
     isAssigned: boolean

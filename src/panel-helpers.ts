@@ -150,18 +150,147 @@ export function countHiddenInboxPrs(prs: PrSummaryCard[]): {
   return { approvedByMeCount, draftCount }
 }
 
+const RELEASE_REQUEST_KEYWORD = 'リリース申請'
+// URL として拾う文字。Markdown のリンクや括弧書きの中の URL で閉じ括弧まで拾わないよう、括弧と山括弧は含めない
+const RELEASE_URL_RE = /https?:\/\/[^\s<>"'`()[\]\u0080-\uffff]+/i
+
+function cleanReleaseRequestUrl(rawUrl: string | undefined): string | null {
+  if (!rawUrl) return null
+  // 文末の句読点や閉じ括弧は URL の一部ではないことがほとんどなので落とす
+  const url = rawUrl
+    .trim()
+    .replace(/&amp;/g, '&')
+    .replace(/[)\]>"',.;:!?]+$/, '')
+  return /^https?:\/\/[^\s/?#]+/i.test(url) ? url : null
+}
+
+/**
+ * コメント本文から、他の人の発言の引用とコード例を取り除く。
+ * 引用やコードブロックの中の「リリース申請」は本人の申請ではないため、判定の対象にしない。
+ */
+function stripQuotedAndFencedLines(body: string): string {
+  const kept: string[] = []
+  let fenceMarker: string | null = null
+  for (const line of body.replace(/<!--[\s\S]*?-->/g, '').split('\n')) {
+    const fenceMatch = /^\s*(```|~~~)/.exec(line)
+    if (fenceMatch) {
+      if (fenceMarker === null) fenceMarker = fenceMatch[1]
+      else if (fenceMarker === fenceMatch[1]) fenceMarker = null
+      continue
+    }
+    if (fenceMarker !== null) continue
+    if (/^\s*>/.test(line)) continue
+    kept.push(line)
+  }
+  return kept.join('\n')
+}
+
+function findReleaseRequestUrl(text: string): string | null {
+  const keywordIndex = text.indexOf(RELEASE_REQUEST_KEYWORD)
+  if (keywordIndex === -1) return null
+
+  // [リリース申請](URL) と <a href="URL">リリース申請</a> は、リンク先がそのまま申請の URL になる
+  const markdownLink = /\[[^\]\n]*リリース申請[^\]\n]*\]\(\s*<?(https?:\/\/[^\s)>]+)/i.exec(text)
+  const fromMarkdown = cleanReleaseRequestUrl(markdownLink?.[1])
+  if (fromMarkdown) return fromMarkdown
+
+  const htmlAnchor =
+    /<a\b[^>]*\bhref\s*=\s*["']?(https?:\/\/[^\s"'>]+)["']?[^>]*>[^<]*リリース申請/i.exec(text)
+  const fromAnchor = cleanReleaseRequestUrl(htmlAnchor?.[1])
+  if (fromAnchor) return fromAnchor
+
+  // 「リリース申請: URL」のように後ろへ書くのが普通なので、キーワードより後ろの URL を優先する
+  const after = cleanReleaseRequestUrl(RELEASE_URL_RE.exec(text.slice(keywordIndex))?.[0])
+  if (after) return after
+  return cleanReleaseRequestUrl(RELEASE_URL_RE.exec(text)?.[0])
+}
+
+/**
+ * PR の全体コメントから、PR の作成者が書いたリリース申請（「リリース申請: <URL>」）を探す。
+ *
+ * 申請を出し直したときは新しい URL を使いたいので、新しいコメントから順に見て最初に見つかったものを返す。
+ * 作成者以外のコメントと、引用・コードブロックの中の記述は申請として扱わない。
+ */
+export function extractReleaseRequestFromComments(
+  comments: ReadonlyArray<{
+    authorLogin?: string | null
+    author?: { login?: string | null } | null
+    body?: string | null
+    createdAt?: string | null
+  }>,
+  prAuthorLogin: string
+): { url: string; commentedAt: string } | null {
+  const authorLower = (prAuthorLogin || '').trim().toLowerCase()
+  if (!authorLower) return null
+
+  // GitHub は古い順に返すが、呼び出し元の並びに頼らないよう投稿時刻で並べ直す。時刻が読めないものは元の並びで後ろを新しいとみなす
+  const newestFirst = comments
+    .map((comment, index) => ({ comment, index, ms: Date.parse(String(comment?.createdAt || '')) }))
+    .sort((a, b) => {
+      if (Number.isFinite(a.ms) && Number.isFinite(b.ms) && a.ms !== b.ms) return b.ms - a.ms
+      return b.index - a.index
+    })
+
+  for (const { comment } of newestFirst) {
+    if (!comment) continue
+    const login = String(comment.authorLogin ?? comment.author?.login ?? '')
+    if (login.trim().toLowerCase() !== authorLower) continue
+    const url = findReleaseRequestUrl(stripQuotedAndFencedLines(String(comment.body ?? '')))
+    if (url) return { url, commentedAt: String(comment.createdAt || '') }
+  }
+  return null
+}
+
+/** 自分の PR で、リリース申請のコメントが見つかっているかを返す。 */
+export function isReleaseRequestedPr(pr: PrSummaryCard): boolean {
+  return Boolean(pr.roles.isAuthor && pr.releaseRequest?.url)
+}
+
+/** 「自分の PR」タブ。リリース申請済みの PR は「リリース申請中」タブへ分けるため、ここには含めない。 */
 export function filterMyPrs(prs: PrSummaryCard[], query: string): PrSummaryCard[] {
   const q = query.trim().toLowerCase()
-  return prs.filter((pr) => pr.roles.isAuthor && matchesSearchQuery(pr, q))
+  return prs.filter(
+    (pr) => pr.roles.isAuthor && !isReleaseRequestedPr(pr) && matchesSearchQuery(pr, q)
+  )
+}
+
+/** 「リリース申請中」タブ。 */
+export function filterReleaseRequestedPrs(prs: PrSummaryCard[], query: string): PrSummaryCard[] {
+  const q = query.trim().toLowerCase()
+  return prs.filter(
+    (pr) => pr.roles.isAuthor && isReleaseRequestedPr(pr) && matchesSearchQuery(pr, q)
+  )
+}
+
+/**
+ * 「リリース申請中」タブを出すかどうか。
+ * 検索語では絞り込まない。絞り込むと、タブを開いたまま検索語を入力している途中でタブが消えてしまう。
+ */
+export function hasReleaseRequestedPrs(prs: PrSummaryCard[]): boolean {
+  return prs.some((pr) => isReleaseRequestedPr(pr))
+}
+
+export type LeftTab = 'inbox' | 'mine' | 'release' | 'presets'
+
+/**
+ * 実際に表示する左カラムのタブを決める。
+ * 「リリース申請中」を開いたままリリース申請済みの PR が 0 件になると、タブ自体を出さなくなるので「自分の PR」に戻す。
+ */
+export function resolveEffectiveLeftTab(activeTab: LeftTab, prs: PrSummaryCard[]): LeftTab {
+  if (activeTab === 'release' && !hasReleaseRequestedPrs(prs)) return 'mine'
+  return activeTab
 }
 
 export type TabBadgeStats = {
   // レビュー依頼タブ: 下書きを除いた「自分が未承認のレビュー対象 PR 数」と、その中に未読があるか
   inboxUnapprovedCount: number
   inboxHasUnread: boolean
-  // 自分の PR タブ: 新着通知または未閲覧がある PR の未読・新着合計数、および自分の Open PR 総数
+  // 自分の PR タブ: リリース申請前の自分の PR だけを数える。未読・新着の合計数と Open PR の総数
   myUnreadOrNewCount: number
   myTotalCount: number
+  // リリース申請中タブ: リリース申請済みの自分の PR だけを数える
+  releaseUnreadOrNewCount: number
+  releaseTotalCount: number
 }
 
 /**
@@ -172,6 +301,8 @@ export function computeTabBadgeStats(prs: PrSummaryCard[]): TabBadgeStats {
   let inboxHasUnread = false
   let myUnreadOrNewCount = 0
   let myTotalCount = 0
+  let releaseUnreadOrNewCount = 0
+  let releaseTotalCount = 0
 
   for (const pr of prs) {
     if (isInboxCandidatePr(pr) && !pr.isDraft && pr.myReviewState !== 'APPROVED') {
@@ -182,11 +313,15 @@ export function computeTabBadgeStats(prs: PrSummaryCard[]): TabBadgeStats {
     }
 
     if (pr.roles.isAuthor) {
-      myTotalCount++
-      if (pr.unread.unreadEventCount > 0) {
-        myUnreadOrNewCount += pr.unread.unreadEventCount
-      } else if (pr.unread.neverViewed) {
-        myUnreadOrNewCount += 1
+      const unreadOrNew =
+        pr.unread.unreadEventCount > 0 ? pr.unread.unreadEventCount : pr.unread.neverViewed ? 1 : 0
+      // 1 つの PR はどちらか片方のタブにしか出ないので、件数もそのタブにだけ加算する
+      if (isReleaseRequestedPr(pr)) {
+        releaseTotalCount++
+        releaseUnreadOrNewCount += unreadOrNew
+      } else {
+        myTotalCount++
+        myUnreadOrNewCount += unreadOrNew
       }
     }
   }
@@ -195,7 +330,9 @@ export function computeTabBadgeStats(prs: PrSummaryCard[]): TabBadgeStats {
     inboxUnapprovedCount,
     inboxHasUnread,
     myUnreadOrNewCount,
-    myTotalCount
+    myTotalCount,
+    releaseUnreadOrNewCount,
+    releaseTotalCount
   }
 }
 

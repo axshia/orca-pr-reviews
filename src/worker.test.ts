@@ -342,6 +342,250 @@ describe('GitHubClient.fetchPullRequestDetail', () => {
   })
 })
 
+describe('GitHubClient のリリース申請の検出', () => {
+  const RELEASE_URL = 'https://onecareer.slack.com/archives/C04910V97PF/p1797889287219179'
+
+  // GraphQL が返す PR の node。テストごとに作成者とコメントだけを差し替える
+  function buildRawPrNode(overrides: Record<string, unknown>): Record<string, unknown> {
+    return {
+      id: 'PR_1',
+      number: 1,
+      title: 'feat: release target',
+      body: '',
+      url: 'https://github.com/acme/app/pull/1',
+      state: 'OPEN',
+      isDraft: false,
+      createdAt: '2026-12-20T00:00:00Z',
+      updatedAt: '2026-12-21T00:00:00Z',
+      headRefName: 'feat/r',
+      baseRefName: 'main',
+      headRefOid: 'oid1',
+      additions: 1,
+      deletions: 0,
+      changedFiles: 1,
+      mergeable: 'MERGEABLE',
+      reviewDecision: null,
+      repository: { nameWithOwner: 'acme/app' },
+      author: { login: 'axshia' },
+      assignees: { nodes: [] },
+      reviewRequests: { nodes: [] },
+      latestReviews: { nodes: [] },
+      reviews: { totalCount: 0, nodes: [] },
+      comments: { totalCount: 0, nodes: [] },
+      reviewThreads: { totalCount: 0, nodes: [] },
+      commits: { nodes: [] },
+      ...overrides
+    }
+  }
+
+  const releaseComment = {
+    author: { login: 'axshia' },
+    body: `リリース申請: ${RELEASE_URL}`,
+    createdAt: '2026-12-21T02:03:04Z'
+  }
+
+  function buildListResponse(nodes: {
+    authored?: Record<string, unknown>[]
+    assigned?: Record<string, unknown>[]
+  }): string {
+    return JSON.stringify({
+      data: {
+        rateLimit: { remaining: 4800 },
+        viewer: { login: 'axshia' },
+        authored: { nodes: nodes.authored ?? [] },
+        assigned: { nodes: nodes.assigned ?? [] },
+        requested: { nodes: [] },
+        reviewed: { nodes: [] }
+      }
+    })
+  }
+
+  describe('自分の PR の全体コメントに作成者の「リリース申請: URL」がある場合', () => {
+    test('fetchPullRequests は自分の PR にだけ releaseRequest を入れて返すこと', async () => {
+      const client = new GitHubClient(async () => ({
+        exitCode: 0,
+        stdout: buildListResponse({
+          authored: [
+            buildRawPrNode({ releaseCheckComments: { nodes: [releaseComment] } }),
+            buildRawPrNode({
+              id: 'PR_2',
+              number: 2,
+              releaseCheckComments: {
+                nodes: [{ author: { login: 'axshia' }, body: 'CI を直した', createdAt: '2026-12-21T00:00:00Z' }]
+              }
+            })
+          ],
+          assigned: [
+            // 他人の PR は、本人が申請を書いていても判定の対象にしない
+            buildRawPrNode({
+              id: 'PR_3',
+              number: 3,
+              author: { login: 'ken' },
+              releaseCheckComments: {
+                nodes: [{ ...releaseComment, author: { login: 'ken' } }]
+              }
+            })
+          ]
+        }),
+        stderr: '',
+        timedOut: false
+      }))
+
+      const res = await client.fetchPullRequests(['acme/app'])
+      const byKey = new Map(res.prs.map((pr) => [pr.key, pr]))
+      assert.deepEqual(byKey.get('acme/app#1')?.releaseRequest, {
+        url: RELEASE_URL,
+        commentedAt: '2026-12-21T02:03:04Z'
+      })
+      assert.equal(byKey.get('acme/app#2')?.releaseRequest, undefined)
+      assert.equal(byKey.get('acme/app#3')?.releaseRequest, undefined)
+    })
+
+    test('fetchPullRequests は判定用のコメントを authored の検索でだけ取ること', async () => {
+      const queries: string[] = []
+      const client = new GitHubClient(async (spec) => {
+        queries.push(String(JSON.parse(String(spec.stdin)).query))
+        return { exitCode: 0, stdout: buildListResponse({}), stderr: '', timedOut: false }
+      })
+
+      await client.fetchPullRequests(['acme/app'])
+      assert.equal(queries.length, 1)
+      assert.match(queries[0], /authored: search\([^)]*\) \{ nodes \{ \.\.\.AuthoredPrCard \} \}/)
+      assert.match(queries[0], /assigned: search\([^)]*\) \{ nodes \{ \.\.\.PrCard \} \}/)
+      assert.match(queries[0], /requested: search\([^)]*\) \{ nodes \{ \.\.\.PrCard \} \}/)
+      assert.match(queries[0], /reviewed: search\([^)]*\) \{ nodes \{ \.\.\.PrCard \} \}/)
+      assert.equal(queries[0].split('releaseCheckComments: comments(last: 40)').length - 1, 1)
+    })
+
+    test('fetchPullRequestDetail は comments から同じ releaseRequest を summary に入れて返すこと', async () => {
+      const client = new GitHubClient(async (spec) => {
+        if (spec.args.includes('graphql')) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              data: {
+                viewer: { login: 'axshia' },
+                repository: {
+                  pullRequest: buildRawPrNode({
+                    comments: {
+                      totalCount: 2,
+                      nodes: [
+                        {
+                          id: 'IC_1',
+                          databaseId: 1,
+                          author: { login: 'ken' },
+                          body: 'LGTM です',
+                          createdAt: '2026-12-20T05:00:00Z',
+                          url: 'https://github.com/acme/app/pull/1#issuecomment-1'
+                        },
+                        {
+                          id: 'IC_2',
+                          databaseId: 2,
+                          ...releaseComment,
+                          url: 'https://github.com/acme/app/pull/1#issuecomment-2'
+                        }
+                      ]
+                    }
+                  })
+                }
+              }
+            }),
+            stderr: '',
+            timedOut: false
+          }
+        }
+        return { exitCode: 0, stdout: JSON.stringify([[]]), stderr: '', timedOut: false }
+      })
+
+      const res = await client.fetchPullRequestDetail('acme/app#1')
+      assert.deepEqual(res.detail.summary.releaseRequest, {
+        url: RELEASE_URL,
+        commentedAt: '2026-12-21T02:03:04Z'
+      })
+    })
+  })
+
+  describe('他人の PR の全体コメントに「リリース申請: URL」がある場合', () => {
+    test('fetchPullRequestDetail は summary に releaseRequest を入れないこと', async () => {
+      const client = new GitHubClient(async (spec) => {
+        if (spec.args.includes('graphql')) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              data: {
+                viewer: { login: 'axshia' },
+                repository: {
+                  pullRequest: buildRawPrNode({
+                    author: { login: 'ken' },
+                    comments: {
+                      totalCount: 1,
+                      nodes: [
+                        {
+                          id: 'IC_1',
+                          databaseId: 1,
+                          ...releaseComment,
+                          author: { login: 'ken' },
+                          url: 'https://github.com/acme/app/pull/1#issuecomment-1'
+                        }
+                      ]
+                    }
+                  })
+                }
+              }
+            }),
+            stderr: '',
+            timedOut: false
+          }
+        }
+        return { exitCode: 0, stdout: JSON.stringify([[]]), stderr: '', timedOut: false }
+      })
+
+      const res = await client.fetchPullRequestDetail('acme/app#1')
+      assert.equal(res.detail.summary.releaseRequest, undefined)
+    })
+  })
+
+  describe('判定用のコメントを含む一覧の応答が上限サイズを超えた場合', () => {
+    test('コメントを取らないクエリでやり直し、releaseRequest なしで PR 一覧を返すこと', async () => {
+      const queries: string[] = []
+      const client = new GitHubClient(async (spec) => {
+        const query = String(JSON.parse(String(spec.stdin)).query)
+        queries.push(query)
+        if (query.includes('releaseCheckComments')) {
+          return { exitCode: 0, stdout: '{"data":{"viewer"', stderr: '', timedOut: false, truncated: true }
+        }
+        return {
+          exitCode: 0,
+          stdout: buildListResponse({ authored: [buildRawPrNode({})] }),
+          stderr: '',
+          timedOut: false
+        }
+      })
+
+      const res = await client.fetchPullRequests(['acme/app'])
+      assert.equal(queries.length, 2)
+      assert.equal(queries[1].includes('releaseCheckComments'), false)
+      assert.equal(queries[1].includes('AuthoredPrCard'), false)
+      assert.equal(res.prs.length, 1)
+      assert.equal(res.prs[0].key, 'acme/app#1')
+      assert.equal(res.prs[0].releaseRequest, undefined)
+    })
+  })
+
+  describe('一覧の取得が上限サイズの超過以外の理由で失敗した場合', () => {
+    test('やり直さずに失敗させること', async () => {
+      let callCount = 0
+      const client = new GitHubClient(async () => {
+        callCount++
+        return { exitCode: 1, stdout: '', stderr: '', timedOut: true }
+      })
+
+      await assert.rejects(() => client.fetchPullRequests(['acme/app']))
+      assert.equal(callCount, 1)
+    })
+  })
+})
+
 describe('evaluatePrStateTransitions', () => {
   describe('初回同期で自分が作成した未アサイン PR が存在する場合', () => {
     test('通知や過去 PR の一斉 AI チェックを発火させず自動アサイン対象のみを返すこと', () => {

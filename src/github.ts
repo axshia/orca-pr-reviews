@@ -5,6 +5,7 @@ import {
   type CommandRunner
 } from './exec'
 import { chunkTextByLines, safeShortText, truncateForOrca } from './japanese-format'
+import { extractReleaseRequestFromComments } from './panel-helpers'
 import type {
   CiRollupState,
   PrChangedFile,
@@ -17,15 +18,51 @@ import type {
   ReviewerStatusEntry
 } from './types'
 
-const PR_LIST_QUERY = `
+// 自分が作成した PR でだけ、リリース申請の判定に使う全体コメントの本文を取る。
+// 本文は大きくなりうるので、判定に使わない他の検索（assigned / requested / reviewed）には追加しない。
+const AUTHORED_PR_CARD_FRAGMENT = `
+fragment AuthoredPrCard on PullRequest {
+  ...PrCard
+  releaseCheckComments: comments(last: 40) {
+    nodes {
+      author { login }
+      body
+      createdAt
+    }
+  }
+}
+`
+
+/**
+ * PR 一覧のクエリを組み立てる。
+ * withReleaseComments が false のときは、リリース申請の判定用コメントを取らない軽いクエリにする。
+ */
+function buildPrListQuery(withReleaseComments: boolean): string {
+  const authoredFragment = withReleaseComments ? 'AuthoredPrCard' : 'PrCard'
+  return `
 query PrList($authored: String!, $assigned: String!, $requested: String!, $reviewed: String!, $n: Int = 35) {
   rateLimit { remaining resetAt }
   viewer { login avatarUrl(size: 64) }
-  authored: search(query: $authored, type: ISSUE, first: $n) { nodes { ...PrCard } }
+  authored: search(query: $authored, type: ISSUE, first: $n) { nodes { ...${authoredFragment} } }
   assigned: search(query: $assigned, type: ISSUE, first: $n) { nodes { ...PrCard } }
   requested: search(query: $requested, type: ISSUE, first: $n) { nodes { ...PrCard } }
   reviewed: search(query: $reviewed, type: ISSUE, first: $n) { nodes { ...PrCard } }
 }
+${PR_CARD_FRAGMENT}${withReleaseComments ? AUTHORED_PR_CARD_FRAGMENT : ''}`
+}
+
+/**
+ * gh の応答が runner の上限サイズを超えたことを表すエラー。
+ * 呼び出し側が「取る量を減らしてやり直す」と判断できるように、他の失敗と型で区別する。
+ */
+export class GraphqlResponseTooLargeError extends Error {
+  constructor() {
+    super('gh api graphql の応答が上限サイズを超過した')
+    this.name = 'GraphqlResponseTooLargeError'
+  }
+}
+
+const PR_CARD_FRAGMENT = `
 fragment PrCard on PullRequest {
   id
   number
@@ -333,7 +370,7 @@ export class GitHubClient {
       throw new Error('gh api graphql がタイムアウトした')
     }
     if (res.truncated) {
-      throw new Error('gh api graphql の応答が上限サイズを超過した')
+      throw new GraphqlResponseTooLargeError()
     }
 
     // Fine-grained PAT で一部 Team レビュアー等が FORBIDDEN になると gh は exitCode 1 を返すが、
@@ -412,20 +449,32 @@ export class GitHubClient {
         .filter(Boolean)
         .join(' ')
 
-      const data = await this.graphql<{
+      type PrListData = {
         rateLimit?: { remaining?: number }
         viewer: { login: string; avatarUrl?: string }
         authored: { nodes: RawPrNode[] }
         assigned: { nodes: RawPrNode[] }
         requested: { nodes: RawPrNode[] }
         reviewed: { nodes: RawPrNode[] }
-      }>(PR_LIST_QUERY, {
+      }
+      const listVariables = {
         authored: `${base} author:@me`,
         assigned: `${base} assignee:@me`,
         requested: `${base} review-requested:@me`,
         reviewed: `${base} reviewed-by:@me -author:@me`,
         n: 35
-      })
+      }
+
+      let data: PrListData
+      try {
+        data = await this.graphql<PrListData>(buildPrListQuery(true), listVariables)
+      } catch (err) {
+        // リリース申請の判定用コメントは本文を含むため、長いコメントが多いと応答が上限サイズを超えうる。
+        // その場合に同期全体を失敗させないよう、コメントを取らないクエリでやり直す。
+        // このときリリース申請は検出できず、該当の PR は「自分の PR」に残る。
+        if (!(err instanceof GraphqlResponseTooLargeError)) throw err
+        data = await this.graphql<PrListData>(buildPrListQuery(false), listVariables)
+      }
 
       viewerLogin = data.viewer?.login || viewerLogin
       recordAvatar(data.viewer?.login, data.viewer?.avatarUrl)
@@ -1028,6 +1077,15 @@ function normalizePrSummaryCard(
     Boolean(viewerLower && requestedReviewers.some((r) => r.toLowerCase() === viewerLower))
   const activityTokens = collectActivityTokens(node)
 
+  // リリース申請は自分の PR でだけ判定する。
+  // 一覧では releaseCheckComments、詳細では comments に本文付きのコメントが入るので、ある方を使う。
+  const releaseRequest = isAuthor
+    ? extractReleaseRequestFromComments(
+        node.releaseCheckComments?.nodes ?? node.comments?.nodes ?? [],
+        authorLogin
+      )
+    : null
+
   return {
     key,
     graphqlId: String(node.id || ''),
@@ -1058,6 +1116,7 @@ function normalizePrSummaryCard(
     unresolvedThreadCount,
     ...(activityTokens.length > 0 ? { latestActivityTokens: activityTokens } : {}),
     notionUrls: extractNotionUrls(String(node.body || '')),
+    ...(releaseRequest ? { releaseRequest } : {}),
     roles: {
       isAuthor,
       isAssigned,

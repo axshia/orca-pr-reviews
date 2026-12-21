@@ -668,13 +668,58 @@ body {
   gap: 6px;
   white-space: nowrap;
 }
+/* タブの幅をコンテナクエリで見るため、左カラムのタブ列をコンテナにする */
+.col-left .nav-tabs {
+  container: left-nav-tabs / inline-size;
+}
+/* 文字のタブは中身の幅を基準に残りを分け合う。等分にすると、4 タブのときに長いラベルがはみ出す */
 .col-left .nav-tab {
-  flex: 1 1 0;
+  flex: 1 1 auto;
   min-width: 0;
   justify-content: center;
-  padding: 8px 5px;
+  padding: 8px 4px;
   font-size: 12px;
   gap: 4px;
+}
+/* 幅が足りないときはラベルを省略記号で縮め、タブ列を横にはみ出させない。件数の丸は縮めない */
+.col-left .nav-tab .nav-tab-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.col-left .nav-tab .count-circle {
+  flex-shrink: 0;
+  /* 2 桁の件数が並んでも 4 タブが収まるよう、タブの中の丸だけ左右の余白を詰める */
+  padding: 0 4.5px;
+}
+/* 「設定・通知」はアイコンだけのタブ。幅を中身に固定して右端に寄せ、残りを文字のタブに回す */
+.col-left .nav-tab.icon-tab {
+  flex: 0 0 auto;
+  padding: 8px 9px;
+  gap: 4px;
+  margin-left: auto;
+}
+.nav-tab-icon {
+  display: block;
+  flex-shrink: 0;
+}
+/* 「リリース申請中」は 4 つ目のタブなので、左カラムが狭いときは短いラベル（申請中）に切り替える */
+.nav-tab .label-short {
+  display: none;
+}
+/* しきい値は、正式なラベルと 2 桁の件数 4 つが収まる幅（タブ列の中身の幅で 384px）に合わせている */
+@container left-nav-tabs (max-width: 383px) {
+  .nav-tab .label-long {
+    display: none;
+  }
+  .nav-tab .label-short {
+    display: inline;
+  }
+  /* 最小幅（328px）で 4 タブと 2 桁の件数が並んでもラベルが欠けないよう、文字のタブの余白を詰める */
+  .nav-tab:not(.icon-tab) {
+    padding: 8px 2px;
+    gap: 3px;
+  }
 }
 .nav-tab:hover {
   color: var(--fg-strong);
@@ -2808,6 +2853,15 @@ html.light .rbox .md-code[class*='lang-'] {
 }
 .ext-link:hover {
   text-decoration: underline;
+}
+/* ピルの形のリンク（リリース申請）。下線の代わりに枠線でホバーを示す */
+a.pill.ext-link:hover {
+  text-decoration: none;
+  border-color: var(--accent);
+}
+a.pill.ext-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 .section-card {
   background: var(--bg-card);

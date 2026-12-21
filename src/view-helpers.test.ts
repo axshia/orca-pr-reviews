@@ -32,9 +32,15 @@ import {
   buildPrActivityTimeline,
   computeTabBadgeStats,
   countHiddenInboxPrs,
+  extractReleaseRequestFromComments,
   filterInboxPrs,
+  filterMyPrs,
+  filterReleaseRequestedPrs,
+  hasReleaseRequestedPrs,
   isAuthorSelfExplanatoryThread,
   isCiAiTriggerComment,
+  isReleaseRequestedPr,
+  resolveEffectiveLeftTab,
   stripCiAiTriggerComments
 } from './panel-helpers'
 import { computeStatusBarState, decoratePrCardsWithState } from './state-diff'
@@ -1088,6 +1094,371 @@ describe('isCiAiTriggerComment / stripCiAiTriggerComments', () => {
     test('トリガーを含まないスレッドは同じオブジェクトをそのまま返すこと', () => {
       const thread = buildThread(['実際の指摘です。', '返信です。'])
       assert.equal(stripCiAiTriggerComments(thread), thread)
+    })
+  })
+})
+
+describe('extractReleaseRequestFromComments', () => {
+  const SLACK_URL = 'https://onecareer.slack.com/archives/C04910V97PF/p1797889287219179'
+
+  describe('PR の作成者が「リリース申請: URL」と全体コメントに書いている場合', () => {
+    test('URL とコメントの投稿時刻を返すこと', () => {
+      const result = extractReleaseRequestFromComments(
+        [
+          { author: { login: 'reviewer' }, body: 'LGTM です', createdAt: '2026-12-20T01:00:00Z' },
+          {
+            author: { login: 'axshia' },
+            body: `リリース申請: ${SLACK_URL}`,
+            createdAt: '2026-12-21T02:03:04Z'
+          }
+        ],
+        'axshia'
+      )
+      assert.deepEqual(result, { url: SLACK_URL, commentedAt: '2026-12-21T02:03:04Z' })
+    })
+
+    test('ログイン名の大文字・小文字と前後の空白が違っても作成者として扱うこと', () => {
+      const result = extractReleaseRequestFromComments(
+        [{ authorLogin: 'Axshia', body: `リリース申請: ${SLACK_URL}`, createdAt: '2026-12-21T02:03:04Z' }],
+        ' axshia '
+      )
+      assert.equal(result?.url, SLACK_URL)
+    })
+
+    test('URL の直後の句読点や閉じ括弧を URL に含めないこと', () => {
+      const result = extractReleaseRequestFromComments(
+        [
+          {
+            author: { login: 'axshia' },
+            body: `リリース申請しました（${SLACK_URL}）。`,
+            createdAt: '2026-12-21T02:03:04Z'
+          }
+        ],
+        'axshia'
+      )
+      assert.equal(result?.url, SLACK_URL)
+    })
+  })
+
+  describe('キーワードと URL を別の書き方で書いている場合', () => {
+    test('キーワードの次の行に URL がある形から URL を返すこと', () => {
+      const result = extractReleaseRequestFromComments(
+        [
+          {
+            author: { login: 'axshia' },
+            body: `リリース申請\n${SLACK_URL}\n\nよろしくお願いします。`,
+            createdAt: '2026-12-21T02:03:04Z'
+          }
+        ],
+        'axshia'
+      )
+      assert.equal(result?.url, SLACK_URL)
+    })
+
+    test('Markdown のリンク [リリース申請](URL) からリンク先を返すこと', () => {
+      const result = extractReleaseRequestFromComments(
+        [
+          {
+            author: { login: 'axshia' },
+            body: `参考: https://example.com/spec\n\n[リリース申請](${SLACK_URL}) を出しました。`,
+            createdAt: '2026-12-21T02:03:04Z'
+          }
+        ],
+        'axshia'
+      )
+      assert.equal(result?.url, SLACK_URL)
+    })
+
+    test('HTML のリンク <a href="URL">リリース申請</a> からリンク先を返すこと', () => {
+      const result = extractReleaseRequestFromComments(
+        [
+          {
+            author: { login: 'axshia' },
+            body: `<a href="${SLACK_URL}">リリース申請</a>`,
+            createdAt: '2026-12-21T02:03:04Z'
+          }
+        ],
+        'axshia'
+      )
+      assert.equal(result?.url, SLACK_URL)
+    })
+
+    test('キーワードより前にも URL があるときは、キーワードより後ろの URL を返すこと', () => {
+      const result = extractReleaseRequestFromComments(
+        [
+          {
+            author: { login: 'axshia' },
+            body: `仕様: https://example.com/spec\nリリース申請: ${SLACK_URL}`,
+            createdAt: '2026-12-21T02:03:04Z'
+          }
+        ],
+        'axshia'
+      )
+      assert.equal(result?.url, SLACK_URL)
+    })
+  })
+
+  describe('作成者がリリース申請を 2 回書いている場合', () => {
+    const olderUrl = 'https://onecareer.slack.com/archives/C04910V97PF/p1797000000000001'
+    const older = {
+      author: { login: 'axshia' },
+      body: `リリース申請: ${olderUrl}`,
+      createdAt: '2026-12-19T00:00:00Z'
+    }
+    const newer = {
+      author: { login: 'axshia' },
+      body: `リリース申請: ${SLACK_URL}`,
+      createdAt: '2026-12-21T02:03:04Z'
+    }
+
+    test('新しい方のコメントの URL と投稿時刻を返すこと', () => {
+      assert.deepEqual(extractReleaseRequestFromComments([older, newer], 'axshia'), {
+        url: SLACK_URL,
+        commentedAt: '2026-12-21T02:03:04Z'
+      })
+    })
+
+    test('コメントが新しい順に並んでいても、投稿時刻が新しい方を返すこと', () => {
+      assert.equal(extractReleaseRequestFromComments([newer, older], 'axshia')?.url, SLACK_URL)
+    })
+  })
+
+  describe('リリース申請として扱わないコメントしかない場合', () => {
+    test('作成者以外が書いた「リリース申請: URL」では null を返すこと', () => {
+      const result = extractReleaseRequestFromComments(
+        [
+          {
+            author: { login: 'reviewer' },
+            body: `リリース申請: ${SLACK_URL}`,
+            createdAt: '2026-12-21T02:03:04Z'
+          }
+        ],
+        'axshia'
+      )
+      assert.equal(result, null)
+    })
+
+    test('キーワードがなく URL だけのコメントでは null を返すこと', () => {
+      const result = extractReleaseRequestFromComments(
+        [{ author: { login: 'axshia' }, body: `スレッド: ${SLACK_URL}`, createdAt: '2026-12-21T02:03:04Z' }],
+        'axshia'
+      )
+      assert.equal(result, null)
+    })
+
+    test('キーワードだけで URL がないコメントでは null を返すこと', () => {
+      const result = extractReleaseRequestFromComments(
+        [
+          {
+            author: { login: 'axshia' },
+            body: 'リリース申請はこのあと出します。',
+            createdAt: '2026-12-21T02:03:04Z'
+          }
+        ],
+        'axshia'
+      )
+      assert.equal(result, null)
+    })
+
+    test('キーワードが引用（>）の中にしかないコメントでは null を返すこと', () => {
+      const result = extractReleaseRequestFromComments(
+        [
+          {
+            author: { login: 'axshia' },
+            body: `> リリース申請: ${SLACK_URL}\n\nこちらは別の PR の話です。`,
+            createdAt: '2026-12-21T02:03:04Z'
+          }
+        ],
+        'axshia'
+      )
+      assert.equal(result, null)
+    })
+
+    test('キーワードがコードブロックの中にしかないコメントでは null を返すこと', () => {
+      const result = extractReleaseRequestFromComments(
+        [
+          {
+            author: { login: 'axshia' },
+            body: ['書式の例:', '```', `リリース申請: ${SLACK_URL}`, '```'].join('\n'),
+            createdAt: '2026-12-21T02:03:04Z'
+          }
+        ],
+        'axshia'
+      )
+      assert.equal(result, null)
+    })
+
+    test('PR の作成者のログイン名が空のときは null を返すこと', () => {
+      const result = extractReleaseRequestFromComments(
+        [{ author: { login: '' }, body: `リリース申請: ${SLACK_URL}`, createdAt: '2026-12-21T02:03:04Z' }],
+        ''
+      )
+      assert.equal(result, null)
+    })
+
+    test('http / https 以外のスキームの URL しかないコメントでは null を返すこと', () => {
+      const result = extractReleaseRequestFromComments(
+        [
+          {
+            author: { login: 'axshia' },
+            body: 'リリース申請: slack://channel?team=T1&id=C04910V97PF',
+            createdAt: '2026-12-21T02:03:04Z'
+          }
+        ],
+        'axshia'
+      )
+      assert.equal(result, null)
+    })
+  })
+})
+
+describe('filterMyPrs / filterReleaseRequestedPrs / hasReleaseRequestedPrs / computeTabBadgeStats', () => {
+  const authorRoles = {
+    isAuthor: true,
+    isAssigned: false,
+    isReviewRequested: false,
+    isReviewedByMe: false
+  }
+  const releaseRequest = {
+    url: 'https://onecareer.slack.com/archives/C04910V97PF/p1797889287219179',
+    commentedAt: '2026-12-21T02:03:04Z'
+  }
+  const viewedUnread = {
+    neverViewed: false,
+    unreadEventCount: 0,
+    isUnread: false,
+    hasNewApproval: false,
+    hasNewChangesRequested: false,
+    hasNewComment: false,
+    hasNewReviewRequest: false,
+    hasAiAlert: false
+  }
+
+  describe('リリース申請していない自分の PR 2件・申請済みの自分の PR 1件・他人の PR 1件がある場合', () => {
+    const prs: PrSummaryCard[] = [
+      buildSamplePr({
+        key: 'acme/app#1',
+        title: 'feat: plain one',
+        authorLogin: 'axshia',
+        roles: authorRoles,
+        unread: viewedUnread
+      }),
+      buildSamplePr({
+        key: 'acme/app#2',
+        title: 'feat: plain two',
+        authorLogin: 'axshia',
+        roles: authorRoles,
+        unread: { ...viewedUnread, unreadEventCount: 3, isUnread: true }
+      }),
+      buildSamplePr({
+        key: 'acme/app#3',
+        title: 'feat: releasing',
+        authorLogin: 'axshia',
+        roles: authorRoles,
+        releaseRequest,
+        unread: { ...viewedUnread, neverViewed: true, isUnread: true }
+      }),
+      // 他人の PR に releaseRequest が付いていても、自分の PR ではないのでどちらのタブにも出さない
+      buildSamplePr({ key: 'acme/app#4', title: 'feat: others', releaseRequest })
+    ]
+
+    test('filterMyPrs は申請していない自分の PR だけを返すこと', () => {
+      assert.deepEqual(
+        filterMyPrs(prs, '').map((pr) => pr.key),
+        ['acme/app#1', 'acme/app#2']
+      )
+    })
+
+    test('filterReleaseRequestedPrs は申請済みの自分の PR だけを返すこと', () => {
+      assert.deepEqual(
+        filterReleaseRequestedPrs(prs, '').map((pr) => pr.key),
+        ['acme/app#3']
+      )
+    })
+
+    test('どの自分の PR も 2 つのタブの片方にだけ入ること', () => {
+      const mineKeys = filterMyPrs(prs, '').map((pr) => pr.key)
+      const releaseKeys = filterReleaseRequestedPrs(prs, '').map((pr) => pr.key)
+      assert.equal(mineKeys.filter((key) => releaseKeys.includes(key)).length, 0)
+      assert.equal(mineKeys.length + releaseKeys.length, 3)
+    })
+
+    test('isReleaseRequestedPr は申請済みの自分の PR でだけ true を返すこと', () => {
+      assert.deepEqual(
+        prs.map((pr) => isReleaseRequestedPr(pr)),
+        [false, false, true, false]
+      )
+    })
+
+    test('hasReleaseRequestedPrs は true を返すこと', () => {
+      assert.equal(hasReleaseRequestedPrs(prs), true)
+    })
+
+    test('検索で絞り込むと、それぞれのタブの中だけで絞り込むこと', () => {
+      assert.deepEqual(
+        filterMyPrs(prs, 'releasing').map((pr) => pr.key),
+        []
+      )
+      assert.deepEqual(
+        filterReleaseRequestedPrs(prs, 'releasing').map((pr) => pr.key),
+        ['acme/app#3']
+      )
+      assert.deepEqual(
+        filterReleaseRequestedPrs(prs, 'plain').map((pr) => pr.key),
+        []
+      )
+    })
+
+    test('computeTabBadgeStats は自分の PR と申請中の件数を重複させずに分けて返すこと', () => {
+      const stats = computeTabBadgeStats(prs)
+      assert.equal(stats.myTotalCount, 2)
+      assert.equal(stats.myUnreadOrNewCount, 3)
+      assert.equal(stats.releaseTotalCount, 1)
+      assert.equal(stats.releaseUnreadOrNewCount, 1)
+    })
+
+    test('resolveEffectiveLeftTab は release をそのまま返すこと', () => {
+      assert.equal(resolveEffectiveLeftTab('release', prs), 'release')
+    })
+  })
+
+  describe('リリース申請済みの自分の PR が 1 件もない場合', () => {
+    const prs: PrSummaryCard[] = [
+      buildSamplePr({ key: 'acme/app#1', authorLogin: 'axshia', roles: authorRoles }),
+      // url が空の releaseRequest は申請として扱わない
+      buildSamplePr({
+        key: 'acme/app#2',
+        authorLogin: 'axshia',
+        roles: authorRoles,
+        releaseRequest: { url: '', commentedAt: '' }
+      }),
+      buildSamplePr({ key: 'acme/app#3', releaseRequest })
+    ]
+
+    test('hasReleaseRequestedPrs は false を返すこと', () => {
+      assert.equal(hasReleaseRequestedPrs(prs), false)
+    })
+
+    test('filterReleaseRequestedPrs は空を返し、filterMyPrs は自分の PR をすべて返すこと', () => {
+      assert.deepEqual(filterReleaseRequestedPrs(prs, ''), [])
+      assert.deepEqual(
+        filterMyPrs(prs, '').map((pr) => pr.key),
+        ['acme/app#1', 'acme/app#2']
+      )
+    })
+
+    test('computeTabBadgeStats は申請中の件数を 0 で返すこと', () => {
+      const stats = computeTabBadgeStats(prs)
+      assert.equal(stats.releaseTotalCount, 0)
+      assert.equal(stats.releaseUnreadOrNewCount, 0)
+      assert.equal(stats.myTotalCount, 2)
+    })
+
+    test('resolveEffectiveLeftTab は release を mine に読み替え、他のタブはそのまま返すこと', () => {
+      assert.equal(resolveEffectiveLeftTab('release', prs), 'mine')
+      assert.equal(resolveEffectiveLeftTab('inbox', prs), 'inbox')
+      assert.equal(resolveEffectiveLeftTab('mine', prs), 'mine')
+      assert.equal(resolveEffectiveLeftTab('presets', prs), 'presets')
     })
   })
 })

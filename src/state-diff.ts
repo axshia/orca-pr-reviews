@@ -1,3 +1,4 @@
+import { isInboxCandidatePr } from './panel-helpers'
 import type {
   AiJobState,
   AiPrAnalysisResult,
@@ -35,7 +36,10 @@ export type DiffEvaluationOutput = {
 }
 
 export function buildAiSignature(
-  pr: Pick<PrSummaryCard, 'headRefOid' | 'commentCount' | 'totalThreadCount' | 'latestActivityTokens'>
+  pr: Pick<
+    PrSummaryCard,
+    'headRefOid' | 'commentCount' | 'totalThreadCount' | 'latestActivityTokens'
+  >
 ): string {
   const tokenTail = (pr.latestActivityTokens ?? [])
     .slice(-5)
@@ -44,9 +48,6 @@ export function buildAiSignature(
   return `${pr.headRefOid}:${pr.commentCount}:${pr.totalThreadCount}:${tokenTail}`
 }
 
-/**
- * 前回ポーリング時の状態と最新 PR 一覧を比較し、新着通知・自動アサイン対象・AI 自動チェック対象を算出する。
- */
 export function evaluatePrStateTransitions(params: {
   previous: PersistedTrackerState
   prs: PrSummaryCard[]
@@ -98,14 +99,15 @@ export function evaluatePrStateTransitions(params: {
     const currentTokens = pr.latestActivityTokens ?? []
     const prevTokenSet = new Set(prev?.seenActivityTokenIds ?? [])
     const newExternalTokens = currentTokens.filter(
-      (t) => !prevTokenSet.has(t.id) && (!viewerLower || t.authorLogin.toLowerCase() !== viewerLower)
+      (t) =>
+        !prevTokenSet.has(t.id) && (!viewerLower || t.authorLogin.toLowerCase() !== viewerLower)
     )
 
     let hasNewExternalComment = false
 
     if (!isBaseline) {
       if (!prev) {
-        if (pr.roles.isReviewRequested && !pr.roles.isAuthor) {
+        if (pr.roles.isReviewRequested && !pr.roles.isAuthor && !pr.isDraft) {
           newNotifications.push({
             id: `notif:${pr.key}:review_req:${now}`,
             prKey: pr.key,
@@ -157,11 +159,11 @@ export function evaluatePrStateTransitions(params: {
         const currComments = pr.commentCount + pr.totalThreadCount
         const countDelta = currComments - prevComments
 
-        // アクティビティトークンがある場合は自分の発言を除外した差分を使い、トークン未取得時のみ件数増減へフォールバックする
         if (currentTokens.length > 0) {
           if (newExternalTokens.length > 0) {
             hasNewExternalComment = true
-            const lastActor = newExternalTokens[newExternalTokens.length - 1].authorLogin || 'reviewer'
+            const lastActor =
+              newExternalTokens[newExternalTokens.length - 1].authorLogin || 'reviewer'
             newNotifications.push({
               id: `notif:${pr.key}:comment:${newExternalTokens[0].id}:${now}`,
               prKey: pr.key,
@@ -191,7 +193,12 @@ export function evaluatePrStateTransitions(params: {
           })
         }
 
-        if (!prev.wasReviewRequestedToMe && pr.roles.isReviewRequested && !pr.roles.isAuthor) {
+        if (
+          !prev.wasReviewRequestedToMe &&
+          pr.roles.isReviewRequested &&
+          !pr.roles.isAuthor &&
+          !pr.isDraft
+        ) {
           newNotifications.push({
             id: `notif:${pr.key}:rereq:${now}`,
             prKey: pr.key,
@@ -208,9 +215,9 @@ export function evaluatePrStateTransitions(params: {
       }
     }
 
-    // 初回起動時に既存の大量 PR を一斉 AI 実行しないよう、ベースライン確定後の新規・更新 PR のみを自動キュー対象にする
     const isRelevantRole =
-      pr.roles.isAuthor || pr.roles.isReviewRequested || pr.roles.isAssigned
+      pr.roles.isAuthor ||
+      ((pr.roles.isReviewRequested || pr.roles.isAssigned) && pr.myReviewState !== 'APPROVED')
     const failedCount = prev?.failedAiAttempts?.[currentAiSig] ?? 0
 
     if (
@@ -222,7 +229,8 @@ export function evaluatePrStateTransitions(params: {
       failedCount < MAX_AUTO_AI_FAILURES_PER_SIGNATURE
     ) {
       const signatureChanged = prev?.lastAiSignature !== currentAiSig
-      const needsInitialOrNewHead = !alreadyAnalyzedCurrentHead && (!prev || prev.headRefOid !== pr.headRefOid)
+      const needsInitialOrNewHead =
+        !alreadyAnalyzedCurrentHead && (!prev || prev.headRefOid !== pr.headRefOid)
       const hasNewCommentOnMyPr = pr.roles.isAuthor && hasNewExternalComment && signatureChanged
 
       if (needsInitialOrNewHead || hasNewCommentOnMyPr) {
@@ -248,7 +256,6 @@ export function evaluatePrStateTransitions(params: {
     }
   }
 
-  // クローズ済み PR のトラッキング情報が無限肥大化しないよう直近分のみ保持する
   const closedEntries = Object.entries(params.previous.seenByPr)
     .filter(([key]) => !activeKeys.has(key))
     .sort((a, b) => (b[1].lastSeenAt ?? 0) - (a[1].lastSeenAt ?? 0))
@@ -273,12 +280,17 @@ export function decoratePrCardsWithState(
   prs: PrSummaryCard[],
   notifications: NotificationItem[],
   analyses: Record<string, AiPrAnalysisResult>,
-  activeJobs: Record<string, AiJobState>
+  activeJobs: Record<string, AiJobState>,
+  viewedPrKeys: Record<string, number> = {}
 ): PrSummaryCard[] {
   return prs.map((pr) => {
     const unreadNotifs = notifications.filter((n) => n.prKey === pr.key && !n.read)
+    const neverViewed = !Object.hasOwn(viewedPrKeys, pr.key)
+    const unreadEventCount = unreadNotifs.length
     const unread: PrUnreadSummary = {
-      unreadCount: unreadNotifs.length,
+      neverViewed,
+      unreadEventCount,
+      isUnread: neverViewed || unreadEventCount > 0,
       hasNewApproval: unreadNotifs.some((n) => n.kind === 'approved'),
       hasNewChangesRequested: unreadNotifs.some((n) => n.kind === 'changes_requested'),
       hasNewComment: unreadNotifs.some((n) => n.kind === 'commented'),
@@ -324,17 +336,17 @@ export function computeStatusBarState(params: {
 }): StatusBarState {
   const unread = params.notifications.filter((n) => !n.read)
   const reviewWaiting = params.prs.filter(
-    (p) => p.roles.isReviewRequested && !p.roles.isAuthor
+    (p) => isInboxCandidatePr(p) && !p.isDraft && p.myReviewState !== 'APPROVED'
   ).length
   const myPrs = params.prs.filter((p) => p.roles.isAuthor).length
   const hasCriticalAi = params.prs.some((p) => p.aiVerdict === 'critical_defect')
 
   if (params.activeJobsCount > 0) {
     return {
-      text: `AI解析中(${params.activeJobsCount}) · PR ${params.prs.length}`,
+      text: `AI解析中(${params.activeJobsCount}) · レビュー ${reviewWaiting}`,
       icon: 'bot',
       tone: 'accent',
-      tooltip: `AI 自動チェック実行中 ${params.activeJobsCount} 件 / レビュー待ち ${reviewWaiting} 件 / 自分の PR ${myPrs} 件`
+      tooltip: `AI 自動チェック実行中 ${params.activeJobsCount} 件 / 未承認レビュー依頼 ${reviewWaiting} 件 / 自分の PR ${myPrs} 件`
     }
   }
 
@@ -342,8 +354,8 @@ export function computeStatusBarState(params: {
     return {
       text:
         unread.length > 0
-          ? `要確認 ${unread.length} · PR ${params.prs.length}`
-          : `AI警告 · PR ${params.prs.length}`,
+          ? `要確認 ${unread.length} · レビュー ${reviewWaiting}`
+          : `AI警告 · レビュー ${reviewWaiting}`,
       icon: 'warning',
       tone: 'danger',
       tooltip: `致命的な欠陥の可能性あり / 未読通知 ${unread.length} 件`
@@ -354,26 +366,26 @@ export function computeStatusBarState(params: {
     const hasChangesReq = unread.some((n) => n.kind === 'changes_requested')
     const onlyApprovals = unread.every((n) => n.kind === 'approved')
     return {
-      text: `新着 ${unread.length} · PR ${params.prs.length}`,
+      text: `新着 ${unread.length} · レビュー ${reviewWaiting}`,
       icon: 'bell',
       tone: hasChangesReq ? 'warning' : onlyApprovals ? 'success' : 'accent',
-      tooltip: `未読通知 ${unread.length} 件（レビュー待ち ${reviewWaiting} 件 / 自分の PR ${myPrs} 件）`
+      tooltip: `未読通知 ${unread.length} 件（未承認レビュー依頼 ${reviewWaiting} 件 / 自分の PR ${myPrs} 件）`
     }
   }
 
   if (reviewWaiting > 0) {
     return {
-      text: `レビュー待ち ${reviewWaiting} · 自PR ${myPrs}`,
+      text: `レビュー ${reviewWaiting} · 自PR ${myPrs}`,
       icon: 'branch',
       tone: 'warning',
-      tooltip: `あなたがレビュー依頼されている PR: ${reviewWaiting} 件 / 自分の Open PR: ${myPrs} 件`
+      tooltip: `未承認のレビュー対象 PR: ${reviewWaiting} 件 / 自分の Open PR: ${myPrs} 件`
     }
   }
 
   return {
-    text: params.prs.length > 0 ? `PR ${params.prs.length}` : 'PR 0',
+    text: myPrs > 0 ? `自PR ${myPrs}` : 'PR 0',
     icon: params.prs.length > 0 ? 'check' : 'branch',
     tone: 'neutral',
-    tooltip: `監視中の Open PR: ${params.prs.length} 件（未読通知なし）`
+    tooltip: `未承認のレビュー依頼なし / 自分の Open PR: ${myPrs} 件`
   }
 }

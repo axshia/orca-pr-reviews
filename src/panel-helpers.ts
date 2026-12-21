@@ -1,4 +1,3 @@
-import type { Tone } from 'orca'
 import type {
   AiCommentValidityKind,
   AiOverallVerdictKind,
@@ -9,9 +8,11 @@ import type {
   ReviewerStatusEntry
 } from './types'
 
+export type ToneKind = 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
+
 export function verdictBadgeInfo(verdict: AiOverallVerdictKind | string): {
   label: string
-  tone: Tone
+  tone: ToneKind
 } {
   switch (verdict) {
     case 'approvable':
@@ -29,7 +30,7 @@ export function verdictBadgeInfo(verdict: AiOverallVerdictKind | string): {
 
 export function commentValidityBadgeInfo(validity: AiCommentValidityKind | string): {
   label: string
-  tone: Tone
+  tone: ToneKind
 } {
   switch (validity) {
     case 'valid_must_fix':
@@ -47,7 +48,7 @@ export function commentValidityBadgeInfo(validity: AiCommentValidityKind | strin
 
 export function reviewDecisionBadgeInfo(decision: ReviewDecision): {
   label: string
-  tone: Tone
+  tone: ToneKind
 } | null {
   switch (decision) {
     case 'APPROVED':
@@ -61,7 +62,7 @@ export function reviewDecisionBadgeInfo(decision: ReviewDecision): {
   }
 }
 
-export function ciBadgeInfo(ci: CiRollupState): { label: string; tone: Tone } | null {
+export function ciBadgeInfo(ci: CiRollupState): { label: string; tone: ToneKind } | null {
   switch (ci) {
     case 'SUCCESS':
       return { label: 'CI 成功', tone: 'success' }
@@ -76,18 +77,22 @@ export function ciBadgeInfo(ci: CiRollupState): { label: string; tone: Tone } | 
   }
 }
 
-export function reviewerStatusBadge(entry: ReviewerStatusEntry): { label: string; tone: Tone } {
+export function reviewerStatusPresentation(entry: ReviewerStatusEntry): {
+  symbol: string
+  statusText: string
+  tone: ToneKind
+} {
   switch (entry.state) {
     case 'APPROVED':
-      return { label: `✓ ${entry.login}`, tone: 'success' }
+      return { symbol: '✓', statusText: 'Approved', tone: 'success' }
     case 'CHANGES_REQUESTED':
-      return { label: `! ${entry.login}`, tone: 'danger' }
+      return { symbol: '!', statusText: 'Changes Requested', tone: 'danger' }
     case 'COMMENTED':
-      return { label: `💬 ${entry.login}`, tone: 'accent' }
+      return { symbol: '#', statusText: 'Commented', tone: 'accent' }
     case 'DISMISSED':
-      return { label: `- ${entry.login}`, tone: 'neutral' }
+      return { symbol: '−', statusText: 'Dismissed', tone: 'neutral' }
     default:
-      return { label: `⏳ ${entry.login}`, tone: 'warning' }
+      return { symbol: '•', statusText: 'レビュー待ち', tone: 'warning' }
   }
 }
 
@@ -99,20 +104,97 @@ export function matchingPresetsForRepo(
   return presets.filter((p) => p.repo.toLowerCase() === lower || p.repo === '*')
 }
 
-export function filterInboxPrs(prs: PrSummaryCard[], query: string): PrSummaryCard[] {
-  const q = query.trim().toLowerCase()
+export type InboxFilterOptions = {
+  query: string
+  includeApprovedByMe: boolean
+  includeDrafts: boolean
+}
+
+export function isInboxCandidatePr(pr: PrSummaryCard): boolean {
+  return (
+    !pr.roles.isAuthor &&
+    (pr.roles.isReviewRequested || pr.roles.isAssigned || pr.roles.isReviewedByMe)
+  )
+}
+
+/**
+ * レビュー依頼一覧のフィルタリング。
+ * デフォルトでは「下書き (Draft)」および「自分が既に承認済み (myReviewState === 'APPROVED')」の PR を除外する。
+ */
+export function filterInboxPrs(prs: PrSummaryCard[], options: InboxFilterOptions): PrSummaryCard[] {
+  const q = options.query.trim().toLowerCase()
   return prs.filter((pr) => {
-    const inInbox =
-      !pr.roles.isAuthor &&
-      (pr.roles.isReviewRequested || pr.roles.isAssigned || pr.roles.isReviewedByMe)
-    if (!inInbox) return false
+    if (!isInboxCandidatePr(pr)) return false
+    if (!options.includeDrafts && pr.isDraft) return false
+    if (!options.includeApprovedByMe && pr.myReviewState === 'APPROVED') return false
     return matchesSearchQuery(pr, q)
   })
+}
+
+export function countHiddenInboxPrs(prs: PrSummaryCard[]): {
+  approvedByMeCount: number
+  draftCount: number
+} {
+  let approvedByMeCount = 0
+  let draftCount = 0
+  for (const pr of prs) {
+    if (!isInboxCandidatePr(pr)) continue
+    if (pr.isDraft) {
+      draftCount++
+    } else if (pr.myReviewState === 'APPROVED') {
+      approvedByMeCount++
+    }
+  }
+  return { approvedByMeCount, draftCount }
 }
 
 export function filterMyPrs(prs: PrSummaryCard[], query: string): PrSummaryCard[] {
   const q = query.trim().toLowerCase()
   return prs.filter((pr) => pr.roles.isAuthor && matchesSearchQuery(pr, q))
+}
+
+export type TabBadgeStats = {
+  // レビュー依頼タブ: 下書きを除いた「自分が未承認のレビュー対象 PR 数」と、その中に未読があるか
+  inboxUnapprovedCount: number
+  inboxHasUnread: boolean
+  // 自分の PR タブ: 新着通知または未閲覧がある PR の未読・新着合計数、および自分の Open PR 総数
+  myUnreadOrNewCount: number
+  myTotalCount: number
+}
+
+/**
+ * タブ見出しの丸バッジ用の数値と赤バッジ判定を算出する。
+ */
+export function computeTabBadgeStats(prs: PrSummaryCard[]): TabBadgeStats {
+  let inboxUnapprovedCount = 0
+  let inboxHasUnread = false
+  let myUnreadOrNewCount = 0
+  let myTotalCount = 0
+
+  for (const pr of prs) {
+    if (isInboxCandidatePr(pr) && !pr.isDraft && pr.myReviewState !== 'APPROVED') {
+      inboxUnapprovedCount++
+      if (pr.unread.isUnread) {
+        inboxHasUnread = true
+      }
+    }
+
+    if (pr.roles.isAuthor) {
+      myTotalCount++
+      if (pr.unread.unreadEventCount > 0) {
+        myUnreadOrNewCount += pr.unread.unreadEventCount
+      } else if (pr.unread.neverViewed) {
+        myUnreadOrNewCount += 1
+      }
+    }
+  }
+
+  return {
+    inboxUnapprovedCount,
+    inboxHasUnread,
+    myUnreadOrNewCount,
+    myTotalCount
+  }
 }
 
 function matchesSearchQuery(pr: PrSummaryCard, q: string): boolean {
@@ -126,10 +208,30 @@ function matchesSearchQuery(pr: PrSummaryCard, q: string): boolean {
   )
 }
 
-export function composePrBodyWithNotionUrl(notionUrl: string, body: string): string {
-  const cleanUrl = notionUrl.trim()
-  const cleanBody = body.trim()
-  if (!cleanUrl) return cleanBody
-  if (cleanBody.includes(cleanUrl)) return cleanBody
-  return `## 関連 Notion チケット\n- ${cleanUrl}\n\n${cleanBody}`.trim()
+const AVATAR_PALETTE = [
+  '#3b82f6',
+  '#8b5cf6',
+  '#ec4899',
+  '#10b981',
+  '#f59e0b',
+  '#06b6d4',
+  '#6366f1',
+  '#14b8a6'
+]
+
+/**
+ * GitHub アバター未取得時または Team レビュアー用の丸型イニシャル SVG data URI を生成する。
+ */
+export function buildFallbackAvatarDataUri(login: string): string {
+  const clean = (login || '?').replace(/^@/, '')
+  const baseName = clean.includes('/') ? clean.split('/').pop() || clean : clean
+  const rawChar = (baseName[0] || '?').toUpperCase()
+  const initial = rawChar.replace(/[&<>"']/g, '?')
+  let hash = 0
+  for (let i = 0; i < clean.length; i++) {
+    hash = (hash * 31 + clean.charCodeAt(i)) | 0
+  }
+  const bg = AVATAR_PALETTE[Math.abs(hash) % AVATAR_PALETTE.length]
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="16" fill="${bg}"/><text x="16" y="21" text-anchor="middle" fill="#ffffff" font-family="-apple-system,BlinkMacSystemFont,sans-serif" font-size="15" font-weight="600">${initial}</text></svg>`
+  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`
 }

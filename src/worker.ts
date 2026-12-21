@@ -1,6 +1,11 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { AiOrchestrator } from './ai-orchestrator'
 import {
+  resolveAvatarDataUris,
+  type AvatarCacheEntry,
+  type AvatarFetcher
+} from './avatars'
+import {
   defaultCommandRunner,
   parseRepositorySettingList,
   parseReviewerList,
@@ -27,8 +32,7 @@ import type {
   PrChangedFile,
   PrDetailData,
   PrSummaryCard,
-  RepoReviewerPreset,
-  WorktreeBranchCandidate
+  RepoReviewerPreset
 } from './types'
 
 const STORAGE_KEYS = {
@@ -39,24 +43,31 @@ const STORAGE_KEYS = {
   NOTIFICATIONS: 'prReviews.notifications',
   ANALYSES: 'prReviews.analyses',
   NOTION_CACHE: 'prReviews.notionCache',
+  AVATAR_CACHE: 'prReviews.avatarCache',
+  VIEWED_PRS: 'prReviews.viewedPrKeys',
   TRACKER: 'prReviews.tracker',
+  RATE_LIMIT: 'prReviews.rateLimitRemaining',
   LAST_SYNCED_AT: 'prReviews.lastSyncedAt'
 } as const
 
-// IPC 応答 1 MiB 上限に対して余裕を持たせるパッチ同梱予算
-const DETAIL_PATCH_BUDGET_BYTES = 420_000
+const DETAIL_PATCH_BUDGET_BYTES = 400_000
 const MAX_CACHED_DETAILS = 25
 const MAX_STORED_ANALYSES = 80
 const MAX_NOTION_CACHE_ENTRIES = 120
+const MAX_CLOSED_VIEWED_PR_ENTRIES = 180
+const MIN_GITHUB_GRAPHQL_BUDGET = 200
 
 let injectedTestRunner: CommandRunner | null = null
+let injectedAvatarFetcher: AvatarFetcher | null = null
 let disableBackgroundTimersForTest = false
 
 export function __setWorkerTestConfig(options: {
   runner?: CommandRunner | null
+  avatarFetcher?: AvatarFetcher | null
   disableTimers?: boolean
 }): void {
   injectedTestRunner = options.runner ?? null
+  injectedAvatarFetcher = options.avatarFetcher ?? null
   disableBackgroundTimersForTest = options.disableTimers ?? false
 }
 
@@ -83,7 +94,6 @@ export default function activate(orca: OrcaWorkerApi): void {
   let syncError: string | null = null
   let syncInFlight: Promise<DashboardSnapshot> | null = null
 
-  // 長時間ジョブ完了時の stale read-modify-write を防ぐための直列化ロック
   let storageMutex: Promise<void> = Promise.resolve()
   function withStorageLock<T>(fn: () => Promise<T>): Promise<T> {
     const next = storageMutex.then(fn, fn)
@@ -94,10 +104,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     return next
   }
 
-  let cachedWorktrees: WorktreeBranchCandidate[] = []
   let cachedDiscoveredRepos: string[] = []
+  const pathToRepoCache = new Map<string, string | null>()
+  const knownAvatarUrls = new Map<string, string>()
 
   const detailCache = new Map<string, PrDetailData>()
+  const detailInFlight = new Map<string, Promise<PrDetailData>>()
   const activeJobs: Record<string, AiJobState> = {}
   const aiQueue: { prKey: string; refreshNotion: boolean }[] = []
   let isProcessingAiQueue = false
@@ -109,6 +121,36 @@ export default function activate(orca: OrcaWorkerApi): void {
       const oldest = detailCache.keys().next().value
       if (!oldest) break
       detailCache.delete(oldest)
+    }
+  }
+
+  function rememberAvatarUrls(map: Map<string, string>): void {
+    for (const [k, v] of map.entries()) {
+      knownAvatarUrls.set(k.toLowerCase(), v)
+    }
+  }
+
+  async function fetchDetailDeduped(prKey: string, forceRefresh = false): Promise<PrDetailData> {
+    if (!forceRefresh) {
+      const cached = detailCache.get(prKey)
+      if (cached) return cached
+    }
+    const existing = detailInFlight.get(prKey)
+    if (existing) return await existing
+
+    const promise = (async () => {
+      const fetched = await gh.fetchPullRequestDetail(prKey)
+      putDetailCache(prKey, fetched.detail)
+      rememberAvatarUrls(fetched.avatarUrls)
+      void warmAvatarCache(fetched.avatarUrls)
+      return fetched.detail
+    })()
+
+    detailInFlight.set(prKey, promise)
+    try {
+      return await promise
+    } finally {
+      detailInFlight.delete(prKey)
     }
   }
 
@@ -144,21 +186,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     return val !== null && val !== undefined ? (val as unknown as T) : fallback
   }
 
-  async function discoverWorktreesAndProjects(settings: PluginSettingsValues): Promise<{
-    repos: string[]
-    worktrees: WorktreeBranchCandidate[]
-    focusedWorkspaceId: string | null
-  }> {
+  async function discoverRepositories(settings: PluginSettingsValues): Promise<string[]> {
     const repoSet = new Map<string, string>()
     for (const r of parseRepositorySettingList(settings.repositories)) {
       repoSet.set(r.toLowerCase(), r)
     }
 
-    const pathToRepo = new Map<string, string | null>()
     const resolveCachedRepo = async (fsPath: string): Promise<string | null> => {
-      if (pathToRepo.has(fsPath)) return pathToRepo.get(fsPath) ?? null
+      if (pathToRepoCache.has(fsPath)) return pathToRepoCache.get(fsPath) ?? null
       const repo = await gh.resolveRepoFromLocalPath(fsPath)
-      pathToRepo.set(fsPath, repo)
+      pathToRepoCache.set(fsPath, repo)
       return repo
     }
 
@@ -173,52 +210,48 @@ export default function activate(orca: OrcaWorkerApi): void {
           }
         }
       } catch {
-        // プロジェクト一覧取得に失敗しても明示設定リポジトリで動作を継続する
+        // プロジェクト取得失敗時は設定済みリポジトリで継続する
       }
     }
 
-    const worktrees: WorktreeBranchCandidate[] = []
-    if (orca.host.has('workspace.list')) {
+    if (settings.autoDiscoverOrcaProjects && orca.host.has('workspace.list')) {
       try {
         const wsRes = await orca.host.call('workspace.list')
         for (const ws of wsRes.workspaces) {
-          if (ws.kind !== 'worktree' || !ws.branch || !ws.path) continue
+          if (ws.kind !== 'worktree' || !ws.path) continue
           if (ws.hostId && ws.hostId !== 'local') continue
-          const cleanBranch = ws.branch.replace(/^refs\/heads\//, '')
           const repo = await resolveCachedRepo(ws.path)
-          if (settings.autoDiscoverOrcaProjects && repo && !repoSet.has(repo.toLowerCase())) {
+          if (repo && !repoSet.has(repo.toLowerCase())) {
             repoSet.set(repo.toLowerCase(), repo)
           }
-          worktrees.push({
-            workspaceId: ws.id,
-            name: ws.name,
-            path: ws.path,
-            branch: cleanBranch,
-            repo
-          })
         }
       } catch {
-        // Worktree 一覧が取得できない環境でもダッシュボード表示は維持する
+        // Worktree 取得失敗時も継続する
       }
     }
 
-    let focusedWorkspaceId: string | null = null
-    if (orca.host.has('workspace.readContext')) {
-      try {
-        const ctx = await orca.host.call('workspace.readContext')
-        focusedWorkspaceId = ctx?.workspaceId ?? null
-      } catch {
-        focusedWorkspaceId = null
-      }
-    }
-
-    cachedWorktrees = worktrees
     cachedDiscoveredRepos = Array.from(repoSet.values())
+    return cachedDiscoveredRepos
+  }
 
-    return {
-      repos: cachedDiscoveredRepos,
-      worktrees,
-      focusedWorkspaceId
+  async function warmAvatarCache(targets: Map<string, string>): Promise<void> {
+    if (targets.size === 0) return
+    const existing = await readStoredJson<Record<string, AvatarCacheEntry>>(
+      STORAGE_KEYS.AVATAR_CACHE,
+      {}
+    )
+    const resolved = await resolveAvatarDataUris({
+      targets,
+      existing,
+      fetcher:
+        injectedAvatarFetcher ?? (disableBackgroundTimersForTest ? async () => null : undefined)
+    })
+
+    if (resolved.changed) {
+      await withStorageLock(async () => {
+        // 上限超過で破棄されたエントリが復活しないよう、トリム済みのキャッシュをそのまま保存する
+        await orca.storage.set(STORAGE_KEYS.AVATAR_CACHE, resolved.cache)
+      })
     }
   }
 
@@ -249,7 +282,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  async function buildSnapshot(options?: { refreshWorktrees?: boolean }): Promise<DashboardSnapshot> {
+  async function buildSnapshot(): Promise<DashboardSnapshot> {
     const settings = await readSettings()
     const [
       viewerLogin,
@@ -258,6 +291,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       presets,
       notifications,
       analyses,
+      viewedPrKeys,
+      rateLimitRemaining,
       lastSyncedAt
     ] = await Promise.all([
       readStoredJson<string | null>(STORAGE_KEYS.VIEWER, null),
@@ -266,30 +301,19 @@ export default function activate(orca: OrcaWorkerApi): void {
       readStoredJson<RepoReviewerPreset[]>(STORAGE_KEYS.PRESETS, []),
       readStoredJson<NotificationItem[]>(STORAGE_KEYS.NOTIFICATIONS, []),
       readStoredJson<Record<string, AiPrAnalysisResult>>(STORAGE_KEYS.ANALYSES, {}),
+      readStoredJson<Record<string, number>>(STORAGE_KEYS.VIEWED_PRS, {}),
+      readStoredJson<number | null>(STORAGE_KEYS.RATE_LIMIT, null),
       readStoredJson<number | null>(STORAGE_KEYS.LAST_SYNCED_AT, null)
     ])
 
-    let worktrees = cachedWorktrees
-    let focusedWorkspaceId: string | null = null
-    let monitoredRepos = storedRepos.length > 0 ? storedRepos : cachedDiscoveredRepos
-
-    if (options?.refreshWorktrees) {
-      const discovered = await discoverWorktreesAndProjects(settings)
-      worktrees = discovered.worktrees
-      focusedWorkspaceId = discovered.focusedWorkspaceId
-      if (discovered.repos.length > 0 || storedRepos.length === 0) {
-        monitoredRepos = discovered.repos
-      }
-    } else if (orca.host.has('workspace.readContext')) {
-      try {
-        const ctx = await orca.host.call('workspace.readContext')
-        focusedWorkspaceId = ctx?.workspaceId ?? null
-      } catch {
-        focusedWorkspaceId = null
-      }
-    }
-
-    const prs = decoratePrCardsWithState(rawPrs, notifications, analyses, activeJobs)
+    const monitoredRepos = storedRepos.length > 0 ? storedRepos : cachedDiscoveredRepos
+    const prs = decoratePrCardsWithState(
+      rawPrs,
+      notifications,
+      analyses,
+      activeJobs,
+      viewedPrKeys
+    )
     const unreadTotal = notifications.filter((n) => !n.read).length
 
     await updateStatusBarFromState(prs, notifications)
@@ -302,8 +326,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       notifications,
       unreadTotal,
       activeJobs: Object.values(activeJobs),
-      worktrees,
-      focusedWorkspaceId,
+      rateLimitRemaining,
       lastSyncedAt,
       isSyncing,
       syncError,
@@ -327,23 +350,48 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  async function syncFromGitHub(options?: { forceFresh?: boolean }): Promise<DashboardSnapshot> {
+  async function syncFromGitHub(options?: {
+    forceFresh?: boolean
+    isAutomaticPoll?: boolean
+  }): Promise<DashboardSnapshot> {
     if (syncInFlight) {
       if (!options?.forceFresh) return await syncInFlight
       await syncInFlight.catch(() => {})
     }
 
     syncInFlight = (async () => {
+      if (options?.isAutomaticPoll) {
+        const lastRemaining = await readStoredJson<number | null>(STORAGE_KEYS.RATE_LIMIT, null)
+        const lastSync = await readStoredJson<number | null>(STORAGE_KEYS.LAST_SYNCED_AT, null)
+        if (
+          lastRemaining !== null &&
+          lastRemaining < MIN_GITHUB_GRAPHQL_BUDGET &&
+          lastSync !== null &&
+          Date.now() - lastSync < 15 * 60 * 1000
+        ) {
+          orca.log(
+            `GitHub GraphQL レート残枠保護のため自動同期を一時スキップ (remaining=${lastRemaining})`
+          )
+          return await buildSnapshot()
+        }
+      }
+
       isSyncing = true
       syncError = null
       try {
         const settings = await readSettings()
-        const discovered = await discoverWorktreesAndProjects(settings)
-        // リポジトリ未指定のフォールバック全体検索では意図しない外部リポジトリへの自動書き込み・AI 送信を抑止する
-        const allowAutoActions = discovered.repos.length > 0
-        const { viewerLogin, prs: fetchedPrs } = await gh.fetchPullRequests(discovered.repos)
+        const repos = await discoverRepositories(settings)
+        const allowAutoActions = repos.length > 0
+        const {
+          viewerLogin,
+          prs: fetchedPrs,
+          avatarUrls,
+          rateLimitRemaining
+        } = await gh.fetchPullRequests(repos)
 
-        // 更新された PR の古い詳細キャッシュを無効化する
+        rememberAvatarUrls(avatarUrls)
+        void warmAvatarCache(avatarUrls)
+
         for (const pr of fetchedPrs) {
           const cached = detailCache.get(pr.key)
           if (
@@ -440,10 +488,11 @@ export default function activate(orca: OrcaWorkerApi): void {
 
           await Promise.all([
             orca.storage.set(STORAGE_KEYS.VIEWER, viewerLogin),
-            orca.storage.set(STORAGE_KEYS.REPOS, discovered.repos),
+            orca.storage.set(STORAGE_KEYS.REPOS, repos),
             orca.storage.set(STORAGE_KEYS.PRS, fetchedPrs),
             orca.storage.set(STORAGE_KEYS.TRACKER, diff.nextTracker),
             orca.storage.set(STORAGE_KEYS.NOTIFICATIONS, mergedNotifications),
+            orca.storage.set(STORAGE_KEYS.RATE_LIMIT, rateLimitRemaining),
             orca.storage.set(STORAGE_KEYS.LAST_SYNCED_AT, Date.now())
           ])
 
@@ -463,14 +512,14 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
 
         isSyncing = false
-        const snapshot = await buildSnapshot({ refreshWorktrees: false })
+        const snapshot = await buildSnapshot()
         orca.panels.post('dashboard.updated', { snapshot })
         return snapshot
       } catch (err) {
         isSyncing = false
         syncError = safeShortText(err instanceof Error ? err.message : String(err), 420)
         orca.log(`GitHub 同期失敗: ${syncError}`)
-        const snapshot = await buildSnapshot({ refreshWorktrees: false })
+        const snapshot = await buildSnapshot()
         orca.panels.post('dashboard.updated', { snapshot })
         return snapshot
       } finally {
@@ -479,6 +528,43 @@ export default function activate(orca: OrcaWorkerApi): void {
     })()
 
     return await syncInFlight
+  }
+
+  async function markPrAsViewedAndRead(prKey: string): Promise<void> {
+    await withStorageLock(async () => {
+      const [viewed, existingNotifs, openPrs] = await Promise.all([
+        readStoredJson<Record<string, number>>(STORAGE_KEYS.VIEWED_PRS, {}),
+        readStoredJson<NotificationItem[]>(STORAGE_KEYS.NOTIFICATIONS, []),
+        readStoredJson<PrSummaryCard[]>(STORAGE_KEYS.PRS, [])
+      ])
+
+      // 現在 Open 中の閲覧済み PR は無期限保持し、クローズ済み PR のみ古い順に整理する
+      const openKeys = new Set(openPrs.map((p) => p.key))
+      const updatedViewed: Record<string, number> = { ...viewed, [prKey]: Date.now() }
+      const nextViewed: Record<string, number> = {}
+      const closedViewed: [string, number][] = []
+
+      for (const [k, ts] of Object.entries(updatedViewed)) {
+        if (openKeys.has(k) || k === prKey) {
+          nextViewed[k] = ts
+        } else {
+          closedViewed.push([k, ts])
+        }
+      }
+      closedViewed.sort((a, b) => b[1] - a[1])
+      for (const [k, ts] of closedViewed.slice(0, MAX_CLOSED_VIEWED_PR_ENTRIES)) {
+        nextViewed[k] = ts
+      }
+
+      const nextNotifs = existingNotifs.map((n) =>
+        n.prKey === prKey && !n.read ? { ...n, read: true } : n
+      )
+
+      await Promise.all([
+        orca.storage.set(STORAGE_KEYS.VIEWED_PRS, nextViewed),
+        orca.storage.set(STORAGE_KEYS.NOTIFICATIONS, nextNotifs)
+      ])
+    })
   }
 
   function enqueueAiCheck(prKey: string, refreshNotion: boolean): AiJobState {
@@ -523,7 +609,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       ...(safeErr ? { error: safeErr } : {})
     }
     activeJobs[prKey] = updated
-    const snapshot = await buildSnapshot({ refreshWorktrees: false })
+    const snapshot = await buildSnapshot()
     orca.panels.post('ai.jobUpdated', {
       job: updated,
       analysis: extra?.analysis ?? null,
@@ -544,9 +630,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         try {
           const settings = await readSettings()
           await publishJobProgress(next.prKey, 'fetching_notion', 'PR 詳細と差分を取得中...')
-          const detail = await gh.fetchPullRequestDetail(next.prKey)
+          const detail = await fetchDetailDeduped(next.prKey, true)
           detailForFailure = detail
-          putDetailCache(next.prKey, detail)
 
           const [viewerLogin, notionCacheSnapshot] = await Promise.all([
             readStoredJson<string>(STORAGE_KEYS.VIEWER, ''),
@@ -638,7 +723,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           }
 
           delete activeJobs[next.prKey]
-          const snapshot = await buildSnapshot({ refreshWorktrees: false })
+          const snapshot = await buildSnapshot()
           orca.panels.post('ai.jobUpdated', {
             job: {
               jobId: `ai:${next.prKey}:done`,
@@ -655,7 +740,6 @@ export default function activate(orca: OrcaWorkerApi): void {
           const msg = safeShortText(err instanceof Error ? err.message : String(err), 380)
           orca.log(`AI 自動チェック失敗 (${next.prKey}): ${msg}`)
 
-          // 同一状態で失敗した PR が毎ポーリング無限リトライしないよう失敗回数を記録する
           if (detailForFailure) {
             const sig = buildAiSignature(detailForFailure.summary)
             await withStorageLock(async () => {
@@ -693,15 +777,53 @@ export default function activate(orca: OrcaWorkerApi): void {
     currentPollIntervalSec = intervalSeconds
     if (disableBackgroundTimersForTest) return
     pollTimer = setInterval(() => {
-      void syncFromGitHub()
+      void syncFromGitHub({ isAutomaticPoll: true })
     }, intervalSeconds * 1000)
     pollTimer.unref?.()
   }
 
   orca.panels.handle('dashboard.getState', async () => {
-    const needDiscovery = !disableBackgroundTimersForTest && cachedWorktrees.length === 0
-    const snapshot = await buildSnapshot({ refreshWorktrees: needDiscovery })
+    const snapshot = await buildSnapshot()
     return { snapshot }
+  })
+
+  orca.panels.handle('avatars.get', async ({ logins }) => {
+    const uniqueLogins = Array.from(
+      new Set((logins ?? []).map((l) => l.trim().toLowerCase()).filter(Boolean))
+    ).slice(0, 30)
+
+    const existing = await readStoredJson<Record<string, AvatarCacheEntry>>(
+      STORAGE_KEYS.AVATAR_CACHE,
+      {}
+    )
+
+    const targets = new Map<string, string>()
+    for (const login of uniqueLogins) {
+      if (login.includes('/')) continue
+      const url = knownAvatarUrls.get(login) || `https://github.com/${encodeURIComponent(login)}.png?size=36`
+      targets.set(login, url)
+    }
+
+    const resolved = await resolveAvatarDataUris({
+      targets,
+      existing,
+      fetcher:
+        injectedAvatarFetcher ?? (disableBackgroundTimersForTest ? async () => null : undefined)
+    })
+
+    if (resolved.changed) {
+      await withStorageLock(async () => {
+        await orca.storage.set(STORAGE_KEYS.AVATAR_CACHE, resolved.cache)
+      })
+    }
+
+    const avatars: Record<string, string> = {}
+    for (const login of uniqueLogins) {
+      if (resolved.dataUris[login]) {
+        avatars[login] = resolved.dataUris[login]
+      }
+    }
+    return { avatars }
   })
 
   orca.panels.handle('pr.refresh', async () => {
@@ -709,30 +831,37 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { snapshot }
   })
 
-  orca.panels.handle('pr.getDetail', async ({ prKey, forceRefresh }) => {
-    let detail = !forceRefresh ? detailCache.get(prKey) : undefined
-    if (!detail) {
-      detail = await gh.fetchPullRequestDetail(prKey)
-      putDetailCache(prKey, detail)
+  orca.panels.handle('pr.selectInViews', async ({ prKey }) => {
+    orca.panels.post('ui.prSelected', { prKey })
+    return { ok: true }
+  })
+
+  orca.panels.handle('pr.getDetail', async ({ prKey, forceRefresh, markViewed }) => {
+    const detail = await fetchDetailDeduped(prKey, Boolean(forceRefresh))
+
+    if (markViewed !== false) {
+      await markPrAsViewedAndRead(prKey)
     }
 
-    const analyses = await readStoredJson<Record<string, AiPrAnalysisResult>>(
-      STORAGE_KEYS.ANALYSES,
-      {}
-    )
+    const [analyses, snapshot] = await Promise.all([
+      readStoredJson<Record<string, AiPrAnalysisResult>>(STORAGE_KEYS.ANALYSES, {}),
+      buildSnapshot()
+    ])
+
+    if (markViewed !== false) {
+      orca.panels.post('dashboard.updated', { snapshot })
+    }
+
     return {
       detail: boundDetailPatchesForIpc(detail, DETAIL_PATCH_BUDGET_BYTES),
       analysis: analyses[prKey] ?? null,
-      job: activeJobs[prKey] ?? null
+      job: activeJobs[prKey] ?? null,
+      snapshot
     }
   })
 
   orca.panels.handle('pr.getFilePatch', async ({ prKey, filename }) => {
-    let detail = detailCache.get(prKey)
-    if (!detail) {
-      detail = await gh.fetchPullRequestDetail(prKey)
-      putDetailCache(prKey, detail)
-    }
+    const detail = await fetchDetailDeduped(prKey, false)
     const found = detail.files.find((f) => f.filename === filename)
     if (!found) {
       return { patchChunks: [], patchMissingReason: 'empty' }
@@ -770,12 +899,13 @@ export default function activate(orca: OrcaWorkerApi): void {
         found.repo !== '*' &&
         found.repo.toLowerCase() !== targetPr.repo.toLowerCase()
       ) {
-        throw new Error(`プリセット (${found.repo}) と PR のリポジトリ (${targetPr.repo}) が一致しない`)
+        throw new Error(
+          `プリセット (${found.repo}) と PR のリポジトリ (${targetPr.repo}) が一致しない`
+        )
       }
       targetReviewers = found.reviewers
     }
 
-    // 既に Approved 済みのレビュアーを再リクエストで PENDING に戻さないよう除外し、PR 作成者自身も除外する
     const approvedLogins = (targetPr?.reviewerStatuses ?? [])
       .filter((rs) => rs.state === 'APPROVED')
       .map((rs) => rs.login)
@@ -787,8 +917,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const snapshot = await syncFromGitHub({ forceFresh: true })
     let freshDetail: PrDetailData | null = null
     try {
-      const full = await gh.fetchPullRequestDetail(prKey)
-      putDetailCache(prKey, full)
+      const full = await fetchDetailDeduped(prKey, true)
       freshDetail = boundDetailPatchesForIpc(full, DETAIL_PATCH_BUDGET_BYTES)
     } catch {
       freshDetail = null
@@ -797,50 +926,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { appliedReviewers, snapshot, detail: freshDetail }
   })
 
-  orca.panels.handle('pr.create', async (input) => {
-    const [presets, viewerLogin] = await Promise.all([
-      readStoredJson<RepoReviewerPreset[]>(STORAGE_KEYS.PRESETS, []),
-      readStoredJson<string>(STORAGE_KEYS.VIEWER, '')
-    ])
-    const preset = input.presetId ? presets.find((p) => p.id === input.presetId) : undefined
-    const validPresetReviewers =
-      preset && (preset.repo === '*' || preset.repo.toLowerCase() === input.repo.toLowerCase())
-        ? preset.reviewers
-        : []
-
-    const { url } = await gh.createPullRequest({
-      workspacePath: input.workspacePath,
-      repo: input.repo,
-      headBranch: input.headBranch,
-      baseBranch: input.baseBranch,
-      title: input.title,
-      body: input.body,
-      isDraft: input.isDraft,
-      reviewers: validPresetReviewers,
-      viewerLogin,
-      pushFirst: input.pushFirst
-    })
-
-    const snapshot = await syncFromGitHub({ forceFresh: true })
-    const createdPr =
-      snapshot.prs.find((p) => p.url === url) ??
-      snapshot.prs.find((p) => p.repo === input.repo && p.headRefName === input.headBranch) ??
-      null
-
-    return { createdPr, url, snapshot }
-  })
-
   orca.panels.handle('pr.submitReview', async ({ prKey, event, body }) => {
     const formattedBody = body.trim() ? formatJapanesePrComment(body) : ''
     await gh.submitReview(prKey, event, formattedBody)
     detailCache.delete(prKey)
-    const [fullDetail, snapshot] = await Promise.all([
-      gh.fetchPullRequestDetail(prKey),
+    const [detail, snapshot] = await Promise.all([
+      fetchDetailDeduped(prKey, true),
       syncFromGitHub({ forceFresh: true })
     ])
-    putDetailCache(prKey, fullDetail)
     return {
-      detail: boundDetailPatchesForIpc(fullDetail, DETAIL_PATCH_BUDGET_BYTES),
+      detail: boundDetailPatchesForIpc(detail, DETAIL_PATCH_BUDGET_BYTES),
       snapshot
     }
   })
@@ -849,13 +944,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     const formattedBody = formatJapanesePrComment(body)
     await gh.postGeneralComment(prKey, formattedBody)
     detailCache.delete(prKey)
-    const [fullDetail, snapshot] = await Promise.all([
-      gh.fetchPullRequestDetail(prKey),
+    const [detail, snapshot] = await Promise.all([
+      fetchDetailDeduped(prKey, true),
       syncFromGitHub({ forceFresh: true })
     ])
-    putDetailCache(prKey, fullDetail)
     return {
-      detail: boundDetailPatchesForIpc(fullDetail, DETAIL_PATCH_BUDGET_BYTES),
+      detail: boundDetailPatchesForIpc(detail, DETAIL_PATCH_BUDGET_BYTES),
       snapshot
     }
   })
@@ -864,20 +958,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     const formattedBody = formatJapanesePrComment(body)
     await gh.replyToReviewThread(threadId, formattedBody, resolveThread)
     detailCache.delete(prKey)
-    const [fullDetail, snapshot] = await Promise.all([
-      gh.fetchPullRequestDetail(prKey),
+    const [detail, snapshot] = await Promise.all([
+      fetchDetailDeduped(prKey, true),
       syncFromGitHub({ forceFresh: true })
     ])
-    putDetailCache(prKey, fullDetail)
     return {
-      detail: boundDetailPatchesForIpc(fullDetail, DETAIL_PATCH_BUDGET_BYTES),
+      detail: boundDetailPatchesForIpc(detail, DETAIL_PATCH_BUDGET_BYTES),
       snapshot
     }
   })
 
   orca.panels.handle('pr.runAiCheck', async ({ prKey, refreshNotion }) => {
     const job = enqueueAiCheck(prKey, Boolean(refreshNotion))
-    const snapshot = await buildSnapshot({ refreshWorktrees: false })
+    const snapshot = await buildSnapshot()
     orca.panels.post('dashboard.updated', { snapshot })
     return { job }
   })
@@ -904,7 +997,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       return updated
     })
 
-    const snapshot = await buildSnapshot({ refreshWorktrees: false })
+    const snapshot = await buildSnapshot()
     orca.panels.post('dashboard.updated', { snapshot })
     return { presets: nextPresets, snapshot }
   })
@@ -916,7 +1009,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       await orca.storage.set(STORAGE_KEYS.PRESETS, updated)
       return updated
     })
-    const snapshot = await buildSnapshot({ refreshWorktrees: false })
+    const snapshot = await buildSnapshot()
     orca.panels.post('dashboard.updated', { snapshot })
     return { presets: nextPresets, snapshot }
   })
@@ -932,7 +1025,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
       await orca.storage.set(STORAGE_KEYS.NOTIFICATIONS, next)
     })
-    const snapshot = await buildSnapshot({ refreshWorktrees: false })
+    const snapshot = await buildSnapshot()
     orca.panels.post('dashboard.updated', { snapshot })
     return { snapshot }
   })
@@ -943,7 +1036,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.commands.register('prReviews.runAiPending', async () => {
-    const snap = await buildSnapshot({ refreshWorktrees: false })
+    const snap = await buildSnapshot()
     let queued = 0
     for (const pr of snap.prs) {
       if (!pr.isDraft && pr.aiAnalyzedHeadOid !== pr.headRefOid) {
@@ -956,18 +1049,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       : '未解析の Open PR はない'
   })
 
-  const sendUpdatedWorktrees = async () => {
-    const snapshot = await buildSnapshot({ refreshWorktrees: true })
-    orca.panels.post('dashboard.updated', { snapshot })
-  }
-  orca.events.on('workspace.changed', () => {
-    void sendUpdatedWorktrees()
-  })
   orca.events.on('workspace.created', () => {
-    void sendUpdatedWorktrees()
+    void (async () => {
+      const s = await readSettings()
+      await discoverRepositories(s)
+    })()
   })
   orca.events.on('workspace.removed', () => {
-    void sendUpdatedWorktrees()
+    pathToRepoCache.clear()
   })
 
   const settingsSub = orca.settings.onDidChange(({ key }) => {
@@ -977,20 +1066,20 @@ export default function activate(orca: OrcaWorkerApi): void {
         schedulePollingTimer(s.pollIntervalSeconds)
       }
       if (key === 'repositories' || key === 'autoDiscoverOrcaProjects') {
+        pathToRepoCache.clear()
         void syncFromGitHub({ forceFresh: true })
       }
     })()
   })
 
-  // check / test 実行時に即座に外部プロセスを叩かないよう遅延起動し unref する
   if (!disableBackgroundTimersForTest) {
     initialTimer = setTimeout(() => {
       void (async () => {
         const s = await readSettings()
         schedulePollingTimer(s.pollIntervalSeconds)
-        await syncFromGitHub()
+        await syncFromGitHub({ isAutomaticPoll: true })
       })()
-    }, 2_000)
+    }, 1_800)
     initialTimer.unref?.()
   }
 

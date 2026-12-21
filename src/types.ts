@@ -52,7 +52,12 @@ export type ReviewerStatusEntry = {
 }
 
 export type PrUnreadSummary = {
-  unreadCount: number
+  // 1回も詳細画面を開いていない未閲覧 PR かどうか
+  neverViewed: boolean
+  // 未読通知件数（新着コメント・承認・変更要求・新規依頼など）
+  unreadEventCount: number
+  // 未閲覧または未読イベントがある場合に true
+  isUnread: boolean
   hasNewApproval: boolean
   hasNewChangesRequested: boolean
   hasNewComment: boolean
@@ -84,10 +89,11 @@ export type PrSummaryCard = {
   assignees: string[]
   requestedReviewers: string[]
   reviewerStatuses: ReviewerStatusEntry[]
+  // 自分自身の最新レビュー状態（APPROVED 済みフィルター判定に使用）
+  myReviewState: ReviewerStatusEntry['state'] | null
   commentCount: number
   totalThreadCount: number
   unresolvedThreadCount: number
-  // 最新コメント・スレッド返信の検知用（自分が投稿したコメントを除外するため author も保持）
   latestActivityTokens?: { id: string; authorLogin: string }[]
   notionUrls: string[]
   roles: {
@@ -153,7 +159,6 @@ export type PrChangedFile = {
   additions: number
   deletions: number
   changes: number
-  // 巨大 PR で IPC 上限 1 MiB を超えないよう、上限超過分は patchDeferred: true にしてオンデマンド取得する
   patchChunks: string[]
   patchDeferred?: boolean
   patchMissingReason?: 'binary_or_large' | 'empty'
@@ -252,18 +257,9 @@ export type AiJobState = {
 
 export type RepoReviewerPreset = {
   id: string
-  // "owner/repo" または全リポジトリ共通プリセット "*"
   repo: string
   label: string
   reviewers: string[]
-}
-
-export type WorktreeBranchCandidate = {
-  workspaceId: string
-  name: string
-  path: string
-  branch: string
-  repo: string | null
 }
 
 export type PluginSettingsValues = {
@@ -286,8 +282,7 @@ export type DashboardSnapshot = {
   notifications: NotificationItem[]
   unreadTotal: number
   activeJobs: AiJobState[]
-  worktrees: WorktreeBranchCandidate[]
-  focusedWorkspaceId: string | null
+  rateLimitRemaining: number | null
   lastSyncedAt: number | null
   isSyncing: boolean
   syncError: string | null

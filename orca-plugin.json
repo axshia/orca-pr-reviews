@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "pr-reviews",
   "name": "PR Reviews",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "アサインされた PR の監視、自分の PR のレビュー状況確認、ワンクリックレビュアー設定、Gemini×Claude＋Notion 連携による自動レビュー妥当性チェックを行うプラグイン。",
   "homepage": "https://github.com/axshia/orca-pr-reviews",
   "repository": "https://github.com/axshia/orca-pr-reviews",
@@ -18,8 +18,25 @@
         "id": "pr-reviews",
         "title": "PR Reviews",
         "icon": "branch",
-        "entry": "src/panel.tsx",
-        "ui": "components"
+        "entry": "src/view.html",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "pr-reviews-editor",
+        "title": "PR Reviews",
+        "extensions": [".prreviews"],
+        "entry": "src/view.html",
+        "frame": "isolated"
+      }
+    ],
+    "newFiles": [
+      {
+        "id": "pr-reviews",
+        "title": "PR Reviews",
+        "extension": ".prreviews"
       }
     ],
     "commands": [
@@ -38,7 +55,6 @@
       }
     ],
     "events": [
-      { "on": "workspace.changed" },
       { "on": "workspace.created" },
       { "on": "workspace.removed" }
     ],
@@ -48,7 +64,7 @@
         "text": "PRs",
         "icon": "branch",
         "tone": "neutral",
-        "tooltip": "PR レビュー状況と未読通知",
+        "tooltip": "PR レビュー状況と未読通知（3分間隔で自動監視）",
         "alignment": "right",
         "command": "prReviews.refresh"
       }
@@ -74,7 +90,7 @@
       {
         "key": "pollIntervalSeconds",
         "title": "バックグラウンド監視間隔（秒）",
-        "description": "GitHub の PR・コメント・承認状態を定期確認する間隔。",
+        "description": "GitHub API レートリミットを考慮した定期監視間隔（デフォルト 180 秒 = 3 分に 1 回）。",
         "type": "integer",
         "default": 180,
         "minimum": 60,

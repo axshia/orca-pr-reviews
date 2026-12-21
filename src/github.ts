@@ -19,7 +19,8 @@ import type {
 
 const PR_LIST_QUERY = `
 query PrList($authored: String!, $assigned: String!, $requested: String!, $reviewed: String!, $n: Int = 35) {
-  viewer { login }
+  rateLimit { remaining resetAt }
+  viewer { login avatarUrl(size: 64) }
   authored: search(query: $authored, type: ISSUE, first: $n) { nodes { ...PrCard } }
   assigned: search(query: $assigned, type: ISSUE, first: $n) { nodes { ...PrCard } }
   requested: search(query: $requested, type: ISSUE, first: $n) { nodes { ...PrCard } }
@@ -44,21 +45,21 @@ fragment PrCard on PullRequest {
   mergeable
   reviewDecision
   repository { nameWithOwner }
-  author { login }
-  assignees(first: 15) { nodes { login } }
+  author { login avatarUrl(size: 64) }
+  assignees(first: 15) { nodes { login avatarUrl(size: 64) } }
   reviewRequests(first: 20) {
     nodes {
       requestedReviewer {
         __typename
-        ... on User { login }
-        ... on Team { slug organization { login } }
-        ... on Bot { login }
+        ... on User { login avatarUrl(size: 64) }
+        ... on Team { slug }
+        ... on Bot { login avatarUrl(size: 64) }
       }
     }
   }
   latestReviews(first: 20) {
     nodes {
-      author { login }
+      author { login avatarUrl(size: 64) }
       state
       submittedAt
     }
@@ -69,27 +70,20 @@ fragment PrCard on PullRequest {
       id
       state
       body
-      author { login }
+      author { login avatarUrl(size: 64) }
     }
   }
   comments(last: 3) {
     totalCount
     nodes {
       id
-      author { login }
+      author { login avatarUrl(size: 64) }
     }
   }
-  reviewThreads(last: 40) {
+  reviewThreads(first: 100) {
     totalCount
     nodes {
       isResolved
-      comments(last: 1) {
-        totalCount
-        nodes {
-          id
-          author { login }
-        }
-      }
     }
   }
   commits(last: 1) {
@@ -105,7 +99,7 @@ fragment PrCard on PullRequest {
 
 const PR_DETAIL_QUERY = `
 query PrDetail($owner: String!, $name: String!, $number: Int!) {
-  viewer { login }
+  viewer { login avatarUrl(size: 64) }
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       id
@@ -126,21 +120,21 @@ query PrDetail($owner: String!, $name: String!, $number: Int!) {
       mergeable
       reviewDecision
       repository { nameWithOwner }
-      author { login }
-      assignees(first: 20) { nodes { login } }
+      author { login avatarUrl(size: 64) }
+      assignees(first: 20) { nodes { login avatarUrl(size: 64) } }
       reviewRequests(first: 20) {
         nodes {
           requestedReviewer {
             __typename
-            ... on User { login }
-            ... on Team { slug organization { login } }
-            ... on Bot { login }
+            ... on User { login avatarUrl(size: 64) }
+            ... on Team { slug }
+            ... on Bot { login avatarUrl(size: 64) }
           }
         }
       }
       latestReviews(first: 20) {
         nodes {
-          author { login }
+          author { login avatarUrl(size: 64) }
           state
           submittedAt
         }
@@ -150,7 +144,7 @@ query PrDetail($owner: String!, $name: String!, $number: Int!) {
         nodes {
           id
           databaseId
-          author { login }
+          author { login avatarUrl(size: 64) }
           state
           body
           submittedAt
@@ -162,7 +156,7 @@ query PrDetail($owner: String!, $name: String!, $number: Int!) {
         nodes {
           id
           databaseId
-          author { login }
+          author { login avatarUrl(size: 64) }
           body
           createdAt
           url
@@ -188,7 +182,7 @@ query PrDetail($owner: String!, $name: String!, $number: Int!) {
               diffHunk
               createdAt
               url
-              author { login }
+              author { login avatarUrl(size: 64) }
               replyTo { databaseId }
             }
           }
@@ -287,23 +281,39 @@ export class GitHubClient {
     if (res.truncated) {
       throw new Error('gh api graphql の応答が上限サイズを超過した')
     }
+
+    // Fine-grained PAT で一部 Team レビュアー等が FORBIDDEN になると gh は exitCode 1 を返すが、
+    // stdout に完全な data が含まれている場合はデータを利用して同期を継続する
+    const trimmedOut = res.stdout.trim()
+    if (trimmedOut.startsWith('{')) {
+      let parsed: { data?: T; errors?: { message: string }[] } | null = null
+      try {
+        parsed = JSON.parse(trimmedOut)
+      } catch {
+        parsed = null
+      }
+      if (parsed?.data) {
+        return parsed.data
+      }
+      if (parsed?.errors && parsed.errors.length > 0) {
+        throw new Error(
+          `GitHub GraphQL エラー: ${safeShortText(parsed.errors.map((e) => e.message).join('; '))}`
+        )
+      }
+    }
+
     if (res.exitCode !== 0) {
       throw new Error(`gh api graphql 失敗: ${safeShortText(res.stderr || res.stdout)}`)
     }
-
-    const parsed = JSON.parse(res.stdout) as { data?: T; errors?: { message: string }[] }
-    if (parsed.errors && parsed.errors.length > 0 && !parsed.data) {
-      throw new Error(
-        `GitHub GraphQL エラー: ${safeShortText(parsed.errors.map((e) => e.message).join('; '))}`
-      )
-    }
-    if (!parsed.data) {
-      throw new Error('GitHub GraphQL からデータが返されなかった')
-    }
-    return parsed.data
+    throw new Error('GitHub GraphQL からデータが返されなかった')
   }
 
-  async fetchPullRequests(repos: string[]): Promise<{ viewerLogin: string; prs: PrSummaryCard[] }> {
+  async fetchPullRequests(repos: string[]): Promise<{
+    viewerLogin: string
+    prs: PrSummaryCard[]
+    avatarUrls: Map<string, string>
+    rateLimitRemaining: number | null
+  }> {
     const repoChunks: string[][] = []
     if (repos.length === 0) {
       repoChunks.push([])
@@ -314,6 +324,14 @@ export class GitHubClient {
     }
 
     let viewerLogin = ''
+    let rateLimitRemaining: number | null = null
+    const avatarUrls = new Map<string, string>()
+    const recordAvatar = (login?: string | null, url?: string | null) => {
+      if (login && url && typeof url === 'string') {
+        avatarUrls.set(login.toLowerCase(), url)
+      }
+    }
+
     const byKey = new Map<
       string,
       {
@@ -334,7 +352,8 @@ export class GitHubClient {
         .join(' ')
 
       const data = await this.graphql<{
-        viewer: { login: string }
+        rateLimit?: { remaining?: number }
+        viewer: { login: string; avatarUrl?: string }
         authored: { nodes: RawPrNode[] }
         assigned: { nodes: RawPrNode[] }
         requested: { nodes: RawPrNode[] }
@@ -348,6 +367,10 @@ export class GitHubClient {
       })
 
       viewerLogin = data.viewer?.login || viewerLogin
+      recordAvatar(data.viewer?.login, data.viewer?.avatarUrl)
+      if (typeof data.rateLimit?.remaining === 'number') {
+        rateLimitRemaining = data.rateLimit.remaining
+      }
 
       const mergeNodes = (
         nodes: RawPrNode[] | undefined,
@@ -355,6 +378,7 @@ export class GitHubClient {
       ) => {
         for (const node of nodes ?? []) {
           if (!node || typeof node.number !== 'number' || !node.repository?.nameWithOwner) continue
+          collectAvatarsFromPrNode(node, recordAvatar)
           const key = makePrKey(node.repository.nameWithOwner, node.number)
           const existing = byKey.get(key)
           if (existing) {
@@ -385,16 +409,18 @@ export class GitHubClient {
     }
 
     prs.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
-    return { viewerLogin, prs }
+    return { viewerLogin, prs, avatarUrls, rateLimitRemaining }
   }
 
-  async fetchPullRequestDetail(prKey: string): Promise<PrDetailData> {
+  async fetchPullRequestDetail(prKey: string): Promise<{
+    detail: PrDetailData
+    avatarUrls: Map<string, string>
+  }> {
     const { owner, name, repo, number } = splitPrKey(prKey)
 
-    // --paginate --slurp を使うことで複数ページの JSON 配列を正規表現破壊なしに [[...], [...]] として結合する
     const [graphqlData, filesRes] = await Promise.all([
       this.graphql<{
-        viewer: { login: string }
+        viewer: { login: string; avatarUrl?: string }
         repository: { pullRequest: RawPrNode | null } | null
       }>(PR_DETAIL_QUERY, { owner, name, number }),
       this.runner({
@@ -439,6 +465,15 @@ export class GitHubClient {
       }
     }
 
+    const avatarUrls = new Map<string, string>()
+    const recordAvatar = (login?: string | null, url?: string | null) => {
+      if (login && url && typeof url === 'string') {
+        avatarUrls.set(login.toLowerCase(), url)
+      }
+    }
+    recordAvatar(graphqlData.viewer?.login, graphqlData.viewer?.avatarUrl)
+    collectAvatarsFromPrNode(prNode, recordAvatar)
+
     const viewerLogin = graphqlData.viewer?.login || ''
     const viewerLower = viewerLogin.toLowerCase()
     const authorLogin = prNode.author?.login || ''
@@ -466,26 +501,32 @@ export class GitHubClient {
 
     const reviews: PrReviewRecord[] = (prNode.reviews?.nodes ?? [])
       .filter((r: any) => Boolean(r) && String(r.state || '').toUpperCase() !== 'PENDING')
-      .map((r: any) => ({
-        id: String(r.id || ''),
-        databaseId: typeof r.databaseId === 'number' ? r.databaseId : null,
-        authorLogin: r.author?.login || 'ghost',
-        state: String(r.state || 'COMMENTED'),
-        body: truncateForOrca(String(r.body || ''), 6_000),
-        submittedAt: r.submittedAt ?? null,
-        url: String(r.url || summary.url)
-      }))
+      .map((r: any) => {
+        recordAvatar(r.author?.login, r.author?.avatarUrl)
+        return {
+          id: String(r.id || ''),
+          databaseId: typeof r.databaseId === 'number' ? r.databaseId : null,
+          authorLogin: r.author?.login || 'ghost',
+          state: String(r.state || 'COMMENTED'),
+          body: truncateForOrca(String(r.body || ''), 6_000),
+          submittedAt: r.submittedAt ?? null,
+          url: String(r.url || summary.url)
+        }
+      })
 
     const issueComments: PrIssueComment[] = (prNode.comments?.nodes ?? [])
       .filter(Boolean)
-      .map((c: any) => ({
-        id: String(c.id || ''),
-        databaseId: typeof c.databaseId === 'number' ? c.databaseId : null,
-        authorLogin: c.author?.login || 'ghost',
-        body: truncateForOrca(String(c.body || ''), 6_000),
-        createdAt: String(c.createdAt || ''),
-        url: String(c.url || summary.url)
-      }))
+      .map((c: any) => {
+        recordAvatar(c.author?.login, c.author?.avatarUrl)
+        return {
+          id: String(c.id || ''),
+          databaseId: typeof c.databaseId === 'number' ? c.databaseId : null,
+          authorLogin: c.author?.login || 'ghost',
+          body: truncateForOrca(String(c.body || ''), 6_000),
+          createdAt: String(c.createdAt || ''),
+          url: String(c.url || summary.url)
+        }
+      })
 
     const reviewThreads: PrReviewThread[] = (prNode.reviewThreads?.nodes ?? [])
       .filter(Boolean)
@@ -496,20 +537,23 @@ export class GitHubClient {
         path: String(t.path || ''),
         line: typeof t.line === 'number' ? t.line : null,
         originalLine: typeof t.originalLine === 'number' ? t.originalLine : null,
-        comments: (t.comments?.nodes ?? []).filter(Boolean).map((c: any) => ({
-          id: String(c.id || ''),
-          databaseId: typeof c.databaseId === 'number' ? c.databaseId : null,
-          authorLogin: c.author?.login || 'ghost',
-          body: truncateForOrca(String(c.body || ''), 6_000),
-          path: String(c.path || t.path || ''),
-          line: typeof c.line === 'number' ? c.line : null,
-          originalLine: typeof c.originalLine === 'number' ? c.originalLine : null,
-          diffHunk: truncateForOrca(String(c.diffHunk || ''), 4_000),
-          createdAt: String(c.createdAt || ''),
-          url: String(c.url || summary.url),
-          replyToDatabaseId:
-            typeof c.replyTo?.databaseId === 'number' ? c.replyTo.databaseId : null
-        }))
+        comments: (t.comments?.nodes ?? []).filter(Boolean).map((c: any) => {
+          recordAvatar(c.author?.login, c.author?.avatarUrl)
+          return {
+            id: String(c.id || ''),
+            databaseId: typeof c.databaseId === 'number' ? c.databaseId : null,
+            authorLogin: c.author?.login || 'ghost',
+            body: truncateForOrca(String(c.body || ''), 6_000),
+            path: String(c.path || t.path || ''),
+            line: typeof c.line === 'number' ? c.line : null,
+            originalLine: typeof c.originalLine === 'number' ? c.originalLine : null,
+            diffHunk: truncateForOrca(String(c.diffHunk || ''), 4_000),
+            createdAt: String(c.createdAt || ''),
+            url: String(c.url || summary.url),
+            replyToDatabaseId:
+              typeof c.replyTo?.databaseId === 'number' ? c.replyTo.databaseId : null
+          }
+        })
       }))
 
     const files: PrChangedFile[] = rawFiles.map((f: any) => {
@@ -532,13 +576,16 @@ export class GitHubClient {
     })
 
     return {
-      summary,
-      body: truncateForOrca(String(prNode.body || '')),
-      reviews,
-      issueComments,
-      reviewThreads,
-      files,
-      fetchedAt: Date.now()
+      detail: {
+        summary,
+        body: truncateForOrca(String(prNode.body || '')),
+        reviews,
+        issueComments,
+        reviewThreads,
+        files,
+        fetchedAt: Date.now()
+      },
+      avatarUrls
     }
   }
 
@@ -575,75 +622,6 @@ export class GitHubClient {
       throw new Error(`レビュアー設定失敗 (${prKey}): ${safeShortText(res.stderr || res.stdout)}`)
     }
     return targets
-  }
-
-  async createPullRequest(params: {
-    workspacePath: string
-    repo: string
-    headBranch: string
-    baseBranch: string
-    title: string
-    body: string
-    isDraft: boolean
-    reviewers: string[]
-    viewerLogin?: string | null
-    pushFirst: boolean
-  }): Promise<{ url: string }> {
-    if (params.pushFirst && params.workspacePath) {
-      const pushRes = await this.runner({
-        command: this.gitBin,
-        args: ['-C', params.workspacePath, 'push', '-u', 'origin', params.headBranch],
-        timeoutMs: 60_000
-      })
-      if (pushRes.exitCode !== 0) {
-        throw new Error(
-          `ブランチの push に失敗: ${safeShortText(pushRes.stderr || pushRes.stdout)}`
-        )
-      }
-    }
-
-    const filteredReviewers = parseReviewerList(params.reviewers).filter(
-      (r) => !params.viewerLogin || r.toLowerCase() !== params.viewerLogin.toLowerCase()
-    )
-
-    const args = [
-      'pr',
-      'create',
-      '-R',
-      params.repo,
-      '--head',
-      params.headBranch,
-      '--base',
-      params.baseBranch,
-      '--title',
-      params.title,
-      '--body-file',
-      '-',
-      '--assignee',
-      '@me'
-    ]
-
-    if (params.isDraft) {
-      args.push('--draft')
-    }
-    if (filteredReviewers.length > 0) {
-      args.push('--reviewer', filteredReviewers.join(','))
-    }
-
-    const res = await this.runner({
-      command: this.ghBin,
-      args,
-      cwd: params.workspacePath || undefined,
-      stdin: params.body || '',
-      timeoutMs: 45_000
-    })
-
-    if (res.exitCode !== 0) {
-      throw new Error(`PR 作成失敗: ${safeShortText(res.stderr || res.stdout)}`)
-    }
-
-    const urlMatch = res.stdout.trim().match(/https:\/\/github\.com\/[^\s]+/)
-    return { url: urlMatch ? urlMatch[0] : safeShortText(res.stdout.trim(), 200) }
   }
 
   async submitReview(
@@ -712,7 +690,6 @@ export class GitHubClient {
       try {
         await this.graphql(RESOLVE_THREAD_MUTATION, { threadId })
       } catch (err) {
-        // 返信自体は投稿済みのため再送による二重投稿を防ぎ、Resolve 失敗のみを呼び出し元へ伝える
         return {
           resolveError: safeShortText(err instanceof Error ? err.message : String(err), 240)
         }
@@ -722,14 +699,30 @@ export class GitHubClient {
   }
 }
 
+function collectAvatarsFromPrNode(
+  node: RawPrNode,
+  record: (login?: string | null, url?: string | null) => void
+): void {
+  record(node.author?.login, node.author?.avatarUrl)
+  for (const a of node.assignees?.nodes ?? []) {
+    record(a?.login, a?.avatarUrl)
+  }
+  for (const item of node.reviewRequests?.nodes ?? []) {
+    const rr = item?.requestedReviewer
+    if (rr?.login) record(rr.login, rr.avatarUrl)
+  }
+  for (const r of node.latestReviews?.nodes ?? []) {
+    record(r?.author?.login, r?.author?.avatarUrl)
+  }
+}
+
 function extractRequestedReviewers(nodes: any[]): { login: string; isTeam: boolean }[] {
   const out: { login: string; isTeam: boolean }[] = []
   for (const item of nodes) {
     const rr = item?.requestedReviewer
     if (!rr) continue
     if (rr.__typename === 'Team' && rr.slug) {
-      const org = rr.organization?.login
-      out.push({ login: org ? `${org}/${rr.slug}` : String(rr.slug), isTeam: true })
+      out.push({ login: String(rr.slug), isTeam: true })
     } else if (rr.login) {
       out.push({ login: String(rr.login), isTeam: false })
     }
@@ -806,6 +799,8 @@ function normalizePrSummaryCard(
     })
   }
 
+  const myReviewState = viewerLower ? (statusMap.get(viewerLower)?.state ?? null) : null
+
   const threadNodes: any[] = node.reviewThreads?.nodes ?? []
   const totalThreadCount = Number(node.reviewThreads?.totalCount ?? threadNodes.length)
   const unresolvedThreadCount = threadNodes.filter((t) => t && !t.isResolved).length
@@ -863,6 +858,7 @@ function normalizePrSummaryCard(
     assignees,
     requestedReviewers,
     reviewerStatuses: Array.from(statusMap.values()),
+    myReviewState,
     commentCount: Number(node.comments?.totalCount || 0),
     totalThreadCount,
     unresolvedThreadCount,
@@ -875,7 +871,9 @@ function normalizePrSummaryCard(
       isReviewedByMe: !isAuthor && roles.isReviewedByMe
     },
     unread: {
-      unreadCount: 0,
+      neverViewed: true,
+      unreadEventCount: 0,
+      isUnread: true,
       hasNewApproval: false,
       hasNewChangesRequested: false,
       hasNewComment: false,

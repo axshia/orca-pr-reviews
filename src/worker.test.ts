@@ -46,13 +46,16 @@ function makePr(overrides: Partial<PrSummaryCard> = {}): PrSummaryCard {
       isReviewedByMe: false
     },
     unread: {
-      unreadCount: 0,
+      neverViewed: true,
+      unreadEventCount: 0,
+      isUnread: true,
       hasNewApproval: false,
       hasNewChangesRequested: false,
       hasNewComment: false,
       hasNewReviewRequest: false,
       hasAiAlert: false
     },
+    myReviewState: null,
     aiStatus: 'idle',
     aiVerdict: null,
     aiVerdictHeadline: null,
@@ -240,9 +243,66 @@ describe('GitHubClient.fetchPullRequestDetail', () => {
       })
 
       const detail = await client.fetchPullRequestDetail('acme/app#1')
-      assert.equal(detail.files.length, 2)
-      assert.equal(detail.files[0].patchChunks[0], '+const v = matrix[i][j];')
-      assert.equal(detail.files[1].patchChunks[0], '+See [link][ref] here')
+      assert.equal(detail.detail.files.length, 2)
+      assert.equal(detail.detail.files[0].patchChunks[0], '+const v = matrix[i][j];')
+      assert.equal(detail.detail.files[1].patchChunks[0], '+See [link][ref] here')
+    })
+  })
+
+  describe('Fine-grained PAT で一部フィールドが FORBIDDEN となり gh が exitCode 1 と data を同時に返した場合', () => {
+    test('例外にせず stdout の data から PR 一覧を正常に抽出して返すこと', async () => {
+      const client = new GitHubClient(async () => ({
+        exitCode: 1,
+        stdout: JSON.stringify({
+          data: {
+            rateLimit: { remaining: 4800 },
+            viewer: { login: 'axshia' },
+            authored: {
+              nodes: [
+                {
+                  id: 'PR_99',
+                  number: 99,
+                  title: 'feat: partial forbidden',
+                  body: '',
+                  url: 'https://github.com/acme/app/pull/99',
+                  state: 'OPEN',
+                  isDraft: false,
+                  createdAt: '2026-12-20T00:00:00Z',
+                  updatedAt: '2026-12-21T00:00:00Z',
+                  headRefName: 'feat/p',
+                  baseRefName: 'main',
+                  headRefOid: 'oid99',
+                  additions: 1,
+                  deletions: 0,
+                  changedFiles: 1,
+                  mergeable: 'MERGEABLE',
+                  reviewDecision: null,
+                  repository: { nameWithOwner: 'acme/app' },
+                  author: { login: 'axshia' },
+                  assignees: { nodes: [] },
+                  reviewRequests: { nodes: [{ requestedReviewer: null }] },
+                  latestReviews: { nodes: [] },
+                  reviews: { totalCount: 0, nodes: [] },
+                  comments: { totalCount: 0, nodes: [] },
+                  reviewThreads: { totalCount: 0, nodes: [] },
+                  commits: { nodes: [] }
+                }
+              ]
+            },
+            assigned: { nodes: [] },
+            requested: { nodes: [] },
+            reviewed: { nodes: [] }
+          },
+          errors: [{ type: 'FORBIDDEN', message: 'Resource not accessible by personal access token' }]
+        }),
+        stderr: 'gh: Resource not accessible by personal access token',
+        timedOut: false
+      }))
+
+      const res = await client.fetchPullRequests(['acme/app'])
+      assert.equal(res.viewerLogin, 'axshia')
+      assert.equal(res.prs.length, 1)
+      assert.equal(res.prs[0].key, 'acme/app#99')
     })
   })
 })
@@ -724,7 +784,12 @@ describe('worker 統合リクエスト処理', () => {
         await new Promise((r) => setTimeout(r, 20))
       }
 
+      const beforeView = refreshRes.snapshot.prs[0]
+      assert.equal(beforeView.unread.neverViewed, true)
+
       const detailRes = await worker.request('pr.getDetail', { prKey: 'acme/app#10' })
+      // 詳細取得時に既読（閲覧済み）として記録されること
+      assert.equal(detailRes.snapshot.prs[0].unread.neverViewed, false)
       assert.ok(detailRes.analysis)
       assert.equal(detailRes.analysis.overallVerdict.verdict, 'needs_changes')
       assert.equal(detailRes.analysis.notionTickets[0].status, 'fetched')

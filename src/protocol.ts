@@ -3,7 +3,6 @@ import type {
   AiPrAnalysisResult,
   DashboardSnapshot,
   PrDetailData,
-  PrSummaryCard,
   RepoReviewerPreset
 } from './types'
 
@@ -14,15 +13,20 @@ declare module 'orca' {
     'dashboard.getState': {
       output: { snapshot: DashboardSnapshot }
     }
+    'avatars.get': {
+      input: { logins: string[] }
+      output: { avatars: Record<string, string> }
+    }
     'pr.refresh': {
       output: { snapshot: DashboardSnapshot }
     }
     'pr.getDetail': {
-      input: { prKey: string; forceRefresh?: boolean }
+      input: { prKey: string; forceRefresh?: boolean; markViewed?: boolean }
       output: {
         detail: PrDetailData
         analysis: AiPrAnalysisResult | null
         job: AiJobState | null
+        snapshot: DashboardSnapshot
       }
     }
     'pr.getFilePatch': {
@@ -32,27 +36,21 @@ declare module 'orca' {
         patchMissingReason?: 'binary_or_large' | 'empty'
       }
     }
+    'pr.selectInViews': {
+      input: { prKey: string }
+      output: { ok: true }
+    }
     'pr.assignSelf': {
       input: { prKey: string }
       output: { snapshot: DashboardSnapshot }
     }
     'pr.applyReviewerPreset': {
       input: { prKey: string; presetId?: string; reviewers?: string[] }
-      output: { appliedReviewers: string[]; snapshot: DashboardSnapshot; detail: PrDetailData | null }
-    }
-    'pr.create': {
-      input: {
-        workspacePath: string
-        repo: string
-        headBranch: string
-        baseBranch: string
-        title: string
-        body: string
-        isDraft: boolean
-        presetId?: string
-        pushFirst: boolean
+      output: {
+        appliedReviewers: string[]
+        snapshot: DashboardSnapshot
+        detail: PrDetailData | null
       }
-      output: { createdPr: PrSummaryCard | null; url: string; snapshot: DashboardSnapshot }
     }
     'pr.submitReview': {
       input: {
@@ -95,6 +93,7 @@ declare module 'orca' {
 
   interface PluginPanelEvents {
     'dashboard.updated': { snapshot: DashboardSnapshot }
+    'ui.prSelected': { prKey: string }
     'ai.jobUpdated': {
       job: AiJobState
       analysis: AiPrAnalysisResult | null

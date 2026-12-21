@@ -1105,6 +1105,7 @@ function renderDetailPaneHtml(snap: DashboardSnapshot): string {
   const ciBadge = ciBadgeInfo(summary.ciState)
 
   const reviewerChips = summary.reviewerStatuses
+    .filter((rs) => !rs.isBot && rs.login.toLowerCase() !== 'github-actions')
     .map((rs) => {
       const pres = reviewerStatusPresentation(rs)
       return `<span class="reviewer-chip ${pres.tone}" data-rchip="1" data-login="${esc(rs.login)}" title="${esc(rs.login)}: ${esc(pres.statusText)}">${renderAvatarImg(rs.login)}<span>${esc(pres.symbol)} ${esc(rs.login)}</span></span>`
@@ -1283,14 +1284,14 @@ function renderFindingCardHtml(params: {
   const locationBar =
     matchedFile || f.file
       ? `<div class="ov-loc-bar">
-          <span class="ov-loc-file">
+          <span class="ov-loc-file" title="${esc(matchedFile?.filename ?? f.file)}">
             ${renderFileTypeIconSvg(matchedFile?.filename ?? f.file ?? '')}
-            <span>${esc(matchedFile?.filename ?? f.file)}</span>
+            <span class="ov-loc-path-text">${esc(matchedFile?.filename ?? f.file)}</span>
             ${lineBadge}
           </span>
           ${
             matchedFile
-              ? `<button type="button" class="btn xs" data-action="jump-diff-file" data-file="${esc(matchedFile.filename)}">差分タブで開く →</button>`
+              ? `<button type="button" class="btn xs" style="flex-shrink:0" data-action="jump-diff-file" data-file="${esc(matchedFile.filename)}">差分タブで開く →</button>`
               : ''
           }
         </div>`

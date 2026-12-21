@@ -1036,16 +1036,24 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
+  gap: 10px;
+  flex-wrap: nowrap;
+  min-width: 0;
 }
 .ov-loc-file {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  flex: 1;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: var(--fs-meta);
   color: var(--fg-muted);
+}
+.ov-loc-path-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .ov-loc-lines {
   padding: 1px 6px;
@@ -1054,11 +1062,14 @@ body {
   border: 1px solid var(--border-subtle);
   color: var(--fg-strong);
   font-weight: 600;
+  flex-shrink: 0;
 }
 .ov-loc-est {
   font-family: -apple-system, BlinkMacSystemFont, sans-serif;
   font-size: 11px;
   color: var(--fg-faint);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* インライン周辺コードスニペット */

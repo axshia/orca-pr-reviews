@@ -473,11 +473,12 @@ describe('resolveFindingSnippet / extractFindingDigest / autoBacktickBareCodeIde
       )
 
       const autoCoded = autoBacktickBareCodeIdentifiers(
-        'schema.rb と CommonReport::PublicationEvent の event_type_unpublish? を確認する'
+        'withdrawal_masklist.yml と AllRows#report_publication_event_ids と scope.common_reports.select(:id) と if: :event_type_unpublish? を確認する'
       )
-      assert.ok(autoCoded.includes('`schema.rb`'))
-      assert.ok(autoCoded.includes('`CommonReport::PublicationEvent`'))
-      assert.ok(autoCoded.includes('`event_type_unpublish?`'))
+      assert.ok(autoCoded.includes('`withdrawal_masklist.yml`'))
+      assert.ok(autoCoded.includes('`AllRows#report_publication_event_ids`'))
+      assert.ok(autoCoded.includes('`scope.common_reports.select(:id)`'))
+      assert.ok(autoCoded.includes('`if: :event_type_unpublish?`'))
     })
   })
 })

@@ -363,7 +363,7 @@ export function findHeuristicSnippetForText(
       if (score > 0) {
         const kindMult = row.kind === 'add' ? 1.0 : 0.65
         const commentMult =
-          isCommentOnlyCodeLine(row.content) && !mentionsCommentOrDirective ? 0.35 : 1.0
+          isCommentOnlyCodeLine(row.content) && !mentionsCommentOrDirective ? 0.15 : 1.0
         score = score * kindMult * commentMult
       }
 
@@ -435,6 +435,16 @@ export function resolveFindingSnippet(
     if (exact) {
       return { matchedFile, snippet: exact }
     }
+  }
+
+  // title と先頭1文（問題本体）に出てくるトークンを優先し、末尾の補足比較先（他クラス名等）に引きずられないようにする
+  const digest = extractFindingDigest(finding)
+  const primaryText = [finding.title, digest.problem].filter(Boolean).join('\n')
+  const primaryEstimated = primaryText
+    ? findHeuristicSnippetForText(files, matchedFile, primaryText)
+    : null
+  if (primaryEstimated) {
+    return { matchedFile, snippet: primaryEstimated }
   }
 
   const combinedText = [
@@ -540,19 +550,18 @@ export function extractFindingDigest(
 }
 
 /**
- * バッククォート付け忘れの英語コード識別子（snake_case, Camel::Case, schema.rb, key: value 等）を自動でバッククォート囲みに補完する。
+ * バッククォート付け忘れの英語コード識別子（ファイル名、クラス・メソッド呼び出しチェーン、シンボル、snake_case 等）を単語境界を壊さず自動でバッククォート囲みに補完する。
  */
 export function autoBacktickBareCodeIdentifiers(text: string): string {
   if (!text) return ''
-  // 既に `...` で囲まれた箇所や URL はそのまま保護する
   const parts = text.split(/(`[^`\n]+`|https?:\/\/[^\s)]+)/g)
+  const codeTokenRe =
+    /(?<![A-Za-z0-9_./:#`])(?:[A-Za-z0-9_./-]+\.(?:rb|ts|tsx|js|jsx|yml|yaml|tf|tfvars|sql|json|erb|rake|gemspec)|:?[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z0-9_]+)+(?:[.#][A-Za-z0-9_?!]+)?|[A-Za-z_][A-Za-z0-9_]*(?:[.#][A-Za-z0-9_?!]+)+(?:\(:?[A-Za-z0-9_]*\))?|[a-z_]+:\s*(?::[a-z0-9_?!]+|nullify|true|false)|:?[a-z][a-z0-9_]*_[a-z0-9_]+[?!]?)(?![A-Za-z0-9_./:#?!`])/g
+
   return parts
     .map((seg, idx) => {
       if (idx % 2 === 1) return seg
-      return seg.replace(
-        /(?<![A-Za-z0-9_/`])(?:[A-Za-z_][A-Za-z0-9_]*::[A-Za-z0-9_:]+(?:#[A-Za-z0-9_?!]+)?|[a-z][a-z0-9_]*_[a-z0-9_]+[?!]?|[A-Za-z0-9_/-]+\.(?:rb|ts|tsx|js|yml|yaml|tf|tfvars|sql|json|erb)\b|[a-z_]+:\s*:[a-z_]+)(?![A-Za-z0-9_/`])/g,
-        (m) => `\`${m}\``
-      )
+      return seg.replace(codeTokenRe, (m) => `\`${m}\``)
     })
     .join('')
 }

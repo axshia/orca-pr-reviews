@@ -2,9 +2,9 @@
   "manifestVersion": 2,
   "id": "pr-reviews",
   "name": "PR Reviews",
-  "version": "0.5.6",
+  "version": "0.5.7",
   "icon": "assets/icon.png",
-  "description": "アサインされた PR の監視、自分の PR のレビュー状況確認、ワンクリックレビュアー設定、Gemini×Claude＋Notion 連携による自動レビュー妥当性チェックを行うプラグイン。",
+  "description": "アサインされた PR の監視、自分の PR のレビュー状況確認、ワンクリックレビュアー設定、Claude×Gemini＋Notion 連携による自動レビュー妥当性チェックを行うプラグイン。",
   "homepage": "https://github.com/axshia/orca-pr-reviews",
   "repository": "https://github.com/axshia/orca-pr-reviews",
   "engines": {
@@ -119,18 +119,18 @@
       {
         "key": "autoAiCheck",
         "title": "バックグラウンド AI 自動チェック",
-        "description": "新規 PR・新コミット・新着コメント検知時に Gemini ドライバー＋Claude 分析をバックグラウンド実行する。",
+        "description": "新規 PR・新コミット・新着コメント検知時に Claude の計画・調査・判定と Gemini の日本語解説・文案作成をバックグラウンド実行する。",
         "type": "boolean",
         "default": true
       },
       {
         "key": "analystCli",
         "title": "調査・分析委任先 CLI",
-        "description": "Gemini ドライバー（agy）からコード差分・Notion チケット調査を委任するアナリスト CLI。",
+        "description": "Claude ドライバーからコード差分・コメント調査を委任するアナリスト CLI（既定は Claude Opus 5.6・Effort High、Codex に切替可。Notion チケット取得は Claude が Notion MCP で実行）。",
         "type": "string",
         "default": "claude",
         "enum": ["claude", "codex"],
-        "enumLabels": ["Claude Code (Notion MCP 連携)", "Codex"]
+        "enumLabels": ["Claude Code", "Codex"]
       },
       {
         "key": "notionToolPrefix",

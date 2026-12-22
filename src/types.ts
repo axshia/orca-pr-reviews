@@ -17,9 +17,10 @@ export type AiCommentValidityKind =
 export type AiJobStage =
   | 'queued'
   | 'fetching_notion'
-  | 'gemini_planning'
+  | 'driver_planning'
   | 'analyst_investigating'
-  | 'gemini_judging'
+  | 'driver_judging'
+  | 'writing_japanese'
   | 'completed'
   | 'failed'
 
@@ -288,7 +289,8 @@ export type AiPrAnalysisResult = {
   analyzedHeadOid: string
   analyzedCommentIds: string[]
   analyzedAt: number
-  driverEngine: 'agy'
+  // 'agy' は、Gemini がドライバーだった頃に保存した解析結果に残っている
+  driverEngine: 'claude' | 'agy'
   analystEngine: 'claude' | 'codex'
   notionTickets: NotionTicketSummary[]
   driverPlan: AiDriverInvestigationPlan

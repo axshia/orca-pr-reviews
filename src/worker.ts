@@ -683,7 +683,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             result.commentEvaluations.some((c) => c.validity === 'valid_must_fix')
 
           const actorLabel =
-            settings.analystCli === 'codex' ? 'Gemini×Codex' : 'Gemini×Claude'
+            settings.analystCli === 'codex' ? 'Opus×Codex×Gemini' : 'Opus×Gemini'
 
           await withStorageLock(async () => {
             const [latestAnalyses, latestNotion, latestTracker, latestNotifications] =

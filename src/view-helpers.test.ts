@@ -2487,7 +2487,7 @@ describe('parseUnifiedPatchDisplayItems / resolveQuoteAnchor / buildDefaultFindi
 })
 
 describe('enforcePerspectiveHonesty / toAnalysisViewModel', () => {
-  describe('仕様書チケットが未添付かつアナリストが unverified とした観点を Gemini が pass に変更した場合', () => {
+  describe('仕様書チケットが未添付で、アナリストが unverified とした観点をドライバーが pass に変更した場合', () => {
     test('誠実性ゲートが pass への昇格と仕様整合の緑判定を阻止し、該当指摘がある観点を warn に引き上げること', () => {
       const perspectives = enforcePerspectiveHonesty({
         analystPerspectives: {
@@ -2527,8 +2527,8 @@ describe('enforcePerspectiveHonesty / toAnalysisViewModel', () => {
             notChecked: []
           }
         },
-        geminiPerspectives: {
-          // Gemini が unverified を pass に上書きしようとしても拒否されること
+        driverPerspectives: {
+          // ドライバーが unverified を pass に上書きしようとしても拒否されること
           security: { status: 'pass', summary: '問題ありません。' }
         },
         notionTickets: [
@@ -2625,7 +2625,7 @@ describe('enforcePerspectiveHonesty / toAnalysisViewModel', () => {
             conventions: { status: 'pass', basis: 'diff', checked: ['rubocop'], notChecked: [] },
             spec: { status: 'unverified', basis: 'pr_body', checked: [], notChecked: [] }
           },
-          geminiPerspectives: null,
+          driverPerspectives: null,
           notionTickets: [],
           findings: [],
           hasPrBody: true,
@@ -2657,7 +2657,7 @@ describe('enforcePerspectiveHonesty / toAnalysisViewModel', () => {
               conventions: { status: 'pass', basis: 'diff', checked: ['rubocop'], notChecked: [] },
               spec: { status: 'pass', basis: 'spec_doc', checked: ['仕様書'], notChecked: [] }
             },
-            geminiPerspectives: null,
+            driverPerspectives: null,
             notionTickets: [
               {
                 url: 'https://www.notion.so/acme/Spec-999',
@@ -2685,3 +2685,33 @@ describe('enforcePerspectiveHonesty / toAnalysisViewModel', () => {
     })
   })
 })
+  describe('書き直した確認項目の件数がアナリストの項目の件数と違う場合', () => {
+    test('書き直した項目を採用せず、確認済み項目の追加と未確認項目の削除を防ぐこと', () => {
+      const perspectives = enforcePerspectiveHonesty({
+        analystPerspectives: {
+          placement: { status: 'pass', basis: 'diff', checked: [], notChecked: [] },
+          security: {
+            status: 'pass',
+            basis: 'diff',
+            checked: ['policy'],
+            notChecked: ['Controller 側の認可']
+          }
+        },
+        driverPerspectives: {
+          placement: { status: 'pass', checked: ['確認しました'], notChecked: [] },
+          security: { status: 'pass', checked: ['policy の呼び出し'], notChecked: [] }
+        },
+        notionTickets: [],
+        findings: [],
+        hasPrBody: true,
+        hasTruncatedDiff: false
+      })
+
+      // アナリストが何も確認していない状態の pass は、unverified に格下げされること
+      assert.equal(perspectives.placement.status, 'unverified')
+      assert.deepEqual(perspectives.placement.checked, [])
+      assert.deepEqual(perspectives.security.checked, ['policy の呼び出し'])
+      assert.deepEqual(perspectives.security.notChecked, ['Controller 側の認可'])
+    })
+  })
+

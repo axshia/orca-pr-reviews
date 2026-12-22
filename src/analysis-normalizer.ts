@@ -93,12 +93,35 @@ function worseStatus(a: AiPerspectiveStatus, b: AiPerspectiveStatus): AiPerspect
   return STATUS_SEVERITY_RANK[b] > STATUS_SEVERITY_RANK[a] ? b : a
 }
 
+// 観点ごとに画面へ表示する、確認済み・未確認それぞれの項目数の上限
+export const MAX_CHECKED_ITEMS = 3
+export const MAX_NOT_CHECKED_ITEMS = 2
+
+export function normalizePerspectiveItems(value: unknown): string[] {
+  return (Array.isArray(value) ? value : [])
+    .map((s: unknown) => String(s || '').trim())
+    .filter(Boolean)
+}
+
+/**
+ * アナリストが挙げた確認項目を、書き直した文言に置き換える。
+ *
+ * checked が増えると、アナリストが確認していない項目が pass の根拠として扱われる。
+ * notChecked が減ると、未確認の項目があるのに「問題なし」と表示される。
+ * そのため、件数が一致しない場合はアナリストの項目をそのまま返す。
+ */
+function pickRewordedItems(original: unknown, reworded: unknown, maxItems: number): string[] {
+  const base = normalizePerspectiveItems(original).slice(0, maxItems)
+  const next = normalizePerspectiveItems(reworded)
+  return (next.length === base.length ? next : base).map((s) => safeShortText(s, 48))
+}
+
 /**
  * AI の 5 観点評価に対して決定論的な誠実性ゲートを適用し、差分外や仕様未添付なのに緑チェック (pass) になる虚偽判定を防ぐ。
  */
 export function enforcePerspectiveHonesty(params: {
   analystPerspectives: Record<string, any> | null | undefined
-  geminiPerspectives: Record<string, any> | null | undefined
+  driverPerspectives: Record<string, any> | null | undefined
   notionTickets: NotionTicketSummary[]
   findings: AiFinding[]
   hasPrBody: boolean
@@ -112,30 +135,24 @@ export function enforcePerspectiveHonesty(params: {
 
   for (const { key } of PERSPECTIVE_ORDER) {
     const aRaw = params.analystPerspectives?.[key] ?? {}
-    const gRaw = params.geminiPerspectives?.[key] ?? {}
+    const dRaw = params.driverPerspectives?.[key] ?? {}
 
     const analystStatus = normalizeStatus(aRaw.status)
-    const geminiStatus = gRaw.status ? normalizeStatus(gRaw.status) : analystStatus
+    const driverStatus = dRaw.status ? normalizeStatus(dRaw.status) : analystStatus
 
-    // Gemini は diff を見ていないため、アナリストの判定を改善（unverified -> pass 等）してはならない
-    let status = worseStatus(analystStatus, geminiStatus)
+    // ドライバーは diff を見ていないため、アナリストの判定をより良い評価（unverified -> pass 等）に変えてはならない
+    let status = worseStatus(analystStatus, driverStatus)
     let basis = normalizeBasis(aRaw.basis)
     let source: 'ai' | 'gate' = 'ai'
 
-    const checked = (Array.isArray(aRaw.checked) ? aRaw.checked : [])
-      .map((s: unknown) => safeShortText(String(s || '').trim(), 48))
-      .filter(Boolean)
-      .slice(0, 3)
-
-    const notChecked = (Array.isArray(aRaw.notChecked) ? aRaw.notChecked : [])
-      .map((s: unknown) => safeShortText(String(s || '').trim(), 48))
-      .filter(Boolean)
-      .slice(0, 2)
-
-    let summary = safeShortText(
-      String(gRaw.summary || aRaw.summary || '').trim(),
-      80
+    const checked = pickRewordedItems(aRaw.checked, dRaw.checked, MAX_CHECKED_ITEMS)
+    const notChecked = pickRewordedItems(
+      aRaw.notChecked,
+      dRaw.notChecked,
+      MAX_NOT_CHECKED_ITEMS
     )
+
+    let summary = safeShortText(String(dRaw.summary || ''), 80)
 
     // Gate 1: 根拠 (checked) が空のまま pass は不可
     if (status === 'pass' && checked.length === 0) {

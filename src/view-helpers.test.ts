@@ -36,6 +36,7 @@ import {
   filterInboxPrs,
   filterMyPrs,
   filterReleaseRequestedPrs,
+  hasCommentByOthers,
   hasReleaseRequestedPrs,
   isAuthorSelfExplanatoryThread,
   isCiAiTriggerComment,
@@ -1059,6 +1060,48 @@ describe('buildPrActivityTimeline', () => {
       })
       assert.equal(tl.activeAuthorFilter, null)
       assert.equal(tl.items.length, 4)
+    })
+  })
+})
+
+describe('hasCommentByOthers', () => {
+  // comments は「投稿者: 本文」の形で渡す
+  const check = (comments: string[], viewerLogin = 'ken') =>
+    hasCommentByOthers(
+      comments.map((c) => {
+        const [authorLogin, body] = c.split(': ')
+        return { authorLogin, body }
+      }),
+      viewerLogin
+    )
+
+  describe('自分以外の人か Bot のコメントを含む場合', () => {
+    test('起票者が自分でも他の人でも true を返すこと', () => {
+      assert.equal(check(['bob: 直してください']), true)
+      assert.equal(check(['bob: 直してください', 'ken: 直しました']), true)
+      assert.equal(check(['ken: 解説', 'bob: 質問です']), true)
+      assert.equal(check(['github-actions: 指摘', 'ken: 直しました']), true)
+    })
+  })
+
+  describe('自分のコメントしかない場合', () => {
+    test('ログインの大文字小文字を区別せず false を返すこと', () => {
+      assert.equal(check(['ken: 解説']), false)
+      assert.equal(check(['Ken: 解説', 'ken: 補足']), false)
+      assert.equal(check(['ken: 解説'], 'Ken'), false)
+    })
+  })
+
+  describe('他の人のコメントが AI レビューのトリガーだけの場合', () => {
+    test('トリガーをコメントとして扱わず false を返すこと', () => {
+      assert.equal(check(['ken: 解説', 'bob: !ai review']), false)
+      assert.equal(check(['bob: !ai review']), false)
+    })
+  })
+
+  describe('自分のログインが空の場合', () => {
+    test('投稿者を自分と判定せず true を返すこと', () => {
+      assert.equal(check(['ken: 解説'], ''), true)
     })
   })
 })

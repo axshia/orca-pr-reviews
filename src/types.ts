@@ -95,6 +95,7 @@ export type PrSummaryCard = {
   myReviewState: ReviewerStatusEntry['state'] | null
   commentCount: number
   totalThreadCount: number
+  // 他の人のコメントが 1 件以上ある未解決のスレッドの数。自分のコメントしかないスレッドは含まない
   unresolvedThreadCount: number
   latestActivityTokens?: { id: string; authorLogin: string }[]
   notionUrls: string[]

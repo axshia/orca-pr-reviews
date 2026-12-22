@@ -3036,13 +3036,9 @@ function renderCenterDiffColumnHtml(
   // AI レビューのトリガーコメント（`!ai review` など）は読む内容がないため、コメント履歴と同じく差分ペインにも出さない。
   // トリガーしかないスレッドはスレッドごと外し、ほかのコメントと混ざっているスレッドはトリガーだけを取り除く
   const diffThreads: PrReviewThread[] = []
-  let triggerOnlyUnresolvedCount = 0
   for (const rawThread of detail.reviewThreads) {
     const stripped = stripCiAiTriggerComments(rawThread)
-    if (rawThread.comments.length > 0 && stripped.comments.length === 0) {
-      if (!rawThread.isResolved) triggerOnlyUnresolvedCount += 1
-      continue
-    }
+    if (rawThread.comments.length > 0 && stripped.comments.length === 0) continue
     diffThreads.push(stripped)
   }
 
@@ -3051,10 +3047,9 @@ function renderCenterDiffColumnHtml(
   for (const t of diffThreads) {
     if (!t.isResolved && isAuthorSelfExplanatoryThread(t, detail)) selfNoteThreadIds.add(t.id)
   }
-  const actionableUnresolvedCount = Math.max(
-    0,
-    detail.summary.unresolvedThreadCount - selfNoteThreadIds.size - triggerOnlyUnresolvedCount
-  )
+  const actionableUnresolvedCount = diffThreads.filter(
+    (t) => !t.isResolved && !selfNoteThreadIds.has(t.id)
+  ).length
 
   for (const t of diffThreads) {
     if (state.unresolvedOnly && (t.isResolved || selfNoteThreadIds.has(t.id))) continue

@@ -433,8 +433,12 @@ export default function activate(orca: OrcaWorkerApi): void {
           viewerLogin,
           prs: fetchedPrs,
           avatarUrls,
-          rateLimitRemaining
+          rateLimitRemaining,
+          threadCommentsError
         } = await listRequest
+        if (threadCommentsError) {
+          orca.log(`未解決のスレッドのコメントの取得エラー: ${safeShortText(threadCommentsError)}`)
+        }
         const openPrs = await branchesRequest
         const openPrBranches = openPrs && pickStackedPrs(openPrs, fetchedPrs)
 

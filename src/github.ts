@@ -6,7 +6,7 @@ import {
   type SpawnResult
 } from './exec'
 import { chunkTextByLines, safeShortText, truncateForOrca } from './japanese-format'
-import { extractReleaseRequestFromComments } from './panel-helpers'
+import { extractReleaseRequestFromComments, hasCommentByOthers } from './panel-helpers'
 import type {
   CiRollupState,
   PrBranchInfo,
@@ -122,6 +122,7 @@ fragment PrCard on PullRequest {
   reviewThreads(first: 100) {
     totalCount
     nodes {
+      id
       isResolved
     }
   }
@@ -130,6 +131,27 @@ fragment PrCard on PullRequest {
       commit {
         oid
         statusCheckRollup { state }
+      }
+    }
+  }
+}
+`
+
+// レートリミットの消費は、実際の件数ではなく取得件数の上限で決まる。
+// 一覧のクエリ（4 つの検索で最大 140 件の PR）でスレッドのコメントも取得すると、1 回の同期で約 140 ポイント増える。
+// 未解決のスレッドだけを ID で指定すれば、100 件まで 1 ポイントで取得できるため、クエリを分ける。
+//
+// コメントの id は取得しない。collectActivityTokens が新着のコメントとして扱い、通知と AI チェックの判定が変わるため。
+const THREAD_COMMENTS_QUERY = `
+query ThreadComments($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    ... on PullRequestReviewThread {
+      id
+      comments(last: 50) {
+        nodes {
+          body
+          author { login }
+        }
       }
     }
   }
@@ -345,6 +367,8 @@ export class GitHubClient {
   private readonly runner: CommandRunner
   private readonly ghBin: string
   private readonly gitBin: string
+  // 最後に取得できた、未解決のスレッドのコメント。取得に失敗した同期での判定に使う。キーはスレッドの ID
+  private lastThreadComments = new Map<string, RawPrNode>()
 
   constructor(runner: CommandRunner, options?: { ghBin?: string; gitBin?: string }) {
     this.runner = runner
@@ -366,13 +390,17 @@ export class GitHubClient {
     }
   }
 
-  private async graphql<T = any>(query: string, variables: Record<string, unknown>): Promise<T> {
+  private async graphql<T = any>(
+    query: string,
+    variables: Record<string, unknown>,
+    timeoutMs = 45_000
+  ): Promise<T> {
     const payload = JSON.stringify({ query, variables })
     const res = await this.runner({
       command: this.ghBin,
       args: ['api', 'graphql', '--input', '-'],
       stdin: payload,
-      timeoutMs: 45_000
+      timeoutMs
     })
 
     if (res.timedOut) {
@@ -420,6 +448,8 @@ export class GitHubClient {
     prs: PrSummaryCard[]
     avatarUrls: Map<string, string>
     rateLimitRemaining: number | null
+    // コメントを取得できなかった未解決のスレッドがある場合の、件数と理由
+    threadCommentsError: string | null
   }> {
     const repoChunks: string[][] = []
     if (repos.length === 0) {
@@ -522,13 +552,72 @@ export class GitHubClient {
       mergeNodes(data.reviewed?.nodes, 'isReviewedByMe')
     }
 
+    const threadCommentsError = await this.attachUnresolvedThreadComments(
+      [...byKey.values()].map((entry) => entry.node)
+    )
+
     const prs: PrSummaryCard[] = []
     for (const [, entry] of byKey) {
       prs.push(normalizePrSummaryCard(entry.node, viewerLogin, entry.roles))
     }
 
     prs.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
-    return { viewerLogin, prs, avatarUrls, rateLimitRemaining }
+    return { viewerLogin, prs, avatarUrls, rateLimitRemaining, threadCommentsError }
+  }
+
+  /**
+   * 未解決のスレッドのコメントを取得し、各スレッドの comments に設定する。
+   *
+   * 取得できなかったスレッドには、前回取得したコメントを設定する。前回のコメントもなければ、comments を設定しない。
+   * 取得に失敗しても PR 一覧の同期は続けられるので、例外にせず、取得できなかった件数と理由を返す。
+   */
+  private async attachUnresolvedThreadComments(prNodes: RawPrNode[]): Promise<string | null> {
+    const threadsById = new Map<string, RawPrNode>()
+    for (const prNode of prNodes) {
+      for (const thread of prNode.reviewThreads?.nodes ?? []) {
+        if (thread?.id && !thread.isResolved) threadsById.set(thread.id, thread)
+      }
+    }
+
+    const ids = [...threadsById.keys()]
+    const idChunks: string[][] = []
+    // nodes(ids:) に指定できる ID は 100 件まで
+    for (let i = 0; i < ids.length; i += 100) {
+      idChunks.push(ids.slice(i, i + 100))
+    }
+    const fetched = new Map<string, RawPrNode>()
+    let reason = 'GitHub の応答に含まれていない'
+    await Promise.all(
+      idChunks.map(async (chunk) => {
+        try {
+          // 応答がないと一覧の更新も遅れる。取得できなくても同期は続けられるため、他のクエリより早く打ち切る
+          const data = await this.graphql<{ nodes?: (RawPrNode | null)[] }>(
+            THREAD_COMMENTS_QUERY,
+            { ids: chunk },
+            15_000
+          )
+          for (const node of data.nodes ?? []) {
+            // GraphQL の部分エラーでは、スレッドやコメントの一部が null になる。
+            // 欠けたコメントが他の人のものかを判定できないため、取得できなかったものとして扱う
+            if (node?.comments?.nodes?.every(Boolean)) fetched.set(node.id, node.comments)
+          }
+        } catch (err) {
+          reason = err instanceof Error ? err.message : String(err)
+        }
+      })
+    )
+
+    const nextThreadComments = new Map<string, RawPrNode>()
+    for (const [id, thread] of threadsById) {
+      const comments = fetched.get(id) ?? this.lastThreadComments.get(id)
+      if (!comments) continue
+      thread.comments = comments
+      nextThreadComments.set(id, comments)
+    }
+    this.lastThreadComments = nextThreadComments
+
+    const missingCount = ids.length - fetched.size
+    return missingCount > 0 ? `${missingCount} 件のスレッド: ${reason}` : null
   }
 
   /**
@@ -1119,7 +1208,16 @@ function normalizePrSummaryCard(
 
   const threadNodes: any[] = node.reviewThreads?.nodes ?? []
   const totalThreadCount = Number(node.reviewThreads?.totalCount ?? threadNodes.length)
-  const unresolvedThreadCount = threadNodes.filter((t) => t && !t.isResolved).length
+  const unresolvedThreadCount = threadNodes.filter((t) => {
+    if (!t || t.isResolved) return false
+    // コメントを取得できなかったスレッドは、他の人のコメントを見落とさないように数える
+    if (!t.comments?.nodes) return true
+    const comments = t.comments.nodes.filter(Boolean).map((c: any) => ({
+      authorLogin: String(c.author?.login || 'ghost'),
+      body: String(c.body || '')
+    }))
+    return hasCommentByOthers(comments, viewerLogin)
+  }).length
 
   const lastCommit = (node.commits?.nodes ?? [])[0]?.commit
   const rawRollup = lastCommit?.statusCheckRollup?.state

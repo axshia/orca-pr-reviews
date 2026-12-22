@@ -84,6 +84,55 @@ function makePr(overrides: Partial<PrSummaryCard> = {}): PrSummaryCard {
   }
 }
 
+// GraphQL が返す PR の node。テストごとに必要な項目だけを差し替える
+function buildRawPrNode(overrides: Record<string, unknown>): Record<string, unknown> {
+  return {
+    id: 'PR_1',
+    number: 1,
+    title: 'feat: release target',
+    body: '',
+    url: 'https://github.com/acme/app/pull/1',
+    state: 'OPEN',
+    isDraft: false,
+    createdAt: '2026-12-20T00:00:00Z',
+    updatedAt: '2026-12-21T00:00:00Z',
+    headRefName: 'feat/r',
+    baseRefName: 'main',
+    headRefOid: 'oid1',
+    additions: 1,
+    deletions: 0,
+    changedFiles: 1,
+    mergeable: 'MERGEABLE',
+    reviewDecision: null,
+    repository: { nameWithOwner: 'acme/app' },
+    author: { login: 'axshia' },
+    assignees: { nodes: [] },
+    reviewRequests: { nodes: [] },
+    latestReviews: { nodes: [] },
+    reviews: { totalCount: 0, nodes: [] },
+    comments: { totalCount: 0, nodes: [] },
+    reviewThreads: { totalCount: 0, nodes: [] },
+    commits: { nodes: [] },
+    ...overrides
+  }
+}
+
+function buildListResponse(nodes: {
+  authored?: Record<string, unknown>[]
+  assigned?: Record<string, unknown>[]
+}): string {
+  return JSON.stringify({
+    data: {
+      rateLimit: { remaining: 4800 },
+      viewer: { login: 'axshia' },
+      authored: { nodes: nodes.authored ?? [] },
+      assigned: { nodes: nodes.assigned ?? [] },
+      requested: { nodes: [] },
+      reviewed: { nodes: [] }
+    }
+  })
+}
+
 describe('formatJapanesePrComment', () => {
   describe('1行に複数の日本語文が含まれる場合', () => {
     test('句点「。」ごとに1行の空行を挿入した文字列を返すこと', () => {
@@ -359,59 +408,10 @@ describe('GitHubClient.fetchPullRequestDetail', () => {
 describe('GitHubClient のリリース申請の検出', () => {
   const RELEASE_URL = 'https://onecareer.slack.com/archives/C04910V97PF/p1797889287219179'
 
-  // GraphQL が返す PR の node。テストごとに作成者とコメントだけを差し替える
-  function buildRawPrNode(overrides: Record<string, unknown>): Record<string, unknown> {
-    return {
-      id: 'PR_1',
-      number: 1,
-      title: 'feat: release target',
-      body: '',
-      url: 'https://github.com/acme/app/pull/1',
-      state: 'OPEN',
-      isDraft: false,
-      createdAt: '2026-12-20T00:00:00Z',
-      updatedAt: '2026-12-21T00:00:00Z',
-      headRefName: 'feat/r',
-      baseRefName: 'main',
-      headRefOid: 'oid1',
-      additions: 1,
-      deletions: 0,
-      changedFiles: 1,
-      mergeable: 'MERGEABLE',
-      reviewDecision: null,
-      repository: { nameWithOwner: 'acme/app' },
-      author: { login: 'axshia' },
-      assignees: { nodes: [] },
-      reviewRequests: { nodes: [] },
-      latestReviews: { nodes: [] },
-      reviews: { totalCount: 0, nodes: [] },
-      comments: { totalCount: 0, nodes: [] },
-      reviewThreads: { totalCount: 0, nodes: [] },
-      commits: { nodes: [] },
-      ...overrides
-    }
-  }
-
   const releaseComment = {
     author: { login: 'axshia' },
     body: `リリース申請: ${RELEASE_URL}`,
     createdAt: '2026-12-21T02:03:04Z'
-  }
-
-  function buildListResponse(nodes: {
-    authored?: Record<string, unknown>[]
-    assigned?: Record<string, unknown>[]
-  }): string {
-    return JSON.stringify({
-      data: {
-        rateLimit: { remaining: 4800 },
-        viewer: { login: 'axshia' },
-        authored: { nodes: nodes.authored ?? [] },
-        assigned: { nodes: nodes.assigned ?? [] },
-        requested: { nodes: [] },
-        reviewed: { nodes: [] }
-      }
-    })
   }
 
   describe('自分の PR の全体コメントに作成者の「リリース申請: URL」がある場合', () => {
@@ -596,6 +596,243 @@ describe('GitHubClient のリリース申請の検出', () => {
 
       await assert.rejects(() => client.fetchPullRequests(['acme/app']))
       assert.equal(callCount, 1)
+    })
+  })
+})
+
+describe('GitHubClient の未解決のスレッドの件数', () => {
+  type RawComment = { author: { login: string } | null; body: string } | null
+  type Responses = {
+    list: Parameters<typeof buildListResponse>[0]
+    // スレッドの ID ごとのコメント。ここにないスレッドは、応答の node を null にする
+    comments: Record<string, RawComment[]>
+    // この ID を含むリクエストを失敗させる
+    failingId?: string
+  }
+  const comment = (login: string, body = '確認をお願いします'): RawComment => ({
+    author: { login },
+    body
+  })
+
+  // responses を書き換えると、次の fetchPullRequests から新しい内容を返す
+  function buildClient(responses: Responses) {
+    const requestedIds: string[][] = []
+    const client = new GitHubClient(async (spec) => {
+      const { query, variables } = JSON.parse(String(spec.stdin))
+      if (!query.includes('query ThreadComments')) {
+        assert.match(query, /reviewThreads\(first: 100\) \{\s+totalCount\s+nodes \{\s+id\s+isResolved\s+\}/)
+        return { exitCode: 0, stdout: buildListResponse(responses.list), stderr: '', timedOut: false }
+      }
+      assert.match(
+        query,
+        /\.\.\. on PullRequestReviewThread \{\s+id\s+comments\(last: 50\) \{\s+nodes \{\s+body\s+author \{ login \}\s+\}/
+      )
+      requestedIds.push(variables.ids)
+      if (responses.failingId && variables.ids.includes(responses.failingId)) {
+        return { exitCode: 1, stdout: '', stderr: 'HTTP 504', timedOut: false }
+      }
+      const nodes = variables.ids.map((id: string) =>
+        responses.comments[id] ? { id, comments: { nodes: responses.comments[id] } } : null
+      )
+      return { exitCode: 0, stdout: JSON.stringify({ data: { nodes } }), stderr: '', timedOut: false }
+    })
+    const fetchCounts = async () => {
+      const res = await client.fetchPullRequests(['acme/app'])
+      return {
+        counts: Object.fromEntries(res.prs.map((pr) => [pr.key, pr.unresolvedThreadCount])),
+        error: res.threadCommentsError
+      }
+    }
+    return { client, requestedIds, fetchCounts }
+  }
+
+  const threads = (...nodes: { id: string; isResolved: boolean }[]) => ({
+    reviewThreads: { totalCount: nodes.length, nodes }
+  })
+
+  const unresolved = (...ids: string[]) => threads(...ids.map((id) => ({ id, isResolved: false })))
+
+  describe('自分のコメントしかないスレッドと、他の人のコメントがあるスレッドが混在する場合', () => {
+    test('自分の PR でもレビュー依頼の PR でも、他の人のコメントがある未解決のスレッドだけを数えること', async () => {
+      const { client, requestedIds } = buildClient({
+        list: {
+          authored: [
+            buildRawPrNode(
+              threads(
+                { id: 'MY_NOTE', isResolved: false },
+                { id: 'BOT', isResolved: false },
+                { id: 'REPLIED', isResolved: false },
+                { id: 'DELETED_USER', isResolved: false },
+                { id: 'TRIGGER', isResolved: false },
+                { id: 'RESOLVED', isResolved: true }
+              )
+            )
+          ],
+          assigned: [
+            buildRawPrNode({
+              id: 'PR_2',
+              number: 2,
+              author: { login: 'ken' },
+              ...unresolved('MY_REVIEW', 'KEN_NOTE_1', 'KEN_NOTE_2')
+            })
+          ]
+        },
+        comments: {
+          MY_NOTE: [comment('axshia'), comment('Axshia')],
+          BOT: [comment('github-actions')],
+          REPLIED: [comment('axshia'), comment('ken')],
+          DELETED_USER: [{ author: null, body: '確認をお願いします' }],
+          TRIGGER: [comment('axshia'), comment('ken', '!ai review')],
+          MY_REVIEW: [comment('axshia')],
+          KEN_NOTE_1: [comment('ken')],
+          KEN_NOTE_2: [comment('ken')]
+        }
+      })
+
+      const res = await client.fetchPullRequests(['acme/app'])
+      const byKey = new Map(res.prs.map((pr) => [pr.key, pr]))
+      assert.equal(byKey.get('acme/app#1')?.unresolvedThreadCount, 3)
+      assert.equal(byKey.get('acme/app#1')?.totalThreadCount, 6)
+      assert.equal(byKey.get('acme/app#2')?.unresolvedThreadCount, 2)
+      assert.equal(res.threadCommentsError, null)
+      // 解決済みのスレッドのコメントは取得しない
+      assert.equal(requestedIds.length, 1)
+      assert.equal(requestedIds[0].length, 8)
+      assert.equal(requestedIds[0].includes('RESOLVED'), false)
+    })
+  })
+
+  describe('未解決のスレッドが 1 件もない場合', () => {
+    test('スレッドのコメントを取得するリクエストを送らないこと', async () => {
+      const { requestedIds, fetchCounts } = buildClient({
+        list: { authored: [buildRawPrNode(threads({ id: 'RESOLVED', isResolved: true }))] },
+        comments: {}
+      })
+      assert.deepEqual(await fetchCounts(), { counts: { 'acme/app#1': 0 }, error: null })
+      assert.deepEqual(requestedIds, [])
+    })
+  })
+
+  describe('未解決のスレッドが 100 件を超える場合', () => {
+    const ids = Array.from({ length: 101 }, (_, i) => `T${i}`)
+    const buildResponses = (): Responses => ({
+      list: {
+        authored: [
+          buildRawPrNode(unresolved(...ids.slice(0, 60))),
+          buildRawPrNode({ id: 'PR_2', number: 2, ...unresolved(...ids.slice(60)) })
+        ]
+      },
+      comments: Object.fromEntries(
+        ids.map((id) => [id, [comment(id === 'T100' ? 'ken' : 'axshia')]])
+      )
+    })
+
+    test('100 件ずつに分けて取得し、すべてのスレッドを判定すること', async () => {
+      const { requestedIds, fetchCounts } = buildClient(buildResponses())
+      assert.deepEqual(await fetchCounts(), {
+        counts: { 'acme/app#1': 0, 'acme/app#2': 1 },
+        error: null
+      })
+      assert.deepEqual(
+        requestedIds.map((chunk) => chunk.length),
+        [100, 1]
+      )
+    })
+
+    test('一部のリクエストだけが失敗したときは、成功したリクエストのコメントを判定に使うこと', async () => {
+      const { fetchCounts } = buildClient({ ...buildResponses(), failingId: 'T100' })
+      const { counts, error } = await fetchCounts()
+      assert.deepEqual(counts, { 'acme/app#1': 0, 'acme/app#2': 1 })
+      assert.match(String(error), /^1 件のスレッド: .*HTTP 504/)
+    })
+  })
+
+  describe('スレッドのコメントを取得できなかった場合', () => {
+    test('前回取得したコメントで判定し、前回のコメントもないスレッドは未解決に数えること', async () => {
+      const responses: Responses = {
+        list: {
+          authored: [
+            buildRawPrNode(unresolved('MY_NOTE', 'KEN_1', 'KEN_2')),
+            buildRawPrNode({ id: 'PR_2', number: 2, ...unresolved('KEN_3') })
+          ]
+        },
+        comments: {
+          MY_NOTE: [comment('axshia')],
+          KEN_1: [comment('ken')],
+          KEN_2: [comment('ken')],
+          KEN_3: [comment('ken')]
+        }
+      }
+      const { fetchCounts } = buildClient(responses)
+      assert.deepEqual(await fetchCounts(), {
+        counts: { 'acme/app#1': 2, 'acme/app#2': 1 },
+        error: null
+      })
+
+      // KEN_1 と KEN_3 が解決済みになり、NEW が追加された同期で失敗させる
+      responses.failingId = 'MY_NOTE'
+      responses.list = {
+        authored: [
+          buildRawPrNode(
+            threads(
+              { id: 'MY_NOTE', isResolved: false },
+              { id: 'KEN_1', isResolved: true },
+              { id: 'KEN_2', isResolved: false },
+              { id: 'NEW', isResolved: false }
+            )
+          ),
+          buildRawPrNode({ id: 'PR_2', number: 2, ...threads({ id: 'KEN_3', isResolved: true }) })
+        ]
+      }
+      // 続けて失敗しても、前回のコメントを使い続ける
+      for (let i = 0; i < 2; i++) {
+        const { counts, error } = await fetchCounts()
+        assert.deepEqual(counts, { 'acme/app#1': 2, 'acme/app#2': 0 })
+        assert.match(String(error), /^3 件のスレッド: .*HTTP 504/)
+      }
+    })
+  })
+
+  describe('応答のスレッドまたはコメントの一部が null の場合', () => {
+    test('そのスレッドを取得できなかったものとして扱い、件数を threadCommentsError に入れて返すこと', async () => {
+      const responses: Responses = {
+        list: { authored: [buildRawPrNode(unresolved('MY_NOTE', 'NO_THREAD', 'NO_COMMENT'))] },
+        comments: { MY_NOTE: [comment('axshia')], NO_COMMENT: [comment('axshia'), null] }
+      }
+      const { fetchCounts } = buildClient(responses)
+      assert.deepEqual(await fetchCounts(), {
+        counts: { 'acme/app#1': 2 },
+        error: '2 件のスレッド: GitHub の応答に含まれていない'
+      })
+    })
+  })
+
+  describe('PR の詳細を取得した場合', () => {
+    test('summary の件数を、一覧と同じ条件で数えること', async () => {
+      const client = new GitHubClient(async (spec) => {
+        if (!spec.args.includes('graphql')) {
+          return { exitCode: 0, stdout: '[[]]', stderr: '', timedOut: false }
+        }
+        const node = (id: string, login: string) => ({
+          id,
+          isResolved: false,
+          comments: { nodes: [comment(login)] }
+        })
+        const pullRequest = buildRawPrNode({
+          reviewThreads: { totalCount: 2, nodes: [node('MY_NOTE', 'axshia'), node('KEN', 'ken')] }
+        })
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            data: { viewer: { login: 'axshia' }, repository: { pullRequest } }
+          }),
+          stderr: '',
+          timedOut: false
+        }
+      })
+      const { detail } = await client.fetchPullRequestDetail('acme/app#1')
+      assert.equal(detail.summary.unresolvedThreadCount, 1)
+      assert.equal(detail.reviewThreads.length, 2)
     })
   })
 })
@@ -1267,6 +1504,72 @@ describe('worker 統合リクエスト処理', () => {
       const reviewerEdits = editArgs.filter((args) => args.includes('--add-reviewer'))
       assert.equal(reviewerEdits.length, 1)
       assert.equal(reviewerEdits[0][reviewerEdits[0].indexOf('--add-reviewer') + 1], 'C,D')
+    })
+  })
+
+  describe('未解決のスレッドのコメントの取得に、2 回成功したあとで失敗した場合', () => {
+    test('成功した同期では件数を更新し、失敗した同期では件数を保ったまま一覧を更新してログを残すこと', async () => {
+      let title = '初回'
+      let replyAuthor = 'axshia'
+      let shouldFail = false
+      const ok = (stdout: string) => ({ exitCode: 0, stdout, stderr: '', timedOut: false })
+
+      workerModule.__setWorkerTestConfig({
+        disableTimers: true,
+        runner: async (spec) => {
+          if (spec.command === 'git') return ok('git@github.com:acme/app.git\n')
+          const { query, variables } = JSON.parse(spec.stdin || '{}')
+          if (query?.includes('query PrList')) {
+            const reviewThreads = { totalCount: 1, nodes: [{ id: 'T_1', isResolved: false }] }
+            return ok(buildListResponse({ authored: [buildRawPrNode({ title, reviewThreads })] }))
+          }
+          if (query?.includes('query ThreadComments')) {
+            if (shouldFail) return { exitCode: 1, stdout: '', stderr: 'HTTP 504', timedOut: false }
+            const comments = {
+              nodes: ['axshia', replyAuthor].map((login) => ({ author: { login }, body: '解説' }))
+            }
+            return ok(
+              JSON.stringify({ data: { nodes: variables.ids.map((id: string) => ({ id, comments })) } })
+            )
+          }
+          return ok('')
+        }
+      })
+      const worker = await mountWorker(workerModule, {
+        host: mockHost({
+          settings: { autoAiCheck: false, autoAssignSelf: false },
+          results: {
+            'project.list': {
+              projects: [
+                { id: 'p1', name: 'app', kind: 'git', hostId: 'local', path: '/repo/app' }
+              ],
+              truncated: false
+            },
+            'workspace.list': { workspaces: [], truncated: false },
+            'workspace.readContext': null,
+            'statusBar.update': { ok: true },
+            'notifications.show': { delivered: true }
+          }
+        })
+      })
+      const refresh = async () => {
+        const { snapshot } = await worker.request('pr.refresh')
+        const [pr] = snapshot.prs
+        return { title: pr.title, count: pr.unresolvedThreadCount, syncError: snapshot.syncError }
+      }
+      const hasErrorLog = () =>
+        worker.logs.some((line) => line.includes('1 件のスレッド') && line.includes('HTTP 504'))
+
+      assert.deepEqual(await refresh(), { title: '初回', count: 0, syncError: null })
+      title = '返信あり'
+      replyAuthor = 'ken'
+      assert.deepEqual(await refresh(), { title: '返信あり', count: 1, syncError: null })
+      assert.equal(hasErrorLog(), false)
+
+      title = '取得失敗'
+      shouldFail = true
+      assert.deepEqual(await refresh(), { title: '取得失敗', count: 1, syncError: null })
+      assert.equal(hasErrorLog(), true)
     })
   })
 

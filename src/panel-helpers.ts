@@ -756,6 +756,23 @@ export function stripCiAiTriggerComments(thread: PrReviewThread): PrReviewThread
 }
 
 /**
+ * スレッドに、自分以外の人のコメントが 1 件以上あるかを判定する。
+ *
+ * PR 一覧のカードの「未解決」は、この条件を満たす未解決のスレッドだけを数える。
+ * 自分のコメントしかないスレッドも数えると、他の人からコメントが付いたかどうかを件数から判断できないため。
+ * AI レビューのトリガーコメント（`!ai review` など）は、コメント履歴と同じくコメントとして扱わない。
+ */
+export function hasCommentByOthers(
+  comments: { authorLogin: string; body: string }[],
+  viewerLogin: string
+): boolean {
+  const viewerLower = viewerLogin.toLowerCase()
+  return comments.some(
+    (c) => c.authorLogin.toLowerCase() !== viewerLower && !isCiAiTriggerComment(c.body)
+  )
+}
+
+/**
  * 自分の PR に自分が起票し、他の人から返信が付いていないスレッドかを判定する。
  *
  * PR の作成者が自分の PR に書くインラインコメントは、レビュアーに向けた解説であることが多い。

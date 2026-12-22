@@ -14,6 +14,7 @@ import {
 import { GitHubClient } from './github'
 import { formatJapanesePrComment, safeShortText, utf8ByteLength } from './japanese-format'
 import { createImageResolver, type ImageTransport } from './media'
+import { pickStackedPrs } from './pr-stack'
 import './protocol'
 import { parseUnifiedPatchLines } from './snippet-anchor'
 import {
@@ -32,6 +33,7 @@ import type {
   NotificationItem,
   PendingReviewCommentItem,
   PluginSettingsValues,
+  PrBranchInfo,
   PrChangedFile,
   PrDetailData,
   PrSummaryCard,
@@ -43,6 +45,7 @@ const STORAGE_KEYS = {
   VIEWER: 'prReviews.viewerLogin',
   REPOS: 'prReviews.monitoredRepos',
   PRS: 'prReviews.prs',
+  OPEN_PR_BRANCHES: 'prReviews.openPrBranches.v1',
   PRESETS: 'prReviews.presets',
   REPO_MEMBERS: 'prReviews.repoMembers.v1',
   PENDING_STACKS: 'prReviews.pendingStacks.v1',
@@ -314,6 +317,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       viewerLogin,
       storedRepos,
       rawPrs,
+      openPrBranches,
       presets,
       notifications,
       analyses,
@@ -324,6 +328,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       readStoredJson<string | null>(STORAGE_KEYS.VIEWER, null),
       readStoredJson<string[]>(STORAGE_KEYS.REPOS, []),
       readStoredJson<PrSummaryCard[]>(STORAGE_KEYS.PRS, []),
+      readStoredJson<PrBranchInfo[]>(STORAGE_KEYS.OPEN_PR_BRANCHES, []),
       readStoredJson<RepoReviewerPreset[]>(STORAGE_KEYS.PRESETS, []),
       readStoredJson<NotificationItem[]>(STORAGE_KEYS.NOTIFICATIONS, []),
       readStoredJson<Record<string, AiPrAnalysisResult>>(STORAGE_KEYS.ANALYSES, {}),
@@ -348,6 +353,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       viewerLogin,
       monitoredRepos,
       prs,
+      openPrBranches,
       presets,
       notifications,
       unreadTotal,
@@ -374,6 +380,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     } catch {
       // 通知権限がない環境でも処理を止めない
     }
+  }
+
+  // openPrBranches はスタックの順番の表示にだけ使うので、取得や保存に失敗しても、ログに残して同期を続ける
+  function logOpenPrBranchesError(err: unknown): null {
+    orca.log(
+      `スタックド PR の情報の更新エラー: ${safeShortText(err instanceof Error ? err.message : String(err))}`
+    )
+    return null
   }
 
   async function syncFromGitHub(options?: {
@@ -408,12 +422,21 @@ export default function activate(orca: OrcaWorkerApi): void {
         const settings = await readSettings()
         const repos = await discoverRepositories(settings)
         const allowAutoActions = repos.length > 0
+        const listRequest = gh.fetchPullRequests(repos)
+        // 監視対象が 0 件のとき、fetchPullRequests はリポジトリを絞らずに検索するので、見つかった PR のリポジトリを使う
+        const branchRepos =
+          repos.length > 0
+            ? repos
+            : [...new Set((await listRequest).prs.map((pr) => pr.repo))]
+        const branchesRequest = gh.fetchOpenPrBranches(branchRepos).catch(logOpenPrBranchesError)
         const {
           viewerLogin,
           prs: fetchedPrs,
           avatarUrls,
           rateLimitRemaining
-        } = await gh.fetchPullRequests(repos)
+        } = await listRequest
+        const openPrs = await branchesRequest
+        const openPrBranches = openPrs && pickStackedPrs(openPrs, fetchedPrs)
 
         rememberAvatarUrls(avatarUrls)
         void warmAvatarCache(avatarUrls)
@@ -516,6 +539,10 @@ export default function activate(orca: OrcaWorkerApi): void {
             orca.storage.set(STORAGE_KEYS.VIEWER, viewerLogin),
             orca.storage.set(STORAGE_KEYS.REPOS, repos),
             orca.storage.set(STORAGE_KEYS.PRS, fetchedPrs),
+            openPrBranches &&
+              orca.storage
+                .set(STORAGE_KEYS.OPEN_PR_BRANCHES, openPrBranches)
+                .catch(logOpenPrBranchesError),
             orca.storage.set(STORAGE_KEYS.TRACKER, diff.nextTracker),
             orca.storage.set(STORAGE_KEYS.NOTIFICATIONS, mergedNotifications),
             orca.storage.set(STORAGE_KEYS.RATE_LIMIT, rateLimitRemaining),
@@ -1055,7 +1082,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { snapshot }
   })
 
-  orca.panels.handle('pr.applyReviewerPreset', async ({ prKey, presetId, reviewers }) => {
+  orca.panels.handle('pr.applyReviewerPreset', async (input) => {
+    const { prKey, presetId, reviewers, markReady } = input
     const [presets, viewerLogin, storedPrs] = await Promise.all([
       readStoredJson<RepoReviewerPreset[]>(STORAGE_KEYS.PRESETS, []),
       readStoredJson<string>(STORAGE_KEYS.VIEWER, ''),
@@ -1093,7 +1121,25 @@ export default function activate(orca: OrcaWorkerApi): void {
       ...(targetPr?.reviewerStatuses ?? []).map((rs) => rs.login)
     ].filter(Boolean)
 
-    const appliedReviewers = await gh.requestReviewers(prKey, targetReviewers, exclude)
+    let isOpened = false
+    let appliedReviewers: string[]
+    try {
+      if (markReady) {
+        await gh.markReadyForReview(prKey)
+        isOpened = true
+      }
+      appliedReviewers = await gh.requestReviewers(prKey, targetReviewers, exclude)
+    } catch (err) {
+      if (!markReady) throw err
+      // レビュアーのセットに失敗した場合と、gh pr ready がタイムアウトした場合は、Draft の解除が GitHub に反映されていることがある。
+      // 一覧に Draft のまま残らないよう、同期してから例外を投げる
+      detailCache.delete(prKey)
+      await syncFromGitHub({ forceFresh: true })
+      if (!isOpened) throw err
+      throw new Error(
+        `PR はオープンしたが、レビュアーをセットできなかった: ${err instanceof Error ? err.message : String(err)}`
+      )
+    }
 
     detailCache.delete(prKey)
     const snapshot = await syncFromGitHub({ forceFresh: true })

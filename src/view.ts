@@ -23,8 +23,8 @@ import {
   type PrTimelineItem,
   ciBadgeInfo,
   commentValidityBadgeInfo,
-  computeTabBadgeStats,
-  countHiddenInboxPrs,
+  computeTabBadges,
+  countInboxTogglePrs,
   filterInboxPrs,
   filterMyPrs,
   filterReleaseRequestedPrs,
@@ -33,14 +33,18 @@ import {
   isAutomatedBotLogin,
   isAutomatedBotReviewer,
   type LeftTab,
+  type TabBadge,
   matchingPresetsForRepo,
   resolveDefaultReviewerPresetAction,
   resolveEffectiveLeftTab,
+  resolveReviewerSetupActions,
+  type ReviewerSetupAction,
   reviewDecisionBadgeInfo,
   reviewerStatusPresentation,
   stripCiAiTriggerComments,
   verdictBadgeInfo
 } from './panel-helpers'
+import { groupPrsByStack, type PrStackPlacement, type StackedPrGroup } from './pr-stack'
 import './protocol'
 import {
   autoBacktickBareCodeIdentifiers,
@@ -111,6 +115,7 @@ const requestedAvatars = new Set<string>()
 const scrollMemory = new Map<string, number>()
 let isImeComposing = false
 let pendingBackgroundRender = false
+let isMouseDown = false
 
 const pickerState = {
   open: false,
@@ -516,7 +521,8 @@ function restoreMarkdownDetailsOpenState(): void {
 }
 
 function isUserTypingInField(): boolean {
-  if (isImeComposing || pickerState.open) return true
+  // メニューを開いている間に再描画すると、メニュー内のフォーカスが外れて閉じてしまう
+  if (isImeComposing || pickerState.open || getOpenSetupMenu()) return true
   const active = document.activeElement as HTMLElement | null
   if (!active) return false
   if (active.tagName === 'TEXTAREA') return true
@@ -525,6 +531,14 @@ function isUserTypingInField(): boolean {
     return input.type === 'text' || input.type === 'search' || input.type === 'password'
   }
   return false
+}
+
+/**
+ * 保留した再描画を反映する。
+ * マウスのボタンを押している間に再描画すると、押した要素が差し替わって click が発生しないので、離すまで保留を続ける。
+ */
+function flushPendingBackgroundRender(): void {
+  if (pendingBackgroundRender && !isMouseDown && !isUserTypingInField()) render()
 }
 
 function requestRenderFromBackground(): void {
@@ -1359,41 +1373,62 @@ async function handleAssignSelf(prKey: string): Promise<void> {
   }
 }
 
-/**
- * PR カードのプリセットボタンを押したときの処理。
- * isPartial は、プリセットの一部がアサイン済みで残りだけを追加する場合に true。押したボタンの文言と、処理中・完了の文言を揃えるために受け取る。
- */
-async function handleApplyPreset(
+function getReviewerSetupActions(snap: DashboardSnapshot, pr: PrSummaryCard): ReviewerSetupAction[] {
+  const presets = matchingPresetsForRepo(snap.presets, pr.repo)
+  return resolveReviewerSetupActions(
+    pr,
+    resolveDefaultReviewerPresetAction(pr, presets, pr.repo, snap.viewerLogin)
+  )
+}
+
+/** PR カードの、PR のオープンとデフォルトレビュアーのセットのボタンを押したときの処理。 */
+async function handleReviewerSetup(
   prKey: string,
-  presetId: string,
-  isPartial: boolean
+  kind: ReviewerSetupAction['kind']
 ): Promise<void> {
-  const actionKey = `apply-preset:${prKey}:${presetId}`
-  if (!beginExclusiveAction(actionKey, isPartial ? '追加中...' : 'セット中...')) return
+  const snap = state.snapshot
+  const pr = snap?.prs.find((p) => p.key === prKey)
+  const action = snap && pr && getReviewerSetupActions(snap, pr).find((a) => a.kind === kind)
+  if (!action) {
+    // 一覧を表示したあとに、ほかの画面で PR がオープンされた場合など
+    state.banner = {
+      tone: 'warning',
+      message: 'PR の状態が変わっていたため、一覧を更新しました。もう一度確認してください。'
+    }
+    render()
+    return
+  }
+
+  const actionKey = `reviewer-setup:${prKey}`
+  if (!beginExclusiveAction(actionKey, action.pendingLabel)) return
   render()
+  const { markReady } = action
   try {
     const res = await orca.plugin.request(
       'pr.applyReviewerPreset',
-      { prKey, presetId },
+      { prKey, markReady, ...(action.presetId ? { presetId: action.presetId } : {}) },
       { timeoutMs: 90_000 }
     )
     applySnapshot(res.snapshot)
     if (res.detail && state.selectedPrKey === prKey) {
       state.detail = res.detail
     }
+    const reviewerMessage =
+      res.appliedReviewers.length === 0
+        ? '対象メンバーはすべてアサイン済みです'
+        : action.isPartial
+          ? `@${res.appliedReviewers.join(', @')} をレビュアーに追加しました`
+          : `@${res.appliedReviewers.join(', @')} にレビュー依頼をセットしました`
     state.banner = {
       tone: 'success',
-      message:
-        res.appliedReviewers.length === 0
-          ? '対象メンバーはすべてアサイン済みです'
-          : isPartial
-            ? `@${res.appliedReviewers.join(', @')} をレビュアーに追加しました`
-            : `@${res.appliedReviewers.join(', @')} にレビュー依頼をセットしました`
+      message: [markReady ? `${prKey} をオープンしました` : '', action.presetId ? reviewerMessage : '']
+        .filter(Boolean)
+        .join('。')
     }
   } catch (err) {
     state.banner = {
       tone: 'danger',
-      message: `レビュアー設定失敗: ${err instanceof Error ? err.message : String(err)}`
+      message: `「${action.label}」に失敗しました: ${err instanceof Error ? err.message : String(err)}`
     }
   } finally {
     endExclusiveAction(actionKey)
@@ -2309,6 +2344,16 @@ function getVisibleLeftPrList(snap: DashboardSnapshot): PrSummaryCard[] {
   return []
 }
 
+function getVisibleStackGroups(snap: DashboardSnapshot): StackedPrGroup[] {
+  // openPrBranches は前回の同期の内容のまま残ることがあるので、snap.prs を優先する
+  return groupPrsByStack(getVisibleLeftPrList(snap), [...snap.prs, ...snap.openPrBranches])
+}
+
+/** グループに含まれる PR を、上から表示する順に返す。state.kbdPrIndex はこの配列の添字を指す。 */
+function toDisplayOrder(groups: StackedPrGroup[]): PrSummaryCard[] {
+  return groups.flatMap(({ lead, followers }) => [lead, ...followers].map(({ pr }) => pr))
+}
+
 /**
  * リリース申請のスレッドを開くリンクのピルを返す。リリース申請がない PR では空文字を返す。
  * カードのタイトルボタンの外に置くので、押しても PR は開かない。
@@ -2319,23 +2364,39 @@ function renderReleaseRequestPillHtml(pr: PrSummaryCard): string {
   return `<a href="#" role="link" tabindex="0" class="pill accent ext-link" data-external-url="${esc(url)}" title="リリース申請スレッドを開く">リリース申請 ↗</a>`
 }
 
-function renderPrCardHtml(
-  pr: PrSummaryCard,
-  presets: RepoReviewerPreset[],
-  isKbdFocused: boolean
-): string {
-  const isSelected = state.selectedPrKey === pr.key
+function isAiRunningForCard(pr: PrSummaryCard): boolean {
+  return pr.aiStatus === 'running' || pr.aiStatus === 'queued'
+}
+
+// GitHub の PR 一覧と同じ、Open と Draft のアイコン（Octicons の git-pull-request と git-pull-request-draft）
+const PR_OPEN_ICON_PATH =
+  'M1.5 3.25a2.25 2.25 0 1 1 3 2.122v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.25 2.25 0 0 1 1.5 3.25Zm5.677-.177L9.573.677A.25.25 0 0 1 10 .854V2.5h1A2.5 2.5 0 0 1 13.5 5v5.628a2.251 2.251 0 1 1-1.5 0V5a1 1 0 0 0-1-1h-1v1.646a.25.25 0 0 1-.427.177L7.177 3.427a.25.25 0 0 1 0-.354ZM3.75 2.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm0 9.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm8.25.75a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Z'
+const PR_DRAFT_ICON_PATH =
+  'M3.25 1A2.25 2.25 0 0 1 4 5.372v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.251 2.251 0 0 1 3.25 1Zm9.5 14a2.25 2.25 0 1 1 0-4.5 2.25 2.25 0 0 1 0 4.5ZM2.5 3.25a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0ZM3.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm9.5 0a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5ZM14 7.5a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 0 1 2.5 0Zm0-4.25a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 0 1 2.5 0Z'
+
+function renderPrStateIconHtml(pr: PrSummaryCard): string {
+  const label = pr.isDraft ? 'Draft' : 'Open'
+  return `<span class="pr-state-icon ${pr.isDraft ? 'draft' : 'open'}" role="img" aria-label="${label}" title="${label}"><svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="${pr.isDraft ? PR_DRAFT_ICON_PATH : PR_OPEN_ICON_PATH}"/></svg></span>`
+}
+
+function reviewerSetupAttrs(pr: PrSummaryCard, action: ReviewerSetupAction): string {
+  return `data-action="reviewer-setup" data-pr="${esc(pr.key)}" data-setup-kind="${action.kind}" title="${esc(action.tooltip)}"`
+}
+
+/** 主ボタンを返す。個別の操作があるときは、右に「…」を付ける。「…」のメニューは openSetupMenu が追加する。 */
+function renderReviewerSetupHtml(pr: PrSummaryCard, actions: ReviewerSetupAction[]): string {
+  const [main, ...others] = actions
+  if (!main) return ''
+  const key = `reviewer-setup:${pr.key}`
+  const mainHtml = `<button type="button" class="btn xs" ${reviewerSetupAttrs(pr, main)}${actionBusyAttrs(key)}>${actionLabelHtml(key, main.label)}</button>`
+  if (others.length === 0) return mainHtml
+  return `<div class="btn-group">${mainHtml}<button type="button" class="btn xs" data-action="toggle-setup-menu" data-pr="${esc(pr.key)}" aria-haspopup="menu" aria-expanded="false" aria-label="個別の操作を選ぶ" title="個別の操作を選ぶ"${isActionPending(key) ? ' disabled' : ''}>…</button></div>`
+}
+
+/** カードの 1 行目で、PR 番号の右に並べるピルを返す。 */
+function renderPrCardTopPillsHtml(pr: PrSummaryCard): string {
   const verdictBadge = pr.aiVerdict ? verdictBadgeInfo(pr.aiVerdict) : null
-  const decisionBadge = reviewDecisionBadgeInfo(pr.reviewDecision)
-  const ciBadge = ciBadgeInfo(pr.ciState)
-  const viewer = state.snapshot?.viewerLogin ?? null
-  const isSelfAssigned =
-    Boolean(viewer) && pr.assignees.some((a) => a.toLowerCase() === viewer!.toLowerCase())
-  const aiRunning = pr.aiStatus === 'running' || pr.aiStatus === 'queued'
-  const stackedCount = getStackForPr(pr.key).length
-  const runAiKey = `run-ai:${pr.key}`
-  const assignKey = `assign-self:${pr.key}`
-  const aiBusy = aiRunning || isActionPending(runAiKey)
+  const pendingCommentCount = getStackForPr(pr.key).length
 
   const unreadBadges: string[] = []
   if (pr.unread.neverViewed) unreadBadges.push(`<span class="pill unread-label">未読</span>`)
@@ -2345,36 +2406,71 @@ function renderPrCardHtml(
   if (!pr.unread.neverViewed && pr.unread.hasNewReviewRequest) {
     unreadBadges.push(`<span class="pill warning">新規依頼</span>`)
   }
-  if (stackedCount > 0) {
-    unreadBadges.push(`<span class="pill warning">送信待ち ${stackedCount}</span>`)
+  if (pendingCommentCount > 0) {
+    unreadBadges.push(`<span class="pill warning">送信待ち ${pendingCommentCount}</span>`)
   }
 
-  // プリセットのメンバーに未アサインの人が残っているときだけボタンを出す。全員が済んでいる PR には出さない
-  const presetAction = resolveDefaultReviewerPresetAction(pr, presets, pr.repo, viewer)
-  let presetButtonHtml = ''
-  if (presetAction.kind !== 'hidden') {
-    const applyKey = `apply-preset:${pr.key}:${presetAction.preset.id}`
-    presetButtonHtml = `<button type="button" class="btn xs" data-action="apply-preset" data-pr="${esc(pr.key)}" data-preset="${esc(presetAction.preset.id)}" data-partial="${presetAction.kind === 'partial_assigned' ? '1' : '0'}" title="${esc(presetAction.tooltip)}"${actionBusyAttrs(applyKey)}>${actionLabelHtml(applyKey, presetAction.buttonLabel)}</button>`
-  }
-  const assignSelfButtonHtml =
-    pr.roles.isAuthor && !isSelfAssigned
-      ? `<button type="button" class="btn xs" data-action="assign-self" data-pr="${esc(pr.key)}"${actionBusyAttrs(assignKey)}>${actionLabelHtml(assignKey, '自分アサイン')}</button>`
-      : ''
+  return `
+    ${unreadBadges.join('')}
+    ${pr.isDraft ? `<span class="pill draft-label">Draft</span>` : ''}
+    ${verdictBadge ? `<span class="pill ${verdictBadge.tone}">${esc(verdictBadge.label)}</span>` : ''}
+    ${isAiRunningForCard(pr) ? `<span class="pill accent">AI解析中...</span>` : ''}
+  `
+}
+
+function prCardStateClass(pr: PrSummaryCard, isKbdFocused: boolean): string {
+  return [
+    pr.isDraft ? 'draft' : '',
+    pr.unread.isUnread ? 'unread' : '',
+    state.selectedPrKey === pr.key ? 'selected' : '',
+    isKbdFocused ? 'kbd-focus' : ''
+  ]
+    .filter(Boolean)
+    .join(' ')
+}
+
+function stackTooltip({ position, lineage }: PrStackPlacement): string {
+  if (position === 1) return 'スタックド PR の 1 番目'
+  return `スタックド PR の ${position} 番目（下から順に ${lineage.map((n) => `#${n}`).join('、')}）`
+}
+
+/** 自分の PR に自分がアサインされていないときだけ、「自分アサイン」のボタンを返す。 */
+function renderAssignSelfButtonHtml(pr: PrSummaryCard): string {
+  const viewer = (state.snapshot?.viewerLogin ?? '').toLowerCase()
+  const isSelfAssigned =
+    Boolean(viewer) && pr.assignees.some((login) => login.toLowerCase() === viewer)
+  if (!pr.roles.isAuthor || isSelfAssigned) return ''
+  const assignKey = `assign-self:${pr.key}`
+  return `<button type="button" class="btn xs" data-action="assign-self" data-pr="${esc(pr.key)}"${actionBusyAttrs(assignKey)}>${actionLabelHtml(assignKey, '自分アサイン')}</button>`
+}
+
+function renderPrCardHtml(
+  { pr, placement }: StackedPrGroup['lead'],
+  setupActions: ReviewerSetupAction[],
+  isKbdFocused: boolean
+): string {
+  const decisionBadge = reviewDecisionBadgeInfo(pr.reviewDecision)
+  const ciBadge = ciBadgeInfo(pr.ciState)
+  const viewer = state.snapshot?.viewerLogin ?? null
+  const runAiKey = `run-ai:${pr.key}`
+  const aiBusy = isAiRunningForCard(pr) || isActionPending(runAiKey)
+
+  const setupHtml = renderReviewerSetupHtml(pr, setupActions)
+  const assignSelfButtonHtml = renderAssignSelfButtonHtml(pr)
   // 右側に出すボタンがないときは、空の行をカードに残さない
   const cardRightActionsHtml =
-    assignSelfButtonHtml || presetButtonHtml
-      ? `<div class="badges-row">${assignSelfButtonHtml}${presetButtonHtml}</div>`
+    assignSelfButtonHtml || setupHtml
+      ? `<div class="badges-row card-actions">${assignSelfButtonHtml}${setupHtml}</div>`
       : ''
 
   return `
-    <article class="pr-card ${pr.unread.isUnread ? 'unread' : ''} ${isSelected ? 'selected' : ''} ${isKbdFocused ? 'kbd-focus' : ''}" data-card-pr="${esc(pr.key)}">
-      <div class="pr-card-top">
+    <article class="pr-card ${prCardStateClass(pr, isKbdFocused)}" data-card-pr="${esc(pr.key)}">
+      <div class="pr-card-top pr-card-head">
         <div class="badges-row">
+          ${renderPrStateIconHtml(pr)}
           <span class="pr-repo-num">${esc(pr.repo)} #${pr.number}</span>
-          ${unreadBadges.join('')}
-          ${pr.isDraft ? `<span class="pill neutral">Draft</span>` : ''}
-          ${verdictBadge ? `<span class="pill ${verdictBadge.tone}">${esc(verdictBadge.label)}</span>` : ''}
-          ${aiRunning ? `<span class="pill accent">AI解析中...</span>` : ''}
+          ${placement ? `<span class="pill neutral" title="${esc(stackTooltip(placement))}">スタックドPR ${placement.position}/${placement.size}</span>` : ''}
+          ${renderPrCardTopPillsHtml(pr)}
         </div>
         <span class="pr-repo-num">${esc(formatRelativeTime(pr.updatedAt))}</span>
       </div>
@@ -2402,31 +2498,81 @@ function renderPrCardHtml(
   `
 }
 
+/**
+ * スタックの 2 番目以降の PR を、番号とスリムなカードで返す。
+ *
+ * レビューするのは基本的に 1 番目だけなので、レビュアーの行と、AI チェック・レビュアーのセット・PR のオープンのボタンは表示しない。
+ * AI チェックとレビュアーの設定は PR の詳細からも行える。PR のオープンのボタンは、前の PR がマージされて 1 番目になると表示される。
+ * 「自分アサイン」は詳細になく、順番に関係なく使うので、ここに残す。
+ * 作成者は lead と違うときだけ、CI は失敗したときだけ表示する。
+ */
+function renderStackFollowerHtml(
+  { pr, placement }: StackedPrGroup['followers'][number],
+  lead: PrSummaryCard,
+  isKbdFocused: boolean
+): string {
+  const ciBadge = ciBadgeInfo(pr.ciState)
+  const decisionBadge = reviewDecisionBadgeInfo(pr.reviewDecision)
+  const assignSelfButtonHtml = renderAssignSelfButtonHtml(pr)
+  return `
+    <div class="pr-stack-row">
+      <span class="pr-stack-node" role="img" aria-label="スタックド PR の ${placement.position} 番目" title="${esc(stackTooltip(placement))}">${placement.position}</span>
+      <article class="pr-card slim ${prCardStateClass(pr, isKbdFocused)}" data-card-pr="${esc(pr.key)}">
+        <div class="pr-card-top">
+          <div class="badges-row">
+            ${renderPrStateIconHtml(pr)}
+            <span class="pr-repo-num">#${pr.number}</span>
+            ${pr.authorLogin !== lead.authorLogin ? `<span class="author-inline">${renderAvatarImg(pr.authorLogin)}<span>${esc(pr.authorLogin)}</span></span>` : ''}
+            ${renderPrCardTopPillsHtml(pr)}
+            ${pr.unresolvedThreadCount > 0 ? `<span class="pill warning">未解決 ${pr.unresolvedThreadCount}</span>` : ''}
+            ${decisionBadge && pr.reviewDecision !== 'REVIEW_REQUIRED' ? `<span class="pill ${decisionBadge.tone}">${esc(decisionBadge.label)}</span>` : ''}
+            ${ciBadge?.tone === 'danger' ? `<span class="pill danger">${esc(ciBadge.label)}</span>` : ''}
+            ${renderReleaseRequestPillHtml(pr)}
+          </div>
+          <span class="pr-repo-num">${esc(formatRelativeTime(pr.updatedAt))}</span>
+        </div>
+        <button type="button" class="pr-title-btn" data-action="open-pr" data-pr="${esc(pr.key)}" title="${esc(pr.title)}">${esc(pr.title)}</button>
+        ${assignSelfButtonHtml ? `<div class="badges-row">${assignSelfButtonHtml}</div>` : ''}
+      </article>
+    </div>
+  `
+}
+
+function renderPrListHtml(snap: DashboardSnapshot, groups: StackedPrGroup[]): string {
+  const kbdPrKey = toDisplayOrder(groups)[state.kbdPrIndex]?.key
+  return groups
+    .map(({ lead, followers }) => {
+      const leadHtml = renderPrCardHtml(
+        lead,
+        getReviewerSetupActions(snap, lead.pr),
+        lead.pr.key === kbdPrKey
+      )
+      if (followers.length === 0) return leadHtml
+      const followersHtml = followers
+        .map((item) => renderStackFollowerHtml(item, lead.pr, item.pr.key === kbdPrKey))
+        .join('')
+      return `<div class="pr-stack" role="group" aria-label="#${lead.pr.number} からのスタックド PR">${leadHtml}${followersHtml}</div>`
+    })
+    .join('')
+}
+
 function buildLeftListContentHtml(snap: DashboardSnapshot): string {
-  const hiddenCounts = countHiddenInboxPrs(snap.prs)
   const activeTab = getEffectiveLeftTab(snap)
 
   if (activeTab === 'inbox') {
-    const inboxList = getVisibleLeftPrList(snap)
-    return inboxList.length === 0
+    const groups = getVisibleStackGroups(snap)
+    const toggleCounts = countInboxTogglePrs(snap.prs, state.prefs)
+    return groups.length === 0
       ? `<div class="empty-box">
           <div>表示対象のレビュー依頼 PR はありません</div>
-          <div class="pr-repo-num">承認済み (${hiddenCounts.approvedByMeCount}件) や下書き (${hiddenCounts.draftCount}件) は上のトグルから表示できます。</div>
+          <div class="pr-repo-num">承認済み (${toggleCounts.approvedByMeCount}件) や下書き (${toggleCounts.draftCount}件) は上のトグルから表示できます。</div>
         </div>`
-      : inboxList
-          .map((pr, idx) =>
-            renderPrCardHtml(
-              pr,
-              matchingPresetsForRepo(snap.presets, pr.repo),
-              idx === state.kbdPrIndex
-            )
-          )
-          .join('')
+      : renderPrListHtml(snap, groups)
   }
 
   if (activeTab === 'mine') {
-    const myPrs = getVisibleLeftPrList(snap)
-    if (myPrs.length === 0) {
+    const groups = getVisibleStackGroups(snap)
+    if (groups.length === 0) {
       // リリース申請中の PR は「リリース申請中」タブに分けたので、ここが空でも自分の PR が残っていることがある
       const releaseCount = filterReleaseRequestedPrs(snap.prs, '').length
       return `<div class="empty-box">
@@ -2434,27 +2580,15 @@ function buildLeftListContentHtml(snap: DashboardSnapshot): string {
           ${releaseCount > 0 ? `<div class="pr-repo-num">リリース申請中の ${releaseCount}件は「リリース申請中」タブにあります。</div>` : ''}
         </div>`
     }
-    return myPrs
-      .map((pr, idx) =>
-        renderPrCardHtml(pr, matchingPresetsForRepo(snap.presets, pr.repo), idx === state.kbdPrIndex)
-      )
-      .join('')
+    return renderPrListHtml(snap, groups)
   }
 
   if (activeTab === 'release') {
-    const releasePrs = getVisibleLeftPrList(snap)
+    const groups = getVisibleStackGroups(snap)
     // このタブは申請中の PR が 1 件以上あるときだけ出るので、空になるのは検索で絞り込んだときだけ
-    return releasePrs.length === 0
+    return groups.length === 0
       ? `<div class="empty-box"><div>検索条件に合うリリース申請中の PR はありません</div></div>`
-      : releasePrs
-          .map((pr, idx) =>
-            renderPrCardHtml(
-              pr,
-              matchingPresetsForRepo(snap.presets, pr.repo),
-              idx === state.kbdPrIndex
-            )
-          )
-          .join('')
+      : renderPrListHtml(snap, groups)
   }
 
   return renderPresetsAndNotificationsHtml(snap)
@@ -2558,36 +2692,23 @@ function renderPresetsAndNotificationsHtml(snap: DashboardSnapshot): string {
 // ラベルは button の aria-label と title に持たせるので、アイコン自体は読み上げの対象から外す。
 const SETTINGS_GEAR_ICON_SVG = `<svg class="nav-tab-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>`
 
-function renderLeftColumnHtml(snap: DashboardSnapshot): string {
-  const badgeStats = computeTabBadgeStats(snap.prs)
-  const hiddenCounts = countHiddenInboxPrs(snap.prs)
-
-  const inboxBadgeHtml = renderCountCircle(
-    badgeStats.inboxUnapprovedCount,
-    badgeStats.inboxHasUnread && badgeStats.inboxUnapprovedCount > 0
-  )
-  const myBadgeHtml =
-    badgeStats.myUnreadOrNewCount > 0
-      ? renderCountCircle(badgeStats.myUnreadOrNewCount, true)
-      : badgeStats.myTotalCount > 0
-        ? renderCountCircle(badgeStats.myTotalCount, false)
-        : ''
+/** タブと、「レビュー依頼」タブのトグルを返す。どちらも件数を含むので、一覧と一緒に更新する。 */
+function renderLeftListHeadHtml(snap: DashboardSnapshot): string {
+  const badges = computeTabBadges(snap.prs, state.prefs)
+  const toggleCounts = countInboxTogglePrs(snap.prs, state.prefs)
+  const renderBadge = (badge: TabBadge): string => renderCountCircle(badge.count, badge.hasUnread)
   const notifBadgeHtml = snap.unreadTotal > 0 ? renderCountCircle(snap.unreadTotal, true) : ''
 
   const activeTab = getEffectiveLeftTab(snap)
   // 「リリース申請中」タブは、申請中の PR が 1 件以上あるときだけ DOM に出す。
   // 検索の絞り込みでは判定しないので、検索中にタブが消えることはない。
   const showReleaseTab = hasReleaseRequestedPrs(snap.prs)
-  const releaseBadgeHtml =
-    badgeStats.releaseUnreadOrNewCount > 0
-      ? renderCountCircle(badgeStats.releaseUnreadOrNewCount, true)
-      : renderCountCircle(badgeStats.releaseTotalCount, false)
   // 幅が狭いときは CSS のコンテナクエリで短いラベル（申請中）に切り替える。
   // 読み上げとツールチップには、常に正式な名前を出す。
   const releaseTabHtml = showReleaseTab
     ? `
         <button type="button" class="nav-tab ${activeTab === 'release' ? 'active' : ''}" data-action="switch-tab" data-tab="release" aria-label="リリース申請中" title="リリース申請中">
-          <span class="nav-tab-label"><span class="label-long">リリース申請中</span><span class="label-short">申請中</span></span>${releaseBadgeHtml}
+          <span class="nav-tab-label"><span class="label-long">リリース申請中</span><span class="label-short">申請中</span></span>${renderBadge(badges.release)}
         </button>`
     : ''
 
@@ -2596,15 +2717,35 @@ function renderLeftColumnHtml(snap: DashboardSnapshot): string {
       ? `
       <div class="filter-bar">
         <button type="button" class="filter-toggle ${state.prefs.includeApprovedByMe ? 'active' : ''}" data-action="toggle-approved">
-          ${state.prefs.includeApprovedByMe ? '✓ 承認済' : '承認済'} (${hiddenCounts.approvedByMeCount})
+          ${state.prefs.includeApprovedByMe ? '✓ 承認済' : '承認済'} (${toggleCounts.approvedByMeCount})
         </button>
         <button type="button" class="filter-toggle ${state.prefs.includeDrafts ? 'active' : ''}" data-action="toggle-drafts">
-          ${state.prefs.includeDrafts ? '✓ 下書き' : '下書き'} (${hiddenCounts.draftCount})
+          ${state.prefs.includeDrafts ? '✓ 下書き' : '下書き'} (${toggleCounts.draftCount})
         </button>
       </div>
     `
       : ''
 
+  return `
+      <nav class="nav-tabs" aria-label="PR メニュー">
+        <button type="button" class="nav-tab ${activeTab === 'inbox' ? 'active' : ''}" data-action="switch-tab" data-tab="inbox">
+          <span class="nav-tab-label">レビュー依頼</span>${renderBadge(badges.inbox)}
+        </button>
+        <button type="button" class="nav-tab ${activeTab === 'mine' ? 'active' : ''}" data-action="switch-tab" data-tab="mine">
+          <span class="nav-tab-label">自分の PR</span>${renderBadge(badges.mine)}
+        </button>${releaseTabHtml}
+        <button type="button" class="nav-tab icon-tab ${activeTab === 'presets' ? 'active' : ''}" data-action="switch-tab" data-tab="presets" aria-label="設定・通知" title="設定・通知">
+          ${SETTINGS_GEAR_ICON_SVG}${notifBadgeHtml}
+        </button>
+      </nav>
+
+      ${filterBar}
+
+  `
+}
+
+function renderLeftColumnHtml(snap: DashboardSnapshot): string {
+  const inboxBadge = computeTabBadges(snap.prs, state.prefs).inbox
   const pollMin = Math.round((snap.settings.pollIntervalSeconds || 180) / 60)
   const rateText =
     typeof snap.rateLimitRemaining === 'number' ? ` · API残 ${snap.rateLimitRemaining}` : ''
@@ -2613,7 +2754,7 @@ function renderLeftColumnHtml(snap: DashboardSnapshot): string {
     <aside class="col-left" id="left-pane">
       <div class="rail-bar">
         <button type="button" class="btn xs" data-action="toggle-left-rail" title="PR 一覧を展開">»</button>
-        ${inboxBadgeHtml}
+        ${renderCountCircle(inboxBadge.count, inboxBadge.hasUnread)}
       </div>
 
       <div class="left-controls">
@@ -2631,19 +2772,9 @@ function renderLeftColumnHtml(snap: DashboardSnapshot): string {
         }
       </div>
 
-      <nav class="nav-tabs" aria-label="PR メニュー">
-        <button type="button" class="nav-tab ${activeTab === 'inbox' ? 'active' : ''}" data-action="switch-tab" data-tab="inbox">
-          <span class="nav-tab-label">レビュー依頼</span>${inboxBadgeHtml}
-        </button>
-        <button type="button" class="nav-tab ${activeTab === 'mine' ? 'active' : ''}" data-action="switch-tab" data-tab="mine">
-          <span class="nav-tab-label">自分の PR</span>${myBadgeHtml}
-        </button>${releaseTabHtml}
-        <button type="button" class="nav-tab icon-tab ${activeTab === 'presets' ? 'active' : ''}" data-action="switch-tab" data-tab="presets" aria-label="設定・通知" title="設定・通知">
-          ${SETTINGS_GEAR_ICON_SVG}${notifBadgeHtml}
-        </button>
-      </nav>
-
-      ${filterBar}
+      <div class="left-list-head" id="left-list-head">
+        ${renderLeftListHeadHtml(snap)}
+      </div>
 
       <div class="left-scroll" id="left-scroll">
         ${buildLeftListContentHtml(snap)}
@@ -4503,6 +4634,58 @@ function restoreFocusedInput(snap: FocusedInputSnapshot | null): void {
   }
 }
 
+/**
+ * 「…」のメニューを開き、先頭の項目にフォーカスを移す。
+ * 一覧を再描画すると、押した「…」が差し替わってフォーカスが外れるので、メニューの要素だけを追加する。
+ */
+function openSetupMenu(toggleEl: HTMLElement): void {
+  closeSetupMenu()
+  const snap = state.snapshot
+  const pr = snap?.prs.find((p) => p.key === toggleEl.dataset.pr)
+  const others = snap && pr ? getReviewerSetupActions(snap, pr).slice(1) : []
+  if (!pr || others.length === 0) {
+    // 一覧を表示したあとに PR の状態が変わり、個別の操作がなくなった場合
+    render()
+    return
+  }
+  toggleEl.insertAdjacentHTML(
+    'afterend',
+    `<div class="btn-menu" role="menu" aria-label="個別の操作">${others
+      .map(
+        (action) =>
+          `<button type="button" class="btn-menu-item" role="menuitem" ${reviewerSetupAttrs(pr, action)}>${esc(action.label)}</button>`
+      )
+      .join('')}</div>`
+  )
+  toggleEl.setAttribute('aria-expanded', 'true')
+  const menuEl = getOpenSetupMenu()
+  if (!menuEl) return
+  // 一覧をスクロールしてメニューを表示すると、項目がカーソルの下に来て、続けて押したときに実行される。
+  // 下側に収まらないときは「…」の上側に表示し、上側にも収まらないときもスクロールしない
+  const listBottom = document.getElementById('left-scroll')?.getBoundingClientRect().bottom ?? 0
+  menuEl.classList.toggle('above', menuEl.getBoundingClientRect().bottom > listBottom)
+  menuEl.querySelector<HTMLElement>('[role="menuitem"]')?.focus({ preventScroll: true })
+}
+
+function getOpenSetupMenu(): HTMLElement | null {
+  return document.querySelector<HTMLElement>('.btn-menu')
+}
+
+/**
+ * 「…」のメニューを閉じる。
+ * メニューの外のボタンを押したときは、mousedown でフォーカスが移った時点で呼ばれる。
+ * ここで一覧を再描画すると、押したボタンが差し替わって click が発生しないので、メニューの要素だけを削除する。
+ */
+function closeSetupMenu(): void {
+  const menuEl = getOpenSetupMenu()
+  if (!menuEl) return
+  const toggleEl = menuEl.previousElementSibling as HTMLElement | null
+  toggleEl?.setAttribute('aria-expanded', 'false')
+  // フォーカスのある要素を削除すると focusout が発生し、この関数が再度呼ばれるので、先にフォーカスを「…」へ移す
+  if (menuEl.contains(document.activeElement)) toggleEl?.focus()
+  menuEl.remove()
+}
+
 function renderListSlotOnly(): void {
   if (!state.snapshot) return
   const scrollEl = document.getElementById('left-scroll')
@@ -4510,6 +4693,10 @@ function renderListSlotOnly(): void {
     render()
     return
   }
+  // 検索欄の入力中は、同期の結果を state.snapshot にだけ反映し、画面全体の再描画を保留している。
+  // 一覧だけを再描画すると同期前の件数がタブに残るので、件数も同じ snapshot で更新する
+  const headEl = document.getElementById('left-list-head')
+  if (headEl) headEl.innerHTML = renderLeftListHeadHtml(state.snapshot)
   scrollEl.innerHTML = buildLeftListContentHtml(state.snapshot)
   fitReviewerRowsInDom()
   hydrateMissingAvatarsInDom()
@@ -4650,18 +4837,26 @@ function wireDomEvents(): void {
       pickerState.query = el.value
       renderPickerListOnly()
     }
-    if (pendingBackgroundRender && !isUserTypingInField()) {
-      render()
-    }
+    flushPendingBackgroundRender()
   })
 
-  document.addEventListener('focusout', () => {
+  document.addEventListener('mousedown', (ev) => {
+    if (ev.button === 0) isMouseDown = true
+  })
+  // 選択したテキストをドラッグしたときや、Ctrl+クリックでコンテキストメニューを開いたときは、mouseup が発生しないことがある
+  for (const type of ['mouseup', 'dragend', 'contextmenu']) {
+    document.addEventListener(type, () => {
+      isMouseDown = false
+      // click は mouseup の直後に発生するので、click の処理が終わってから再描画する
+      window.setTimeout(flushPendingBackgroundRender, 0)
+    })
+  }
+
+  document.addEventListener('focusout', (ev) => {
     isImeComposing = false
-    window.setTimeout(() => {
-      if (pendingBackgroundRender && !isUserTypingInField()) {
-        render()
-      }
-    }, 0)
+    const menuGroupEl = getOpenSetupMenu()?.parentElement
+    if (menuGroupEl && !menuGroupEl.contains(ev.relatedTarget as Node | null)) closeSetupMenu()
+    window.setTimeout(flushPendingBackgroundRender, 0)
   })
 
   // レビュアー検索ポップオーバーのイベント（キーボード完結＋マウス操作）
@@ -4828,6 +5023,29 @@ function wireDomEvents(): void {
             activeEl.tagName === 'SELECT')
       )
 
+    const setupMenuEl = getOpenSetupMenu()
+    if (setupMenuEl && ev.key === 'Escape') {
+      ev.preventDefault()
+      closeSetupMenu()
+      flushPendingBackgroundRender()
+      return
+    }
+    if (setupMenuEl?.contains(activeEl)) {
+      // 「…」で Enter を長押しすると、開いたメニューの先頭の項目がキーリピートで実行される
+      if (ev.key === 'Enter' && ev.repeat) {
+        ev.preventDefault()
+        return
+      }
+      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+        ev.preventDefault()
+        const items = Array.from(setupMenuEl.querySelectorAll<HTMLElement>('[role="menuitem"]'))
+        const delta = ev.key === 'ArrowDown' ? 1 : -1
+        const current = items.findIndex((item) => item === activeEl)
+        items[(current + delta + items.length) % items.length]?.focus()
+        return
+      }
+    }
+
     if (ev.key === 'Escape') {
       if (state.treeOpen) {
         ev.preventDefault()
@@ -4857,7 +5075,7 @@ function wireDomEvents(): void {
         (inSearch || !activeEl || activeEl === document.body) &&
         (ev.key === 'ArrowDown' || ev.key === 'ArrowUp')
       ) {
-        const list = getVisibleLeftPrList(state.snapshot)
+        const list = toDisplayOrder(getVisibleStackGroups(state.snapshot))
         if (list.length > 0) {
           ev.preventDefault()
           const cur =
@@ -4879,7 +5097,7 @@ function wireDomEvents(): void {
       }
 
       if (inSearch && ev.key === 'Enter') {
-        const list = getVisibleLeftPrList(state.snapshot)
+        const list = toDisplayOrder(getVisibleStackGroups(state.snapshot))
         const pick = list[Math.max(0, state.kbdPrIndex)]
         if (pick) {
           ev.preventDefault()
@@ -5027,11 +5245,20 @@ function wireDomEvents(): void {
         if (prKey) void handleAssignSelf(prKey)
         break
       }
-      case 'apply-preset': {
+      case 'reviewer-setup': {
         const prKey = btn.dataset.pr
-        const presetId = btn.dataset.preset
-        if (prKey && presetId) {
-          void handleApplyPreset(prKey, presetId, btn.dataset.partial === '1')
+        closeSetupMenu()
+        if (prKey) {
+          void handleReviewerSetup(prKey, btn.dataset.setupKind as ReviewerSetupAction['kind'])
+        }
+        break
+      }
+      case 'toggle-setup-menu': {
+        if (btn.getAttribute('aria-expanded') === 'true') {
+          closeSetupMenu()
+          flushPendingBackgroundRender()
+        } else {
+          openSetupMenu(btn)
         }
         break
       }

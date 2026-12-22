@@ -2,12 +2,14 @@ import {
   extractNotionUrls,
   parseGitHubRepoFromRemote,
   parseReviewerList,
-  type CommandRunner
+  type CommandRunner,
+  type SpawnResult
 } from './exec'
 import { chunkTextByLines, safeShortText, truncateForOrca } from './japanese-format'
 import { extractReleaseRequestFromComments } from './panel-helpers'
 import type {
   CiRollupState,
+  PrBranchInfo,
   PrChangedFile,
   PrDetailData,
   PrIssueComment,
@@ -332,6 +334,13 @@ export function splitPrKey(prKey: string): {
 
 type RawPrNode = Record<string, any>
 
+/** GitHub への書き込みに失敗した理由を返す。gh がタイムアウトした場合は、stderr が空で、書き込みが反映されていることもある。 */
+function describeGhWriteFailure(res: SpawnResult): string {
+  return res.timedOut
+    ? 'gh がタイムアウトしたため、GitHub に反映されたか確認できなかった'
+    : safeShortText(res.stderr || res.stdout)
+}
+
 export class GitHubClient {
   private readonly runner: CommandRunner
   private readonly ghBin: string
@@ -520,6 +529,57 @@ export class GitHubClient {
 
     prs.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
     return { viewerLogin, prs, avatarUrls, rateLimitRemaining }
+  }
+
+  /**
+   * リポジトリの Open PR のブランチ名を取得する。
+   *
+   * fetchPullRequests は、自分が作成者・アサイン先・レビュー依頼先であるか、自分がレビュー済みの PR だけを返す。
+   * スタックの一部にしか関係していないと親の PR が欠け、2 番目の PR を 1 番目と判定してしまうので、別に取得する。
+   *
+   * Open PR が 100 件を超えるリポジトリでは、更新の新しい 100 件だけを返す。
+   */
+  async fetchOpenPrBranches(repos: string[]): Promise<PrBranchInfo[]> {
+    const branches: PrBranchInfo[] = []
+    for (let i = 0; i < repos.length; i += 20) {
+      const chunk = repos.slice(i, i + 20)
+      const variables: Record<string, string> = {}
+      chunk.forEach((repo, idx) => {
+        const [owner, name] = repo.split('/')
+        variables[`owner${idx}`] = owner
+        variables[`name${idx}`] = name
+      })
+      const query = `
+query OpenPrBranches(${chunk.map((_, idx) => `$owner${idx}: String!, $name${idx}: String!`).join(', ')}) {
+  ${chunk
+    .map(
+      (_, idx) => `repo${idx}: repository(owner: $owner${idx}, name: $name${idx}) {
+    pullRequests(states: OPEN, first: 100, orderBy: { field: UPDATED_AT, direction: DESC }) {
+      nodes { number headRefName baseRefName repository { nameWithOwner } }
+    }
+  }`
+    )
+    .join('\n  ')}
+}
+`
+      const data = await this.graphql<
+        Record<string, { pullRequests?: { nodes?: RawPrNode[] } } | null>
+      >(query, variables)
+      for (const idx of chunk.keys()) {
+        for (const node of data[`repo${idx}`]?.pullRequests?.nodes ?? []) {
+          const repo = node?.repository?.nameWithOwner
+          if (!repo || typeof node.number !== 'number') continue
+          branches.push({
+            key: makePrKey(repo, node.number),
+            repo,
+            number: node.number,
+            headRefName: String(node.headRefName || ''),
+            baseRefName: String(node.baseRefName || '')
+          })
+        }
+      }
+    }
+    return branches
   }
 
   async fetchPullRequestDetail(prKey: string): Promise<{
@@ -717,6 +777,19 @@ export class GitHubClient {
     }
   }
 
+  /** Draft を解除する。すでに Open の PR に実行しても、gh は成功を返す。 */
+  async markReadyForReview(prKey: string): Promise<void> {
+    const { repo, number } = splitPrKey(prKey)
+    const res = await this.runner({
+      command: this.ghBin,
+      args: ['pr', 'ready', String(number), '-R', repo],
+      timeoutMs: 25_000
+    })
+    if (res.exitCode !== 0) {
+      throw new Error(`PR のオープン失敗 (${prKey}): ${describeGhWriteFailure(res)}`)
+    }
+  }
+
   async requestReviewers(
     prKey: string,
     reviewers: string[],
@@ -735,7 +808,7 @@ export class GitHubClient {
       timeoutMs: 30_000
     })
     if (res.exitCode !== 0) {
-      throw new Error(`レビュアー設定失敗 (${prKey}): ${safeShortText(res.stderr || res.stdout)}`)
+      throw new Error(`レビュアー設定失敗 (${prKey}): ${describeGhWriteFailure(res)}`)
     }
     return targets
   }

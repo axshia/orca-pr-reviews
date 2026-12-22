@@ -30,8 +30,8 @@ import {
   buildCardReviewerRowModel,
   buildFallbackAvatarDataUri,
   buildPrActivityTimeline,
-  computeTabBadgeStats,
-  countHiddenInboxPrs,
+  computeTabBadges,
+  countInboxTogglePrs,
   extractReleaseRequestFromComments,
   filterInboxPrs,
   filterMyPrs,
@@ -41,6 +41,7 @@ import {
   isCiAiTriggerComment,
   isReleaseRequestedPr,
   resolveDefaultReviewerPresetAction,
+  resolveReviewerSetupActions,
   resolveEffectiveLeftTab,
   selectPrimaryPresetForRepo,
   stripCiAiTriggerComments
@@ -108,7 +109,7 @@ function buildSamplePr(overrides: Partial<PrSummaryCard>): PrSummaryCard {
   }
 }
 
-describe('filterInboxPrs / countHiddenInboxPrs', () => {
+describe('filterInboxPrs / countInboxTogglePrs', () => {
   const unapprovedPr = buildSamplePr({ key: 'acme/app#1', number: 1, myReviewState: 'PENDING' })
   const approvedByMePr = buildSamplePr({
     key: 'acme/app#2',
@@ -135,10 +136,13 @@ describe('filterInboxPrs / countHiddenInboxPrs', () => {
         filtered.map((p) => p.key),
         ['acme/app#1']
       )
-      assert.deepEqual(countHiddenInboxPrs([unapprovedPr, approvedByMePr, draftAssignedPr]), {
-        approvedByMeCount: 1,
-        draftCount: 1
-      })
+      assert.deepEqual(
+        countInboxTogglePrs([unapprovedPr, approvedByMePr, draftAssignedPr], {
+          includeApprovedByMe: false,
+          includeDrafts: false
+        }),
+        { approvedByMeCount: 1, draftCount: 1 }
+      )
     })
   })
 
@@ -152,11 +156,31 @@ describe('filterInboxPrs / countHiddenInboxPrs', () => {
       assert.equal(filtered.length, 3)
     })
   })
+
+  describe('自分が承認済みの下書き PR がある場合', () => {
+    const approvedDraftPr = buildSamplePr({
+      key: 'acme/app#4',
+      number: 4,
+      isDraft: true,
+      myReviewState: 'APPROVED'
+    })
+    const prs = [unapprovedPr, approvedByMePr, draftAssignedPr, approvedDraftPr]
+
+    test('countInboxTogglePrs は、トグルを切り替えたときに一覧で増減する件数を返すこと', () => {
+      const toggleCounts = (includeApprovedByMe: boolean, includeDrafts: boolean) =>
+        countInboxTogglePrs(prs, { includeApprovedByMe, includeDrafts })
+      // 承認済みの下書き（#4）は、両方のトグルがオンのときだけ一覧に表示される
+      assert.deepEqual(toggleCounts(false, false), { approvedByMeCount: 1, draftCount: 1 })
+      assert.deepEqual(toggleCounts(true, false), { approvedByMeCount: 1, draftCount: 2 })
+      assert.deepEqual(toggleCounts(false, true), { approvedByMeCount: 2, draftCount: 1 })
+      assert.deepEqual(toggleCounts(true, true), { approvedByMeCount: 2, draftCount: 2 })
+    })
+  })
 })
 
-describe('computeTabBadgeStats / decoratePrCardsWithState', () => {
+describe('computeTabBadges / decoratePrCardsWithState', () => {
   describe('未閲覧の未承認レビュー依頼 PR 1件・承認済 PR 1件・下書き PR 1件・新着イベント2件付きの自 PR 1件がある場合', () => {
-    test('レビュー依頼バッジは未承認非Draft数の 1 かつ赤バッジ判定 true、自 PR バッジは新着数 2 を返すこと', () => {
+    test('新着イベントの件数によらず、一覧に表示する PR の件数を返し、未読があることを hasUnread で返すこと', () => {
       const rawPrs: PrSummaryCard[] = [
         buildSamplePr({ key: 'acme/app#1', myReviewState: 'PENDING', isDraft: false }),
         buildSamplePr({ key: 'acme/app#2', myReviewState: 'APPROVED', isDraft: false }),
@@ -210,11 +234,39 @@ describe('computeTabBadgeStats / decoratePrCardsWithState', () => {
       assert.equal(decorated[0].unread.neverViewed, true)
       assert.equal(decorated[3].unread.neverViewed, false)
 
-      const stats = computeTabBadgeStats(decorated)
-      assert.equal(stats.inboxUnapprovedCount, 1)
-      assert.equal(stats.inboxHasUnread, true)
-      assert.equal(stats.myUnreadOrNewCount, 2)
-      assert.equal(stats.myTotalCount, 1)
+      assert.deepEqual(
+        computeTabBadges(decorated, { includeApprovedByMe: false, includeDrafts: false }),
+        {
+          inbox: { count: 1, hasUnread: true },
+          mine: { count: 1, hasUnread: true },
+          release: { count: 0, hasUnread: false }
+        }
+      )
+    })
+  })
+
+  describe('既読の未承認 PR・既読の承認済み PR・未読の下書き PR のレビュー依頼が 1 件ずつある場合', () => {
+    const readPr = buildSamplePr({ key: 'acme/app#1', myReviewState: 'PENDING' })
+    const read = { ...readPr.unread, isUnread: false }
+    const prs = [
+      { ...readPr, unread: read },
+      buildSamplePr({ key: 'acme/app#2', myReviewState: 'APPROVED', unread: read }),
+      buildSamplePr({ key: 'acme/app#3', isDraft: true, unread: { ...read, isUnread: true } })
+    ]
+
+    test('「承認済」と「下書き」を表示しているときは、それらの PR も「レビュー依頼」の件数に含めること', () => {
+      const inboxCount = (includeApprovedByMe: boolean, includeDrafts: boolean): number =>
+        computeTabBadges(prs, { includeApprovedByMe, includeDrafts }).inbox.count
+      assert.equal(inboxCount(true, false), 2)
+      assert.equal(inboxCount(false, true), 2)
+      assert.equal(inboxCount(true, true), 3)
+    })
+
+    test('未読の PR が一覧に表示されていないときは、hasUnread を false にすること', () => {
+      const inboxBadge = (includeDrafts: boolean) =>
+        computeTabBadges(prs, { includeApprovedByMe: false, includeDrafts }).inbox
+      assert.deepEqual(inboxBadge(false), { count: 1, hasUnread: false })
+      assert.deepEqual(inboxBadge(true), { count: 2, hasUnread: true })
     })
   })
 })
@@ -1320,7 +1372,7 @@ describe('extractReleaseRequestFromComments', () => {
   })
 })
 
-describe('filterMyPrs / filterReleaseRequestedPrs / hasReleaseRequestedPrs / computeTabBadgeStats', () => {
+describe('filterMyPrs / filterReleaseRequestedPrs / hasReleaseRequestedPrs / computeTabBadges', () => {
   const authorRoles = {
     isAuthor: true,
     isAssigned: false,
@@ -1417,12 +1469,10 @@ describe('filterMyPrs / filterReleaseRequestedPrs / hasReleaseRequestedPrs / com
       )
     })
 
-    test('computeTabBadgeStats は自分の PR と申請中の件数を重複させずに分けて返すこと', () => {
-      const stats = computeTabBadgeStats(prs)
-      assert.equal(stats.myTotalCount, 2)
-      assert.equal(stats.myUnreadOrNewCount, 3)
-      assert.equal(stats.releaseTotalCount, 1)
-      assert.equal(stats.releaseUnreadOrNewCount, 1)
+    test('computeTabBadges は自分の PR の件数と申請中の件数を重複させずに分けて返すこと', () => {
+      const badges = computeTabBadges(prs, { includeApprovedByMe: false, includeDrafts: false })
+      assert.deepEqual(badges.mine, { count: 2, hasUnread: true })
+      assert.deepEqual(badges.release, { count: 1, hasUnread: true })
     })
 
     test('resolveEffectiveLeftTab は release をそのまま返すこと', () => {
@@ -1455,11 +1505,10 @@ describe('filterMyPrs / filterReleaseRequestedPrs / hasReleaseRequestedPrs / com
       )
     })
 
-    test('computeTabBadgeStats は申請中の件数を 0 で返すこと', () => {
-      const stats = computeTabBadgeStats(prs)
-      assert.equal(stats.releaseTotalCount, 0)
-      assert.equal(stats.releaseUnreadOrNewCount, 0)
-      assert.equal(stats.myTotalCount, 2)
+    test('computeTabBadges は申請中の件数を 0 で返すこと', () => {
+      const badges = computeTabBadges(prs, { includeApprovedByMe: false, includeDrafts: false })
+      assert.deepEqual(badges.release, { count: 0, hasUnread: false })
+      assert.equal(badges.mine.count, 2)
     })
 
     test('resolveEffectiveLeftTab は release を mine に読み替え、他のタブはそのまま返すこと', () => {
@@ -1740,6 +1789,99 @@ describe('resolveDefaultReviewerPresetAction', () => {
       assert.equal(action.kind, 'none_assigned')
       assert.equal(action.preset?.id, 'preset-default')
       assert.deepEqual(action.missingReviewers, ['A', 'B'])
+    })
+  })
+})
+
+describe('resolveReviewerSetupActions', () => {
+  const preset: RepoReviewerPreset = {
+    id: 'preset-default',
+    repo: 'acme/app',
+    label: 'デフォルトレビュアー',
+    reviewers: ['A', 'B', 'C']
+  }
+
+  function resolveFor(overrides: Partial<PrSummaryCard>, presets = [preset]) {
+    const pr = buildSamplePr({
+      authorLogin: 'axshia',
+      roles: { isAuthor: true, isAssigned: true, isReviewRequested: false, isReviewedByMe: false },
+      requestedReviewers: [],
+      reviewerStatuses: [],
+      ...overrides
+    })
+    return resolveReviewerSetupActions(
+      pr,
+      resolveDefaultReviewerPresetAction(pr, presets, pr.repo, 'axshia')
+    )
+  }
+  const kindAndLabel = (actions: ReturnType<typeof resolveFor>) =>
+    actions.map((a) => [a.kind, a.label])
+
+  describe('Open の PR の場合', () => {
+    test('レビュアーが未アサインなら、「デフォルトレビュアーをセット」だけを返すこと', () => {
+      const actions = resolveFor({ isDraft: false })
+      assert.deepEqual(kindAndLabel(actions), [['set_only', 'デフォルトレビュアーをセット']])
+      assert.equal(actions[0]?.markReady, false)
+    })
+
+    test('レビュアー全員がアサイン済みなら、操作を返さないこと', () => {
+      assert.deepEqual(resolveFor({ isDraft: false, requestedReviewers: ['A', 'B', 'C'] }), [])
+    })
+  })
+
+  describe('Draft の PR の場合', () => {
+    test('レビュアーが未アサインなら、オープンとレビュアーのセットをまとめた操作を先頭にし、個別の操作を続けて返すこと', () => {
+      const actions = resolveFor({ isDraft: true })
+      assert.deepEqual(kindAndLabel(actions), [
+        ['open_and_set', 'PRオープンしてレビュアーをセット'],
+        ['set_only', 'デフォルトレビュアーだけをセット'],
+        ['open_only', 'PRオープンだけ']
+      ])
+      // 「レビュアーだけをセット」で Draft が解除されると、レビューに出す前の PR が公開されてしまう
+      assert.deepEqual(
+        actions.map((a) => [a.markReady, a.presetId]),
+        [
+          [true, 'preset-default'],
+          [false, 'preset-default'],
+          [true, null]
+        ]
+      )
+      assert.equal(
+        actions[0]?.tooltip,
+        'Draft を解除してから、デフォルトレビュアーを一括セット: @A, @B, @C'
+      )
+    })
+
+    test('レビュアーの一部がアサイン済みなら、残りの人数を操作の文言に含めること', () => {
+      const actions = resolveFor({ isDraft: true, requestedReviewers: ['A'] })
+      assert.deepEqual(kindAndLabel(actions), [
+        ['open_and_set', 'PRオープンして残りのレビュアーを追加 (2名)'],
+        ['set_only', '残りのレビュアーだけを追加 (2名)'],
+        ['open_only', 'PRオープンだけ']
+      ])
+      assert.deepEqual(
+        actions.map((a) => a.isPartial),
+        [true, true, false]
+      )
+    })
+
+    test('レビュアー全員がアサイン済み、またはプリセットがないなら、「PRオープン」だけを返すこと', () => {
+      const expected = [['open_only', 'PRオープン']]
+      assert.deepEqual(
+        kindAndLabel(resolveFor({ isDraft: true, requestedReviewers: ['A', 'B', 'C'] })),
+        expected
+      )
+      assert.deepEqual(kindAndLabel(resolveFor({ isDraft: true }, [])), expected)
+    })
+
+    test('自分が作成した PR でなければ、操作を返さないこと', () => {
+      const roles = {
+        isAuthor: false,
+        isAssigned: false,
+        isReviewRequested: true,
+        isReviewedByMe: false
+      }
+      assert.deepEqual(resolveFor({ isDraft: true, authorLogin: 'ken', roles }), [])
     })
   })
 })
@@ -2566,6 +2708,36 @@ describe('enforcePerspectiveHonesty / toAnalysisViewModel', () => {
     })
   })
 
+  describe('書き直した確認項目の件数がアナリストの項目の件数と違う場合', () => {
+    test('書き直した項目を採用せず、確認済み項目の追加と未確認項目の削除を防ぐこと', () => {
+      const perspectives = enforcePerspectiveHonesty({
+        analystPerspectives: {
+          placement: { status: 'pass', basis: 'diff', checked: [], notChecked: [] },
+          security: {
+            status: 'pass',
+            basis: 'diff',
+            checked: ['policy'],
+            notChecked: ['Controller 側の認可']
+          }
+        },
+        driverPerspectives: {
+          placement: { status: 'pass', checked: ['確認しました'], notChecked: [] },
+          security: { status: 'pass', checked: ['policy の呼び出し'], notChecked: [] }
+        },
+        notionTickets: [],
+        findings: [],
+        hasPrBody: true,
+        hasTruncatedDiff: false
+      })
+
+      // アナリストが何も確認していない状態の pass は、unverified に格下げされること
+      assert.equal(perspectives.placement.status, 'unverified')
+      assert.deepEqual(perspectives.placement.checked, [])
+      assert.deepEqual(perspectives.security.checked, ['policy の呼び出し'])
+      assert.deepEqual(perspectives.security.notChecked, ['Controller 側の認可'])
+    })
+  })
+
   describe('保存済みの旧形式解析データと formatVersion: 2 解析データをそれぞれ渡した場合', () => {
     test('旧形式は人間が書いた PR タイトルを what に採用して5観点を null とし、v2 は plain 要約と5観点を保持すること', () => {
       const legacyAnalysis: AiPrAnalysisResult = {
@@ -2685,33 +2857,3 @@ describe('enforcePerspectiveHonesty / toAnalysisViewModel', () => {
     })
   })
 })
-  describe('書き直した確認項目の件数がアナリストの項目の件数と違う場合', () => {
-    test('書き直した項目を採用せず、確認済み項目の追加と未確認項目の削除を防ぐこと', () => {
-      const perspectives = enforcePerspectiveHonesty({
-        analystPerspectives: {
-          placement: { status: 'pass', basis: 'diff', checked: [], notChecked: [] },
-          security: {
-            status: 'pass',
-            basis: 'diff',
-            checked: ['policy'],
-            notChecked: ['Controller 側の認可']
-          }
-        },
-        driverPerspectives: {
-          placement: { status: 'pass', checked: ['確認しました'], notChecked: [] },
-          security: { status: 'pass', checked: ['policy の呼び出し'], notChecked: [] }
-        },
-        notionTickets: [],
-        findings: [],
-        hasPrBody: true,
-        hasTruncatedDiff: false
-      })
-
-      // アナリストが何も確認していない状態の pass は、unverified に格下げされること
-      assert.equal(perspectives.placement.status, 'unverified')
-      assert.deepEqual(perspectives.placement.checked, [])
-      assert.deepEqual(perspectives.security.checked, ['policy の呼び出し'])
-      assert.deepEqual(perspectives.security.notChecked, ['Controller 側の認可'])
-    })
-  })
-

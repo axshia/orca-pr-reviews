@@ -116,6 +116,12 @@ export type PrSummaryCard = {
   aiAnalyzedHeadOid: string | null
 }
 
+// スタックド PR の親子関係を求めるための情報。PrSummaryCard と違い、自分が関係しない PR の分も取得する
+export type PrBranchInfo = Pick<
+  PrSummaryCard,
+  'key' | 'repo' | 'number' | 'headRefName' | 'baseRefName'
+>
+
 export type PrIssueComment = {
   id: string
   databaseId: number | null
@@ -370,6 +376,8 @@ export type DashboardSnapshot = {
   viewerLogin: string | null
   monitoredRepos: string[]
   prs: PrSummaryCard[]
+  // 自分が関係しない PR も含めた、スタックに含まれる Open PR。取得全体が失敗したときは、前回の同期で取得した内容が残る
+  openPrBranches: PrBranchInfo[]
   presets: RepoReviewerPreset[]
   notifications: NotificationItem[]
   unreadTotal: number

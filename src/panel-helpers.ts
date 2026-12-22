@@ -235,11 +235,84 @@ export function resolveDefaultReviewerPresetAction(
   }
 }
 
-export type InboxFilterOptions = {
-  query: string
+export type ReviewerSetupAction = {
+  // open_and_set: Draft を解除してからレビュアーをセットする / set_only: レビュアーのセットだけ / open_only: Draft の解除だけ
+  kind: 'open_and_set' | 'set_only' | 'open_only'
+  markReady: boolean
+  presetId: string | null
+  // プリセットの一部がアサイン済みで、残りだけを追加する場合に true
+  isPartial: boolean
+  label: string
+  pendingLabel: string
+  tooltip: string
+}
+
+/**
+ * PR カードに表示する、PR のオープンとデフォルトレビュアーのセットの操作を返す。
+ * 先頭が主ボタンで、2 つ目以降は「…」のメニューに入れる。
+ *
+ * Draft の PR では、2 つの操作をまとめて行う主ボタンと、片方だけを行う操作を返す。
+ * セットするレビュアーがいない Draft でも、一覧からオープンできるよう、オープンだけの操作を返す。
+ */
+export function resolveReviewerSetupActions(
+  pr: Pick<PrSummaryCard, 'isDraft' | 'roles'>,
+  presetAction: DefaultReviewerButtonState
+): ReviewerSetupAction[] {
+  const setOnly: ReviewerSetupAction | null =
+    presetAction.kind === 'hidden'
+      ? null
+      : {
+          kind: 'set_only',
+          markReady: false,
+          presetId: presetAction.preset.id,
+          isPartial: presetAction.kind === 'partial_assigned',
+          label: presetAction.buttonLabel,
+          pendingLabel: presetAction.pendingLabel,
+          tooltip: presetAction.tooltip
+        }
+  if (!pr.isDraft) return setOnly ? [setOnly] : []
+  if (!pr.roles.isAuthor) return []
+
+  const openOnly: ReviewerSetupAction = {
+    kind: 'open_only',
+    markReady: true,
+    presetId: null,
+    isPartial: false,
+    label: 'PRオープン',
+    pendingLabel: 'PRオープン中...',
+    tooltip: 'Draft を解除して、レビューできる状態にする'
+  }
+  if (!setOnly) return [openOnly]
+
+  const missingCount = presetAction.missingReviewers.length
+  return [
+    {
+      ...setOnly,
+      kind: 'open_and_set',
+      markReady: true,
+      label: setOnly.isPartial
+        ? `PRオープンして残りのレビュアーを追加 (${missingCount}名)`
+        : 'PRオープンしてレビュアーをセット',
+      pendingLabel: 'PRオープン・セット中...',
+      tooltip: `Draft を解除してから、${setOnly.tooltip}`
+    },
+    {
+      ...setOnly,
+      label: setOnly.isPartial
+        ? `残りのレビュアーだけを追加 (${missingCount}名)`
+        : 'デフォルトレビュアーだけをセット'
+    },
+    { ...openOnly, label: 'PRオープンだけ' }
+  ]
+}
+
+// 「レビュー依頼」タブの「承認済」「下書き」のトグルの状態
+export type InboxVisibilityOptions = {
   includeApprovedByMe: boolean
   includeDrafts: boolean
 }
+
+export type InboxFilterOptions = InboxVisibilityOptions & { query: string }
 
 export function isInboxCandidatePr(pr: PrSummaryCard): boolean {
   return (
@@ -262,21 +335,28 @@ export function filterInboxPrs(prs: PrSummaryCard[], options: InboxFilterOptions
   })
 }
 
-export function countHiddenInboxPrs(prs: PrSummaryCard[]): {
-  approvedByMeCount: number
-  draftCount: number
-} {
-  let approvedByMeCount = 0
-  let draftCount = 0
-  for (const pr of prs) {
-    if (!isInboxCandidatePr(pr)) continue
-    if (pr.isDraft) {
-      draftCount++
-    } else if (pr.myReviewState === 'APPROVED') {
-      approvedByMeCount++
-    }
+/**
+ * 「承認済」「下書き」のトグルに表示する件数を返す。
+ *
+ * 下書きの PR を自分が承認していることもあり、その PR は両方のトグルをオンにするまで一覧に出ない。
+ * トグルを押したときに増減する件数と一致するよう、もう一方のトグルの状態を反映して数える。
+ */
+export function countInboxTogglePrs(
+  prs: PrSummaryCard[],
+  { includeApprovedByMe, includeDrafts }: InboxVisibilityOptions
+): { approvedByMeCount: number; draftCount: number } {
+  return {
+    approvedByMeCount: filterInboxPrs(prs, {
+      query: '',
+      includeApprovedByMe: true,
+      includeDrafts
+    }).filter((pr) => pr.myReviewState === 'APPROVED').length,
+    draftCount: filterInboxPrs(prs, {
+      query: '',
+      includeApprovedByMe,
+      includeDrafts: true
+    }).filter((pr) => pr.isDraft).length
   }
-  return { approvedByMeCount, draftCount }
 }
 
 const RELEASE_REQUEST_KEYWORD = 'リリース申請'
@@ -410,58 +490,30 @@ export function resolveEffectiveLeftTab(activeTab: LeftTab, prs: PrSummaryCard[]
   return activeTab
 }
 
-export type TabBadgeStats = {
-  // レビュー依頼タブ: 下書きを除いた「自分が未承認のレビュー対象 PR 数」と、その中に未読があるか
-  inboxUnapprovedCount: number
-  inboxHasUnread: boolean
-  // 自分の PR タブ: リリース申請前の自分の PR だけを数える。未読・新着の合計数と Open PR の総数
-  myUnreadOrNewCount: number
-  myTotalCount: number
-  // リリース申請中タブ: リリース申請済みの自分の PR だけを数える
-  releaseUnreadOrNewCount: number
-  releaseTotalCount: number
+export type TabBadge = {
+  count: number
+  // 数えた PR の中に未読があるか。true のときは赤いバッジにする
+  hasUnread: boolean
 }
 
 /**
- * タブ見出しの丸バッジ用の数値と赤バッジ判定を算出する。
+ * タブ見出しのバッジに表示する PR の件数と、未読の有無を返す。
+ *
+ * 件数が一覧とずれないよう、一覧と同じ絞り込みの関数で数える。
+ * 検索語では絞り込まない。検索中も、ほかのタブに何件あるかが分かるようにするため。
  */
-export function computeTabBadgeStats(prs: PrSummaryCard[]): TabBadgeStats {
-  let inboxUnapprovedCount = 0
-  let inboxHasUnread = false
-  let myUnreadOrNewCount = 0
-  let myTotalCount = 0
-  let releaseUnreadOrNewCount = 0
-  let releaseTotalCount = 0
-
-  for (const pr of prs) {
-    if (isInboxCandidatePr(pr) && !pr.isDraft && pr.myReviewState !== 'APPROVED') {
-      inboxUnapprovedCount++
-      if (pr.unread.isUnread) {
-        inboxHasUnread = true
-      }
-    }
-
-    if (pr.roles.isAuthor) {
-      const unreadOrNew =
-        pr.unread.unreadEventCount > 0 ? pr.unread.unreadEventCount : pr.unread.neverViewed ? 1 : 0
-      // 1 つの PR はどちらか片方のタブにしか出ないので、件数もそのタブにだけ加算する
-      if (isReleaseRequestedPr(pr)) {
-        releaseTotalCount++
-        releaseUnreadOrNewCount += unreadOrNew
-      } else {
-        myTotalCount++
-        myUnreadOrNewCount += unreadOrNew
-      }
-    }
-  }
-
+export function computeTabBadges(
+  prs: PrSummaryCard[],
+  inboxVisibility: InboxVisibilityOptions
+): Record<'inbox' | 'mine' | 'release', TabBadge> {
+  const toBadge = (listed: PrSummaryCard[]): TabBadge => ({
+    count: listed.length,
+    hasUnread: listed.some((pr) => pr.unread.isUnread)
+  })
   return {
-    inboxUnapprovedCount,
-    inboxHasUnread,
-    myUnreadOrNewCount,
-    myTotalCount,
-    releaseUnreadOrNewCount,
-    releaseTotalCount
+    inbox: toBadge(filterInboxPrs(prs, { ...inboxVisibility, query: '' })),
+    mine: toBadge(filterMyPrs(prs, '')),
+    release: toBadge(filterReleaseRequestedPrs(prs, ''))
   }
 }
 

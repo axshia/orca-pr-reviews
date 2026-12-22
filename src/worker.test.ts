@@ -1270,6 +1270,205 @@ describe('worker 統合リクエスト処理', () => {
     })
   })
 
+  describe('自分の Draft の PR に対して、オープンまたはプリセットのレビュアーのセットを実行した場合', () => {
+    // gh pr ready を実行すると、次の同期から PR を Open として返す
+    async function mountWithDraftPr(failOn: 'ready' | 'edit' | 'ready-timeout' | 'edit-timeout' | null = null) {
+      const prCommands: string[][] = []
+      const prNode = {
+        id: 'PR_40',
+        number: 40,
+        title: 'feat: draft',
+        body: '',
+        url: 'https://github.com/acme/app/pull/40',
+        state: 'OPEN',
+        isDraft: true,
+        createdAt: '2026-12-20T00:00:00Z',
+        updatedAt: '2026-12-21T01:00:00Z',
+        headRefName: 'feat/draft',
+        baseRefName: 'main',
+        headRefOid: 'oid40',
+        additions: 3,
+        deletions: 1,
+        changedFiles: 1,
+        mergeable: 'MERGEABLE',
+        reviewDecision: null,
+        repository: { nameWithOwner: 'acme/app' },
+        author: { login: 'axshia' },
+        assignees: { nodes: [{ login: 'axshia' }] },
+        reviewRequests: { nodes: [] },
+        latestReviews: { nodes: [] },
+        reviews: { totalCount: 0, nodes: [] },
+        comments: { totalCount: 0, nodes: [] },
+        reviewThreads: { totalCount: 0, nodes: [] },
+        commits: { nodes: [] }
+      }
+      const ok = (stdout: string) => ({ exitCode: 0, stdout, stderr: '', timedOut: false })
+
+      workerModule.__setWorkerTestConfig({
+        disableTimers: true,
+        runner: async (spec) => {
+          if (spec.command === 'git' && spec.args.includes('get-url')) {
+            return ok('git@github.com:acme/app.git\n')
+          }
+          if (spec.command === 'gh' && spec.args[0] === 'pr') {
+            const subCommand = spec.args[1]
+            prCommands.push(spec.args)
+            if (subCommand === failOn) {
+              return { exitCode: 1, stdout: '', stderr: `${subCommand} denied`, timedOut: false }
+            }
+            if (subCommand === 'ready') prNode.isDraft = false
+            if (failOn === `${subCommand}-timeout`) {
+              return { exitCode: null, stdout: '', stderr: '', timedOut: true }
+            }
+            return ok('')
+          }
+          const query = String(JSON.parse(spec.stdin || '{}').query ?? '')
+          if (query.includes('query PrList')) {
+            return ok(
+              JSON.stringify({
+                data: {
+                  viewer: { login: 'axshia' },
+                  authored: { nodes: [prNode] },
+                  assigned: { nodes: [] },
+                  requested: { nodes: [] },
+                  reviewed: { nodes: [] }
+                }
+              })
+            )
+          }
+          if (query.includes('query PrDetail')) {
+            return ok(
+              JSON.stringify({
+                data: { viewer: { login: 'axshia' }, repository: { pullRequest: prNode } }
+              })
+            )
+          }
+          return ok(spec.args.some((a) => a.includes('/files')) ? '[[]]' : '')
+        }
+      })
+
+      const worker = await mountWorker(workerModule, {
+        host: mockHost({
+          settings: { autoAiCheck: false, autoAssignSelf: false },
+          results: {
+            'project.list': {
+              projects: [
+                { id: 'p1', name: 'app', kind: 'git', hostId: 'local', path: '/repo/app' }
+              ],
+              truncated: false
+            },
+            'workspace.list': { workspaces: [], truncated: false },
+            'workspace.readContext': null,
+            'statusBar.update': { ok: true },
+            'notifications.show': { delivered: true }
+          }
+        })
+      })
+      await worker.request('pr.refresh')
+      const { presets } = await worker.request('presets.save', {
+        preset: { repo: 'acme/app', label: 'デフォルトレビュアー', reviewers: ['A', 'B'] }
+      })
+      return { worker, prCommands, presetId: presets[0].id as string }
+    }
+
+    const READY = ['pr', 'ready', '40', '-R', 'acme/app']
+    const ADD_REVIEWERS = ['pr', 'edit', '40', '-R', 'acme/app', '--add-reviewer', 'A,B']
+
+    test('markReady と presetId を渡すと、PR をオープンしてからレビュアーをセットし、その PR が Open になった一覧を返すこと', async () => {
+      const { worker, prCommands, presetId } = await mountWithDraftPr()
+      const res = await worker.request('pr.applyReviewerPreset', {
+        prKey: 'acme/app#40',
+        presetId,
+        markReady: true
+      })
+      assert.deepEqual(prCommands, [READY, ADD_REVIEWERS])
+      assert.deepEqual(res.appliedReviewers, ['A', 'B'])
+      assert.equal(res.snapshot.prs[0].isDraft, false)
+    })
+
+    test('markReady だけを渡すと、レビュアーをセットせずに PR をオープンすること', async () => {
+      const { worker, prCommands } = await mountWithDraftPr()
+      const res = await worker.request('pr.applyReviewerPreset', {
+        prKey: 'acme/app#40',
+        markReady: true
+      })
+      assert.deepEqual(prCommands, [READY])
+      assert.deepEqual(res.appliedReviewers, [])
+      assert.equal(res.snapshot.prs[0].isDraft, false)
+    })
+
+    test('presetId だけを渡すと、Draft のままレビュアーをセットすること', async () => {
+      const { worker, prCommands, presetId } = await mountWithDraftPr()
+      const res = await worker.request('pr.applyReviewerPreset', { prKey: 'acme/app#40', presetId })
+      assert.deepEqual(prCommands, [ADD_REVIEWERS])
+      assert.equal(res.snapshot.prs[0].isDraft, true)
+    })
+
+    test('オープンに失敗すると、レビュアーをセットせずに例外を投げること', async () => {
+      const { worker, prCommands, presetId } = await mountWithDraftPr('ready')
+      await assert.rejects(
+        worker.request('pr.applyReviewerPreset', { prKey: 'acme/app#40', presetId, markReady: true }),
+        /^Error: PR のオープン失敗 \(acme\/app#40\): ready denied/
+      )
+      assert.deepEqual(prCommands, [READY])
+    })
+
+    test('オープンが GitHub に反映されたあとで gh がタイムアウトすると、オープンの結果を確認できなかったと分かる例外を投げ、一覧の該当 PR を Open に更新すること', async () => {
+      const { worker, prCommands, presetId } = await mountWithDraftPr('ready-timeout')
+      await assert.rejects(
+        worker.request('pr.applyReviewerPreset', { prKey: 'acme/app#40', presetId, markReady: true }),
+        /^Error: PR のオープン失敗 .*タイムアウトしたため、GitHub に反映されたか確認できなかった/
+      )
+      assert.deepEqual(prCommands, [READY])
+      const { snapshot } = await worker.request('dashboard.getState')
+      assert.equal(snapshot.prs[0].isDraft, false)
+    })
+
+    test('レビュアーのセットで gh がタイムアウトすると、反映されたか確認できなかったと分かる例外を投げること', async () => {
+      const { worker, presetId } = await mountWithDraftPr('edit-timeout')
+      await assert.rejects(
+        worker.request('pr.applyReviewerPreset', { prKey: 'acme/app#40', presetId }),
+        /^Error: レビュアー設定失敗 .*タイムアウトしたため、GitHub に反映されたか確認できなかった/
+      )
+    })
+
+    test('presetId だけを渡してレビュアーのセットに失敗すると、PR をオープンせずに例外を投げること', async () => {
+      const { worker, presetId } = await mountWithDraftPr('edit')
+      await assert.rejects(
+        worker.request('pr.applyReviewerPreset', { prKey: 'acme/app#40', presetId }),
+        (err: unknown) => {
+          const message = err instanceof Error ? err.message : String(err)
+          assert.match(message, /レビュアー設定失敗/)
+          assert.ok(!message.includes('オープン'))
+          return true
+        }
+      )
+    })
+
+    test('存在しないプリセットを渡すと、PR をオープンせずに例外を投げること', async () => {
+      const { worker, prCommands } = await mountWithDraftPr()
+      await assert.rejects(
+        worker.request('pr.applyReviewerPreset', {
+          prKey: 'acme/app#40',
+          presetId: 'unknown',
+          markReady: true
+        }),
+        /指定されたレビュアープリセットが見つからない/
+      )
+      assert.deepEqual(prCommands, [])
+    })
+
+    test('オープンのあとでレビュアーのセットに失敗すると、オープン済みだと分かる例外を投げ、一覧の該当 PR を Open に更新すること', async () => {
+      const { worker, presetId } = await mountWithDraftPr('edit')
+      await assert.rejects(
+        worker.request('pr.applyReviewerPreset', { prKey: 'acme/app#40', presetId, markReady: true }),
+        /PR はオープンしたが、レビュアーをセットできなかった: .*edit denied/
+      )
+      const { snapshot } = await worker.request('dashboard.getState')
+      assert.equal(snapshot.prs[0].isDraft, false)
+    })
+  })
+
   describe('コラボレーター検索・レビュアー更新・スタックしたインライン指摘の一括レビュー送信を行った場合', () => {
     test('assignableUsers 取得とキャッシュ、作成者を除外したレビュアー増減、有効行の threads 一括送信とハンク外指摘の総評統合および GraphQL 更新エラー検知を行うこと', async () => {
       let assignableCalls = 0

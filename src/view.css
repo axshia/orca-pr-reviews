@@ -782,6 +782,10 @@ body {
   color: var(--fg-strong);
 }
 
+/* タブとトグルをまとめて再描画するための要素。レイアウトはタブとトグルが .col-left の直下にあるときと同じにする */
+.left-list-head {
+  display: contents;
+}
 .left-scroll {
   flex: 1;
   overflow-y: auto;
@@ -811,6 +815,15 @@ body {
   gap: 6px;
   transition: border-color 0.12s, background 0.12s;
 }
+/* Draft はまだレビューに出していないので、Open のカードより目立たせない */
+.pr-card.draft {
+  background: transparent;
+  border-style: dashed;
+  border-color: var(--fg-faint);
+}
+.pr-card.draft .pr-title-btn:not(:hover) {
+  color: var(--fg-muted);
+}
 .pr-card.unread {
   border-left: 3px solid var(--accent);
 }
@@ -829,6 +842,26 @@ body {
   justify-content: space-between;
   gap: 6px;
   flex-wrap: wrap;
+}
+/* アイコン・PR 番号・ピル・時刻を 1 つの行に並べて折り返し、時刻は最後の行の右端に置く */
+.pr-card-head {
+  justify-content: flex-start;
+}
+.pr-card-head > .badges-row {
+  display: contents;
+}
+.pr-card-head > .pr-repo-num {
+  margin-left: auto;
+}
+.pr-state-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+}
+.pr-state-icon.open {
+  color: var(--green-fg);
+}
+.pr-state-icon.draft {
+  color: var(--fg-muted);
 }
 .pr-repo-num {
   font-size: var(--fs-meta);
@@ -849,10 +882,88 @@ body {
   line-height: 1.4;
   cursor: pointer;
   align-self: flex-start;
+  /* 空白のない長いタイトルでも、カードからはみ出して一覧が横スクロールしないようにする */
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 .pr-title-btn:hover {
   color: var(--accent);
   text-decoration: underline;
+}
+
+/* スタックド PR。1 番目のカードの左端から線を下ろし、2 番目以降のスリムなカードを番号でつなぐ。
+   10 段を超えるスタックでも左カラムの幅に収まるよう、段ごとにはインデントを深くしない */
+.pr-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.pr-stack-row {
+  position: relative;
+  display: flex;
+  gap: 8px;
+  padding-left: 10px;
+}
+.pr-stack-row::before {
+  content: '';
+  position: absolute;
+  left: 19px;
+  top: -6px;
+  bottom: 0;
+  width: 2px;
+  background: var(--fg-faint);
+}
+.pr-stack-row:last-child::before {
+  bottom: auto;
+  height: 19px;
+}
+.pr-stack-node {
+  position: relative;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin-top: 9px;
+  border-radius: 50%;
+  border: 2px solid var(--fg-faint);
+  background: var(--bg-sidebar);
+  color: var(--fg-muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+.pr-card.slim {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 10px;
+  gap: 3px;
+}
+/* ピルが折り返しても、時刻は 1 行目の右端に残す */
+.pr-card.slim .pr-card-top {
+  flex-wrap: nowrap;
+  align-items: flex-start;
+}
+.pr-card.slim .pr-card-top > .badges-row {
+  min-width: 0;
+}
+.pr-card.slim .pr-card-top > .pr-repo-num {
+  flex-shrink: 0;
+}
+/* ピルが 1 行目にないカードでも PR 番号と時刻が .pr-stack-node の中心とそろうよう、行の高さをピルの高さ（文字の行の高さ + 上下の padding と border）に合わせる */
+.pr-card.slim .pr-card-top .pr-repo-num {
+  line-height: calc(1.45em + 5px);
+}
+.pr-card.slim .author-inline {
+  font-size: var(--fs-meta);
+}
+.pr-card.slim .pr-title-btn {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  font-size: calc(var(--fs-title) - 1px);
+  font-weight: 500;
 }
 
 .avatar {
@@ -875,6 +986,13 @@ body {
   flex-wrap: wrap;
 }
 
+/* 「AIチェック」と同じ行に入らず折り返したときも、右端にそろえる */
+.badges-row.card-actions {
+  max-width: 100%;
+  margin-left: auto;
+  justify-content: flex-end;
+}
+
 .pill {
   display: inline-flex;
   align-items: center;
@@ -889,6 +1007,10 @@ body {
 .pill.unread-label {
   background: var(--red-badge);
   color: #ffffff;
+}
+.pill.draft-label {
+  background: var(--fg-muted);
+  color: var(--bg-card);
 }
 .pill.neutral {
   background: var(--bg-muted);
@@ -1072,6 +1194,57 @@ body {
 .btn.xs {
   padding: 2.5px 8px;
   font-size: var(--fs-meta);
+}
+/* 主ボタンと「…」をつないだボタン */
+.btn-group {
+  position: relative;
+  display: inline-flex;
+  max-width: 100%;
+}
+/* 幅が足りないときは、「…」をカードの中に残すため、主ボタンの文言を折り返す */
+.btn-group > .btn:first-child {
+  min-width: 0;
+  white-space: normal;
+  text-align: left;
+  border-radius: 6px 0 0 6px;
+}
+.btn-group > .btn:nth-child(2) {
+  margin-left: -1px;
+  border-radius: 0 6px 6px 0;
+}
+.btn-menu {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 4px);
+  right: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-card);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+.btn-menu.above {
+  top: auto;
+  bottom: calc(100% + 4px);
+}
+.btn-menu-item {
+  appearance: none;
+  border: none;
+  border-radius: 5px;
+  background: none;
+  color: var(--fg);
+  padding: 6px 10px;
+  font-size: var(--fs-meta);
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.btn-menu-item:hover,
+.btn-menu-item:focus-visible {
+  background: var(--bg-card-hover);
+  color: var(--fg-strong);
 }
 .btn.primary {
   background: var(--accent);

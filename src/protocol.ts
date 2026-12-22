@@ -66,7 +66,9 @@ declare module 'orca' {
       output: { snapshot: DashboardSnapshot }
     }
     'pr.applyReviewerPreset': {
-      input: { prKey: string; presetId?: string; reviewers?: string[] }
+      // markReady が true のときは、Draft を解除してからレビュアーをセットする。
+      // このとき presetId と reviewers を省略すると、Draft の解除だけを行う
+      input: { prKey: string; presetId?: string; reviewers?: string[]; markReady?: boolean }
       output: {
         appliedReviewers: string[]
         snapshot: DashboardSnapshot

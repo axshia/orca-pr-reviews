@@ -1,5 +1,6 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { AiOrchestrator } from './ai-orchestrator'
+import { analyzeComments } from './comment-advice'
 import {
   resolveAvatarDataUris,
   type AvatarCacheEntry,
@@ -14,6 +15,7 @@ import {
 import { GitHubClient } from './github'
 import { formatJapanesePrComment, safeShortText, utf8ByteLength } from './japanese-format'
 import { createImageResolver, type ImageTransport } from './media'
+import { listAdviceTargets, toDetectedId } from './panel-helpers'
 import { pickStackedPrs } from './pr-stack'
 import './protocol'
 import { parseUnifiedPatchLines } from './snippet-anchor'
@@ -29,14 +31,17 @@ import type {
   AiJobStage,
   AiJobState,
   AiPrAnalysisResult,
+  CommentAdvice,
   DashboardSnapshot,
   FetchedCommentPreview,
   NotionTicketSummary,
   NotificationItem,
   PendingReviewCommentItem,
   PluginSettingsValues,
+  PostedReply,
   PrBranchInfo,
   PrChangedFile,
+  PrCommentAdviceState,
   PrDetailData,
   PrSummaryCard,
   RepoCollaboratorEntry,
@@ -53,6 +58,7 @@ const STORAGE_KEYS = {
   PENDING_STACKS: 'prReviews.pendingStacks.v1',
   NOTIFICATIONS: 'prReviews.notifications',
   ANALYSES: 'prReviews.analyses',
+  COMMENT_ADVICE: 'prReviews.commentAdvice.v1',
   NOTION_CACHE: 'prReviews.notionCache',
   AVATAR_CACHE: 'prReviews.avatarCache',
   VIEWED_PRS: 'prReviews.viewedPrKeys',
@@ -64,6 +70,9 @@ const STORAGE_KEYS = {
 const DETAIL_PATCH_BUDGET_BYTES = 400_000
 const MAX_CACHED_DETAILS = 25
 const MAX_STORED_ANALYSES = 80
+// orca.storage.set は、1 つのキーの値が 262,144 バイトを超えると失敗する
+const MAX_STORED_VALUE_BYTES = 240_000
+const MAX_ADVICE_TARGETS_PER_ROUND = 10
 const MAX_NOTION_CACHE_ENTRIES = 120
 const MAX_CLOSED_VIEWED_PR_ENTRIES = 180
 const MIN_GITHUB_GRAPHQL_BUDGET = 200
@@ -91,15 +100,16 @@ export function __setWorkerTestConfig(options: {
   disableBackgroundTimersForTest = options.disableTimers ?? false
 }
 
-let activeTeardown: (() => void) | null = null
+let activeTeardown: (() => Promise<void>) | null = null
 
-export function deactivate(): void {
-  activeTeardown?.()
+export async function deactivate(): Promise<void> {
+  const teardown = activeTeardown
   activeTeardown = null
+  await teardown?.()
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
-  activeTeardown?.()
+  void activeTeardown?.()
 
   const runner: CommandRunner = (spec) => (injectedTestRunner ?? defaultCommandRunner)(spec)
   const gh = new GitHubClient(runner)
@@ -111,6 +121,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   let currentPollIntervalSec = 180
   // mutation 成功後のリトライ重複送信を防ぐためコミット済みの clientRequestId を保持する
   const committedSubmitIds = new Map<string, number>()
+  // 返信の投稿を clientRequestId ごとに保持する。
+  // 画面がタイムアウトしたあとに再送されたときに、2 回投稿せず、1 回目の結果を返すため。
+  // 再送までの時間は決まっていないので、期限では消さない
+  const replyPosts = new Map<string, Promise<Pick<PostedReply, 'resolveError'>>>()
 
   type PersistedStacksStore = {
     stacksByPr: Record<string, PendingReviewCommentItem[]>
@@ -141,6 +155,19 @@ export default function activate(orca: OrcaWorkerApi): void {
   const aiQueue: { prKey: string; refreshNotion: boolean }[] = []
   let isProcessingAiQueue = false
 
+  type StoredCommentAdvice = Omit<PrCommentAdviceState, 'pendingIds'> & { updatedAt: number }
+  type AdviceRequest = {
+    // 対象の ID、または同期で検知した新着コメントの ID（toDetectedId の形）
+    ids: Set<string>
+    // この時刻（epoch ms）よりあとに付いたコメントも対象にする。利用者がボタンで依頼したときは Infinity。
+    // 一覧で取得するのは最新のレビュー 5 件とコメント 3 件だけなので、Orca の終了中などにそれより多く付くと、
+    // 新着の ID だけでは漏れるため
+    since: number
+  }
+  const adviceQueue = new Map<string, AdviceRequest>()
+  let runningAdvice: { prKey: string; ids: Set<string> } | null = null
+  let adviceDrain: Promise<void> | null = null
+
   function putDetailCache(prKey: string, detail: PrDetailData): void {
     detailCache.delete(prKey)
     detailCache.set(prKey, detail)
@@ -165,20 +192,32 @@ export default function activate(orca: OrcaWorkerApi): void {
     const existing = detailInFlight.get(prKey)
     if (existing) return await existing
 
-    const promise = (async () => {
+    const fetchLatest = async (): Promise<PrDetailData> => {
       const fetched = await gh.fetchPullRequestDetail(prKey)
-      putDetailCache(prKey, fetched.detail)
       rememberAvatarUrls(fetched.avatarUrls)
       void warmAvatarCache(fetched.avatarUrls)
+      if (detailInFlight.get(prKey) !== promise) {
+        // 取得中に discardDetail で破棄された。古い詳細で画面を戻さないように、あとから取得した詳細があれば、それを返す
+        return detailCache.get(prKey) ?? fetched.detail
+      }
+      putDetailCache(prKey, fetched.detail)
       return fetched.detail
-    })()
+    }
+    const promise = fetchLatest()
 
     detailInFlight.set(prKey, promise)
     try {
       return await promise
     } finally {
-      detailInFlight.delete(prKey)
+      if (detailInFlight.get(prKey) === promise) detailInFlight.delete(prKey)
     }
+  }
+
+  // コメントの分析は、返信の送信と並行して詳細を取得する。
+  // 送信前に始まった取得の結果を使うと、返信が反映されていない詳細を表示してしまうため、取得中のものも破棄する
+  function discardDetail(prKey: string): void {
+    detailCache.delete(prKey)
+    detailInFlight.delete(prKey)
   }
 
   async function readSettings(): Promise<PluginSettingsValues> {
@@ -217,47 +256,53 @@ export default function activate(orca: OrcaWorkerApi): void {
     return val !== null && val !== undefined ? (val as unknown as T) : fallback
   }
 
+  /** Orca に登録されているローカルの clone とワークツリーのうち、GitHub のリポジトリのものを返す。 */
+  async function listLocalClones(): Promise<{ path: string; repo: string }[]> {
+    const paths: string[] = []
+    if (orca.host.has('project.list')) {
+      try {
+        const { projects } = await orca.host.call('project.list')
+        for (const p of projects) {
+          if (p.kind === 'git' && (!p.hostId || p.hostId === 'local') && p.path) paths.push(p.path)
+        }
+      } catch {
+        // 取得できなければ、ワークツリーから見つかったものだけを返す
+      }
+    }
+    if (orca.host.has('workspace.list')) {
+      try {
+        const { workspaces } = await orca.host.call('workspace.list')
+        for (const ws of workspaces) {
+          if (ws.kind === 'worktree' && (!ws.hostId || ws.hostId === 'local') && ws.path) {
+            paths.push(ws.path)
+          }
+        }
+      } catch {
+        // Worktree 取得失敗時も継続する
+      }
+    }
+
+    const clones: { path: string; repo: string }[] = []
+    for (const fsPath of paths) {
+      let repo = pathToRepoCache.get(fsPath)
+      if (repo === undefined) {
+        repo = await gh.resolveRepoFromLocalPath(fsPath)
+        pathToRepoCache.set(fsPath, repo)
+      }
+      if (repo) clones.push({ path: fsPath, repo })
+    }
+    return clones
+  }
+
   async function discoverRepositories(settings: PluginSettingsValues): Promise<string[]> {
     const repoSet = new Map<string, string>()
     for (const r of parseRepositorySettingList(settings.repositories)) {
       repoSet.set(r.toLowerCase(), r)
     }
 
-    const resolveCachedRepo = async (fsPath: string): Promise<string | null> => {
-      if (pathToRepoCache.has(fsPath)) return pathToRepoCache.get(fsPath) ?? null
-      const repo = await gh.resolveRepoFromLocalPath(fsPath)
-      pathToRepoCache.set(fsPath, repo)
-      return repo
-    }
-
-    if (settings.autoDiscoverOrcaProjects && orca.host.has('project.list')) {
-      try {
-        const projRes = await orca.host.call('project.list')
-        for (const p of projRes.projects) {
-          if (p.kind !== 'git' || (p.hostId && p.hostId !== 'local') || !p.path) continue
-          const repo = await resolveCachedRepo(p.path)
-          if (repo && !repoSet.has(repo.toLowerCase())) {
-            repoSet.set(repo.toLowerCase(), repo)
-          }
-        }
-      } catch {
-        // プロジェクト取得失敗時は設定済みリポジトリで継続する
-      }
-    }
-
-    if (settings.autoDiscoverOrcaProjects && orca.host.has('workspace.list')) {
-      try {
-        const wsRes = await orca.host.call('workspace.list')
-        for (const ws of wsRes.workspaces) {
-          if (ws.kind !== 'worktree' || !ws.path) continue
-          if (ws.hostId && ws.hostId !== 'local') continue
-          const repo = await resolveCachedRepo(ws.path)
-          if (repo && !repoSet.has(repo.toLowerCase())) {
-            repoSet.set(repo.toLowerCase(), repo)
-          }
-        }
-      } catch {
-        // Worktree 取得失敗時も継続する
+    if (settings.autoDiscoverOrcaProjects) {
+      for (const { repo } of await listLocalClones()) {
+        if (!repoSet.has(repo.toLowerCase())) repoSet.set(repo.toLowerCase(), repo)
       }
     }
 
@@ -294,10 +339,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     const runningJobsCount = Object.values(activeJobs).filter(
       (j) => j.stage !== 'completed' && j.stage !== 'failed'
     ).length
+    const advisingPrKeys = new Set(adviceQueue.keys())
+    if (runningAdvice) advisingPrKeys.add(runningAdvice.prKey)
     const bar = computeStatusBarState({
       prs,
       notifications,
-      activeJobsCount: runningJobsCount
+      activeJobsCount: runningJobsCount + advisingPrKeys.size
     })
     try {
       await orca.host.call('statusBar.update', {
@@ -424,6 +471,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         const settings = await readSettings()
         const repos = await discoverRepositories(settings)
         const allowAutoActions = repos.length > 0
+        const fetchStartedAt = Date.now()
         const listRequest = gh.fetchPullRequests(repos)
         // 監視対象が 0 件のとき、fetchPullRequests はリポジトリを絞らずに検索するので、見つかった PR のリポジトリを使う
         const branchRepos =
@@ -448,13 +496,14 @@ export default function activate(orca: OrcaWorkerApi): void {
         void warmAvatarCache(avatarUrls)
 
         for (const pr of fetchedPrs) {
-          const cached = detailCache.get(pr.key)
+          const cached = detailCache.get(pr.key)?.summary
           if (
             cached &&
-            (cached.summary.headRefOid !== pr.headRefOid ||
-              cached.summary.updatedAt !== pr.updatedAt)
+            // 一覧の取得中に返信などで取得し直した詳細は、一覧より新しいので残す
+            pr.updatedAt >= cached.updatedAt &&
+            (cached.headRefOid !== pr.headRefOid || cached.updatedAt !== pr.updatedAt)
           ) {
-            detailCache.delete(pr.key)
+            discardDetail(pr.key)
           }
         }
 
@@ -533,7 +582,8 @@ export default function activate(orca: OrcaWorkerApi): void {
             autoAssignSelf: settings.autoAssignSelf,
             autoAiCheck: settings.autoAiCheck,
             allowAutoActions,
-            existingAnalyses: latestAnalyses
+            existingAnalyses: latestAnalyses,
+            fetchStartedAt
           })
           diff.newNotifications = attachCommentPreviews(diff.newNotifications, commentPreviews)
 
@@ -579,6 +629,9 @@ export default function activate(orca: OrcaWorkerApi): void {
 
         for (const pr of committedDiff.prsNeedingAiCheck) {
           enqueueAiCheck(pr.key, false)
+        }
+        for (const { prKey, commentIds, since } of committedDiff.newCommentsOnMyPrs) {
+          enqueueCommentAdvice(prKey, commentIds.map(toDetectedId), since)
         }
 
         isSyncing = false
@@ -703,14 +756,13 @@ export default function activate(orca: OrcaWorkerApi): void {
           const detail = await fetchDetailDeduped(next.prKey, true)
           detailForFailure = detail
 
-          const [viewerLogin, notionCacheSnapshot] = await Promise.all([
-            readStoredJson<string>(STORAGE_KEYS.VIEWER, ''),
-            readStoredJson<Record<string, NotionTicketSummary>>(STORAGE_KEYS.NOTION_CACHE, {})
-          ])
+          const notionCacheSnapshot = await readStoredJson<Record<string, NotionTicketSummary>>(
+            STORAGE_KEYS.NOTION_CACHE,
+            {}
+          )
 
           const { result, updatedNotionCache } = await ai.analyzePullRequest({
             detail,
-            viewerLogin,
             settings,
             cachedNotionByUrl: notionCacheSnapshot,
             refreshNotion: next.refreshNotion,
@@ -723,23 +775,17 @@ export default function activate(orca: OrcaWorkerApi): void {
           const verdictLabel = formatVerdictBadgeLabel(result.overallVerdict.verdict)
           const shouldAlertUnread =
             result.overallVerdict.verdict === 'critical_defect' ||
-            result.overallVerdict.verdict === 'not_approvable' ||
-            result.commentEvaluations.some((c) => c.validity === 'valid_must_fix')
+            result.overallVerdict.verdict === 'not_approvable'
 
           const actorLabel =
             settings.analystCli === 'codex' ? 'Opus×Codex×Gemini' : 'Opus×Gemini'
 
           await withStorageLock(async () => {
-            const [latestAnalyses, latestNotion, latestTracker, latestNotifications] =
-              await Promise.all([
-                readStoredJson<Record<string, AiPrAnalysisResult>>(STORAGE_KEYS.ANALYSES, {}),
-                readStoredJson<Record<string, NotionTicketSummary>>(STORAGE_KEYS.NOTION_CACHE, {}),
-                readStoredJson<PersistedTrackerState>(STORAGE_KEYS.TRACKER, {
-                  initialized: true,
-                  seenByPr: {}
-                }),
-                readStoredJson<NotificationItem[]>(STORAGE_KEYS.NOTIFICATIONS, [])
-              ])
+            const [latestAnalyses, latestNotion, latestNotifications] = await Promise.all([
+              readStoredJson<Record<string, AiPrAnalysisResult>>(STORAGE_KEYS.ANALYSES, {}),
+              readStoredJson<Record<string, NotionTicketSummary>>(STORAGE_KEYS.NOTION_CACHE, {}),
+              readStoredJson<NotificationItem[]>(STORAGE_KEYS.NOTIFICATIONS, [])
+            ])
 
             const mergedAnalyses = pruneRecordByTimestamp(
               { ...latestAnalyses, [next.prKey]: result },
@@ -752,13 +798,6 @@ export default function activate(orca: OrcaWorkerApi): void {
               (v) => v.fetchedAt,
               MAX_NOTION_CACHE_ENTRIES
             )
-
-            if (latestTracker.seenByPr[next.prKey]) {
-              latestTracker.seenByPr[next.prKey] = {
-                ...latestTracker.seenByPr[next.prKey],
-                lastAiSignature: buildAiSignature(detail.summary)
-              }
-            }
 
             const aiNotification: NotificationItem = {
               id: `notif:${next.prKey}:ai:${Date.now()}`,
@@ -776,7 +815,6 @@ export default function activate(orca: OrcaWorkerApi): void {
             await Promise.all([
               orca.storage.set(STORAGE_KEYS.ANALYSES, mergedAnalyses),
               orca.storage.set(STORAGE_KEYS.NOTION_CACHE, mergedNotion),
-              orca.storage.set(STORAGE_KEYS.TRACKER, latestTracker),
               orca.storage.set(
                 STORAGE_KEYS.NOTIFICATIONS,
                 [aiNotification, ...latestNotifications].slice(0, 120)
@@ -839,6 +877,224 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     } finally {
       isProcessingAiQueue = false
+    }
+  }
+
+  async function readCommentAdvice(prKey: string): Promise<PrCommentAdviceState> {
+    const stored = await readStoredJson<Record<string, StoredCommentAdvice>>(
+      STORAGE_KEYS.COMMENT_ADVICE,
+      {}
+    )
+    return {
+      advices: stored[prKey]?.advices ?? {},
+      failures: stored[prKey]?.failures ?? {},
+      replyTargets: stored[prKey]?.replyTargets ?? {},
+      pendingIds: [
+        ...(adviceQueue.get(prKey)?.ids ?? []),
+        ...(runningAdvice?.prKey === prKey ? runningAdvice.ids : [])
+      ]
+    }
+  }
+
+  /** 分析の結果・失敗・返信先を、保存済みの内容に追加する。解決した失敗（resolvedIds）は消す。 */
+  async function saveCommentAdvice(
+    prKey: string,
+    update: {
+      advices?: Record<string, CommentAdvice>
+      failures?: Record<string, string>
+      replyTargets?: Record<string, string>
+      resolvedIds?: string[]
+    }
+  ): Promise<void> {
+    await withStorageLock(async () => {
+      const stored = await readStoredJson<Record<string, StoredCommentAdvice>>(
+        STORAGE_KEYS.COMMENT_ADVICE,
+        {}
+      )
+      const failures = { ...stored[prKey]?.failures, ...update.failures }
+      for (const id of update.resolvedIds ?? []) delete failures[id]
+      // 分析し直した結果も含めて、新しい順に並べる
+      const advices = { ...update.advices, ...stored[prKey]?.advices, ...update.advices }
+      const entry: StoredCommentAdvice = {
+        advices: takeStorable(Object.entries(advices)),
+        failures,
+        replyTargets: { ...stored[prKey]?.replyTargets, ...update.replyTargets },
+        updatedAt: Date.now()
+      }
+      await orca.storage.set(
+        STORAGE_KEYS.COMMENT_ADVICE,
+        pruneRecordByTimestamp(
+          { ...stored, [prKey]: entry },
+          (v) => v.updatedAt,
+          MAX_STORED_ANALYSES
+        )
+      )
+    })
+  }
+
+  /** コメントの分析の状態が変わったことを、パネルとステータスバーに反映する。 */
+  async function publishCommentAdvice(prKey: string): Promise<void> {
+    orca.panels.post('advice.updated', { prKey })
+    try {
+      await buildSnapshot()
+    } catch (err) {
+      logAdviceError('コメントの分析の状態の表示エラー', prKey, err)
+    }
+  }
+
+  function logAdviceError(label: string, prKey: string, err: unknown): string {
+    const msg = safeShortText(err instanceof Error ? err.message : String(err), 380)
+    orca.log(`${label} (${prKey}): ${msg}`)
+    return msg
+  }
+
+  function enqueueCommentAdvice(prKey: string, ids: string[], since = Infinity): void {
+    const queued = adviceQueue.get(prKey)
+    adviceQueue.set(prKey, {
+      ids: new Set([...(queued?.ids ?? []), ...ids]),
+      since: Math.min(queued?.since ?? Infinity, since)
+    })
+    adviceDrain ??= drainAdviceQueue()
+  }
+
+  // 呼び出し元は待たないので、例外を投げると worker が終了する。保存や表示の更新に失敗しても、残りの依頼を続ける
+  async function drainAdviceQueue(): Promise<void> {
+    try {
+      while (adviceQueue.size > 0 && !abortController.signal.aborted) {
+        const [prKey, request] = [...adviceQueue][0]
+        adviceQueue.delete(prKey)
+        const current = { prKey, ...request }
+        runningAdvice = current
+        try {
+          await analyzeRequestedComments(current)
+        } catch (err) {
+          if (abortController.signal.aborted) return
+          const msg = logAdviceError('コメントの分析エラー', prKey, err)
+          await saveCommentAdvice(prKey, {
+            failures: Object.fromEntries([...current.ids].map((id) => [id, msg]))
+          }).catch((saveErr) => logAdviceError('コメントの分析の失敗の保存エラー', prKey, saveErr))
+        } finally {
+          runningAdvice = null
+        }
+        await publishCommentAdvice(prKey)
+      }
+    } finally {
+      adviceDrain = null
+    }
+  }
+
+  async function analyzeRequestedComments(
+    current: AdviceRequest & { prKey: string }
+  ): Promise<void> {
+    const { prKey, ids, since } = current
+    const { signal } = abortController
+    const detail = await fetchDetailDeduped(prKey, true)
+    const saved = await readCommentAdvice(prKey)
+    const targets = listAdviceTargets(detail, saved).filter(
+      (t) =>
+        !t.isReplied &&
+        (t.refIds.some((id) => ids.has(id)) ||
+          (t.autoDetectableAt !== null && t.autoDetectableAt > since)) &&
+        saved.advices[t.id]?.lastCommentId !== t.lastCommentId
+    )
+    const batch = targets.slice(0, MAX_ADVICE_TARGETS_PER_ROUND)
+    const rest = targets.slice(MAX_ADVICE_TARGETS_PER_ROUND)
+    current.ids = new Set(batch.map((t) => t.id))
+    if (rest.length > 0) {
+      enqueueCommentAdvice(
+        prKey,
+        rest.map((t) => t.id)
+      )
+    }
+    await publishCommentAdvice(prKey)
+    if (batch.length === 0) return
+
+    const [settings, cachedNotionByUrl, clones] = await Promise.all([
+      readSettings(),
+      readStoredJson<Record<string, NotionTicketSummary>>(STORAGE_KEYS.NOTION_CACHE, {}),
+      listLocalClones()
+    ])
+    const notionTickets = await ai.loadNotionTickets({
+      urls: detail.summary.notionUrls,
+      cachedNotionByUrl,
+      settings,
+      signal
+    })
+    // このあとの分析に失敗しても、取得したチケットを使い回せるように、先に保存する
+    await withStorageLock(async () => {
+      const latest = await readStoredJson<Record<string, NotionTicketSummary>>(
+        STORAGE_KEYS.NOTION_CACHE,
+        {}
+      )
+      await orca.storage.set(
+        STORAGE_KEYS.NOTION_CACHE,
+        pruneRecordByTimestamp(
+          { ...latest, ...Object.fromEntries(notionTickets.map((t) => [t.url, t])) },
+          (v) => v.fetchedAt,
+          MAX_NOTION_CACHE_ENTRIES
+        )
+      )
+    })
+
+    const results = await analyzeComments({
+      ai,
+      runner,
+      detail,
+      targets: batch,
+      notionTickets,
+      settings,
+      clonePath:
+        clones.find((c) => c.repo.toLowerCase() === detail.summary.repo.toLowerCase())?.path ??
+        null,
+      signal
+    })
+    await saveCommentAdvice(prKey, {
+      advices: results,
+      resolvedIds: batch.flatMap((t) => t.refIds)
+    })
+  }
+
+  /** GitHub への投稿が済んだあとに、詳細と一覧を取得し直す。 */
+  async function refreshAfterPosting(
+    prKey: string
+  ): Promise<Pick<PostedReply, 'detail' | 'snapshot' | 'refreshWarning'>> {
+    discardDetail(prKey)
+    try {
+      const [detail, snapshot] = await Promise.all([
+        fetchDetailDeduped(prKey, true),
+        syncFromGitHub({ forceFresh: true })
+      ])
+      return { detail: boundDetailPatchesForIpc(detail, DETAIL_PATCH_BUDGET_BYTES), snapshot }
+    } catch (err) {
+      const refreshWarning = safeShortText(err instanceof Error ? err.message : String(err), 200)
+      return { detail: null, snapshot: null, refreshWarning }
+    }
+  }
+
+  /** 返信を投稿し、最新の状態を返す。同じ clientRequestId では 1 回だけ post を実行する。 */
+  async function postReplyOnce(
+    { prKey, clientRequestId }: { prKey: string; clientRequestId: string },
+    post: () => Promise<Pick<PostedReply, 'resolveError'>>
+  ): Promise<PostedReply> {
+    const key = `${prKey}::${clientRequestId}`
+    const previous = replyPosts.get(key)
+    const posting = previous ?? post()
+    replyPosts.set(key, posting)
+    try {
+      const { resolveError } = await posting
+      const refreshed = await refreshAfterPosting(prKey)
+      // ほかのパネルに残っている、返信のボタンを更新する
+      orca.panels.post('advice.updated', { prKey })
+      return {
+        ...refreshed,
+        ...(previous ? { alreadyPosted: true as const } : {}),
+        ...(resolveError ? { resolveError } : {}),
+        advice: await readCommentAdvice(prKey).catch(() => null)
+      }
+    } catch (err) {
+      // 投稿に失敗したときは、同じ内容でもう一度送信できるようにする
+      replyPosts.delete(key)
+      throw err
     }
   }
 
@@ -1073,7 +1329,20 @@ export default function activate(orca: OrcaWorkerApi): void {
       detail: boundDetailPatchesForIpc(detail, DETAIL_PATCH_BUDGET_BYTES),
       analysis: analyses[prKey] ?? null,
       job: activeJobs[prKey] ?? null,
+      // パネルは、この応答を受け取るまでに届いた advice.updated を無視する。
+      // 応答に古い状態が入らないように、ほかの待ち時間のあとに読む
+      advice: await readCommentAdvice(prKey),
       snapshot
+    }
+  })
+
+  orca.panels.handle('pr.getCommentAdvice', async ({ prKey }) => {
+    // 返信のあとに詳細を取得し直せなかったときは、ここで取得する。
+    // 古い詳細のままだと、ほかのパネルに、返信済みのコメントへ返信するボタンが残るため
+    const detail = await fetchDetailDeduped(prKey).catch(() => null)
+    return {
+      detail: detail && boundDetailPatchesForIpc(detail, DETAIL_PATCH_BUDGET_BYTES),
+      advice: await readCommentAdvice(prKey)
     }
   })
 
@@ -1091,7 +1360,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('pr.assignSelf', async ({ prKey }) => {
     await gh.assignSelf(prKey)
-    detailCache.delete(prKey)
+    discardDetail(prKey)
     const snapshot = await syncFromGitHub({ forceFresh: true })
     return { snapshot }
   })
@@ -1147,7 +1416,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!markReady) throw err
       // レビュアーのセットに失敗した場合と、gh pr ready がタイムアウトした場合は、Draft の解除が GitHub に反映されていることがある。
       // 一覧に Draft のまま残らないよう、同期してから例外を投げる
-      detailCache.delete(prKey)
+      discardDetail(prKey)
       await syncFromGitHub({ forceFresh: true })
       if (!isOpened) throw err
       throw new Error(
@@ -1155,7 +1424,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       )
     }
 
-    detailCache.delete(prKey)
+    discardDetail(prKey)
     const snapshot = await syncFromGitHub({ forceFresh: true })
     let freshDetail: PrDetailData | null = null
     try {
@@ -1185,7 +1454,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     const { added, removed } = await gh.updateReviewRequests(prKey, add, remove, excludeAdd)
-    detailCache.delete(prKey)
+    discardDetail(prKey)
     const snapshot = await syncFromGitHub({ forceFresh: true })
     let freshDetail: PrDetailData | null = null
     try {
@@ -1262,19 +1531,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
       const reqDedupeKey = clientRequestId ? `${prKey}::${clientRequestId}` : ''
       if (reqDedupeKey && committedSubmitIds.has(reqDedupeKey)) {
-        let detail: PrDetailData | null = null
-        let snapshot: DashboardSnapshot | null = null
-        try {
-          const [freshDet, freshSnap] = await Promise.all([
-            fetchDetailDeduped(prKey, true),
-            syncFromGitHub({ forceFresh: true })
-          ])
-          detail = boundDetailPatchesForIpc(freshDet, DETAIL_PATCH_BUDGET_BYTES)
-          snapshot = freshSnap
-        } catch {
-          // 既に mutation 自体は成功済み
-        }
-        return { submitted: true, detail, snapshot }
+        return { submitted: true, ...(await refreshAfterPosting(prKey)) }
       }
 
       // インライン指摘を含む場合は最新の headRefOid と差分に対して行位置を検証する
@@ -1366,33 +1623,13 @@ export default function activate(orca: OrcaWorkerApi): void {
         committedSubmitIds.set(reqDedupeKey, Date.now())
       }
 
-      detailCache.delete(prKey)
-      let detail: PrDetailData | null = null
-      let snapshot: DashboardSnapshot | null = null
-      let refreshWarning: string | undefined
-      try {
-        const [freshDetail, freshSnapshot] = await Promise.all([
-          fetchDetailDeduped(prKey, true),
-          syncFromGitHub({ forceFresh: true })
-        ])
-        detail = boundDetailPatchesForIpc(freshDetail, DETAIL_PATCH_BUDGET_BYTES)
-        snapshot = freshSnapshot
-      } catch (err) {
-        refreshWarning = safeShortText(err instanceof Error ? err.message : String(err), 200)
-      }
-
-      return {
-        submitted: true,
-        ...(refreshWarning ? { refreshWarning } : {}),
-        detail,
-        snapshot
-      }
+      return { submitted: true, ...(await refreshAfterPosting(prKey)) }
     }
   )
 
   orca.panels.handle('pr.setThreadResolved', async ({ prKey, threadId, resolved }) => {
     await gh.setThreadResolved(threadId, resolved)
-    detailCache.delete(prKey)
+    discardDetail(prKey)
     const [detail, snapshot] = await Promise.all([
       fetchDetailDeduped(prKey, true),
       syncFromGitHub({ forceFresh: true })
@@ -1403,32 +1640,24 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  orca.panels.handle('pr.postComment', async ({ prKey, body }) => {
-    const formattedBody = formatJapanesePrComment(body)
-    await gh.postGeneralComment(prKey, formattedBody)
-    detailCache.delete(prKey)
-    const [detail, snapshot] = await Promise.all([
-      fetchDetailDeduped(prKey, true),
-      syncFromGitHub({ forceFresh: true })
-    ])
-    return {
-      detail: boundDetailPatchesForIpc(detail, DETAIL_PATCH_BUDGET_BYTES),
-      snapshot
-    }
+  orca.panels.handle('pr.postComment', async (input) => {
+    const { prKey, body, replyToId } = input
+    return await postReplyOnce(input, async () => {
+      const postedId = await gh.postGeneralComment(prKey, formatJapanesePrComment(body))
+      if (replyToId && postedId) {
+        await saveCommentAdvice(prKey, { replyTargets: { [postedId]: replyToId } }).catch((err) =>
+          logAdviceError('返信した相手の保存エラー', prKey, err)
+        )
+      }
+      return {}
+    })
   })
 
-  orca.panels.handle('pr.replyToThread', async ({ prKey, threadId, body, resolveThread }) => {
-    const formattedBody = formatJapanesePrComment(body)
-    await gh.replyToReviewThread(threadId, formattedBody, resolveThread)
-    detailCache.delete(prKey)
-    const [detail, snapshot] = await Promise.all([
-      fetchDetailDeduped(prKey, true),
-      syncFromGitHub({ forceFresh: true })
-    ])
-    return {
-      detail: boundDetailPatchesForIpc(detail, DETAIL_PATCH_BUDGET_BYTES),
-      snapshot
-    }
+  orca.panels.handle('pr.replyToThread', async (input) => {
+    const { threadId, body, resolveThread } = input
+    return await postReplyOnce(input, () =>
+      gh.replyToReviewThread(threadId, formatJapanesePrComment(body), resolveThread)
+    )
   })
 
   orca.panels.handle('pr.runAiCheck', async ({ prKey, refreshNotion }) => {
@@ -1436,6 +1665,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     const snapshot = await buildSnapshot()
     orca.panels.post('dashboard.updated', { snapshot })
     return { job }
+  })
+
+  orca.panels.handle('pr.analyzeComment', async ({ prKey, targetId }) => {
+    enqueueCommentAdvice(prKey, [targetId])
+    await publishCommentAdvice(prKey)
+    return { ok: true as const }
   })
 
   orca.panels.handle('presets.save', async ({ preset }) => {
@@ -1546,11 +1781,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     initialTimer.unref?.()
   }
 
-  activeTeardown = () => {
+  activeTeardown = async () => {
     abortController.abort()
     settingsSub.dispose()
     if (initialTimer) clearTimeout(initialTimer)
     if (pollTimer) clearInterval(pollTimer)
+    // 中断した分析が、PR のコードの一時コピーを削除し終わるまで待つ
+    await adviceDrain
   }
 }
 
@@ -1581,10 +1818,20 @@ function pruneRecordByTimestamp<T>(
   getTime: (val: T) => number,
   maxEntries: number
 ): Record<string, T> {
-  const entries = Object.entries(record)
-  if (entries.length <= maxEntries) return record
-  entries.sort((a, b) => getTime(b[1]) - getTime(a[1]))
-  return Object.fromEntries(entries.slice(0, maxEntries))
+  const newestFirst = Object.entries(record).sort((a, b) => getTime(b[1]) - getTime(a[1]))
+  return takeStorable(newestFirst.slice(0, maxEntries))
+}
+
+/** 新しい順に並べた entries を、orca.storage.set で保存できるサイズに収まるところまで残す。先頭は必ず残す。 */
+function takeStorable<T>(newestFirst: [string, T][]): Record<string, T> {
+  const kept: [string, T][] = []
+  let usedBytes = 0
+  for (const entry of newestFirst) {
+    usedBytes += utf8ByteLength(JSON.stringify(entry))
+    if (kept.length > 0 && usedBytes > MAX_STORED_VALUE_BYTES) break
+    kept.push(entry)
+  }
+  return Object.fromEntries(kept)
 }
 
 function formatVerdictBadgeLabel(

@@ -17,12 +17,16 @@ import {
 import { formatJapanesePrComment } from './japanese-format'
 import { renderSafeMarkdownHtml } from './markdown-lite'
 import {
+  adviceKindInfo,
+  type AdviceChoice,
+  type AdviceView,
+  buildAdviceViews,
   buildCardReviewerRowModel,
+  buildCommentExcerpt,
   buildFallbackAvatarDataUri,
   buildPrActivityTimeline,
   type PrTimelineItem,
   ciBadgeInfo,
-  commentValidityBadgeInfo,
   computeTabBadges,
   countInboxTogglePrs,
   filterInboxPrs,
@@ -34,6 +38,8 @@ import {
   isAuthorSelfExplanatoryThread,
   isAutomatedBotLogin,
   isAutomatedBotReviewer,
+  isPanelRequestTimeout,
+  isRepliedByViewer,
   type LeftTab,
   type TabBadge,
   matchingPresetsForRepo,
@@ -63,15 +69,17 @@ import {
   type SyntaxLanguage
 } from './syntax-highlight'
 import type {
-  AiCommentEvaluation,
   AiFinding,
   AiInlineNote,
   AiJobState,
   AiPrAnalysisResult,
+  CommentAdvice,
   DashboardSnapshot,
   NotificationItem,
   PendingReviewCommentItem,
+  PostedReply,
   PrChangedFile,
+  PrCommentAdviceState,
   PrDetailData,
   PrReviewThread,
   PrSummaryCard,
@@ -148,6 +156,10 @@ type OpenedNotification = {
   targetFlashAt: number | null
 }
 
+type AdviceEdit = { choice?: AdviceChoice } & Partial<
+  Pick<CommentAdvice, 'plan' | 'replyWhenFixed' | 'replyWhenNotFixed'>
+>
+
 // 同じパネルを複数開いているときに、自分が送信した ui.prSelected を見分けるための ID
 const VIEW_ID = Math.random().toString(36).slice(2)
 
@@ -189,6 +201,7 @@ const state = {
   detail: null as PrDetailData | null,
   analysis: null as AiPrAnalysisResult | null,
   job: null as AiJobState | null,
+  advice: null as PrCommentAdviceState | null,
 
   activeDiffFile: '',
   loadingPatchFile: null as string | null,
@@ -223,13 +236,20 @@ const state = {
 
   threadReplyDrafts: {} as Record<string, string>,
   threadResolveFlags: {} as Record<string, boolean>,
+  // 分析の結果のうち、利用者が選び直した対応と書き換えた欄だけを持つ。分析し直したときに、ほかの欄は新しい内容にするため。
+  // キーは AdviceTarget の roundId
+  adviceEdits: {} as Record<string, AdviceEdit>,
+  // 返信を投稿したが、返信が反映された詳細を取得できていない枠の roundId。もう一度返信できないようにする
+  repliedRoundIds: new Set<string>(),
+  // 送信したが、投稿できたことを確認できていない返信。キーは postReply の draftKey
+  unconfirmedReplies: {} as Record<string, { body: string; clientRequestId: string }>,
 
   timelineAuthorFilter: null as string | null,
   timelineSortOrder: 'asc' as 'asc' | 'desc',
   openTimelineReplyThreadId: null as string | null,
   // 解決済みスレッドは件数が多く未解決の指摘を埋もれさせるため、既定では隠す
   showResolvedInTimeline: false,
-  expandedTimelineThreadIds: new Set<string>(),
+  expandedTimelineIds: new Set<string>(),
   pendingSubmitRequestIdByPr: {} as Record<string, string>,
 
   presetEditId: '',
@@ -916,10 +936,14 @@ function locateOpenedNotification(opened: OpenedNotification, detail: PrDetailDa
       }
       return
     }
-    // 返信は既定で折りたたんでいるため、対象の返信があるスレッドを開く
+    // 返信と、返信済みのコメントは既定で折りたたんでいるため、対象を含むものを開く
+    for (const id of commentIds) state.expandedTimelineIds.add(id)
     for (const thread of detail.reviewThreads) {
-      if (thread.comments.slice(1).some((c) => commentIds.includes(c.id))) {
-        state.expandedTimelineThreadIds.add(thread.id)
+      const hiddenComments = isRepliedByViewer(thread, state.snapshot?.viewerLogin ?? '')
+        ? thread.comments
+        : thread.comments.slice(1)
+      if (hiddenComments.some((c) => commentIds.includes(c.id))) {
+        state.expandedTimelineIds.add(thread.id)
       }
     }
   } else if (!isAiVerdictNotification(opened.item) || !state.analysis) {
@@ -1018,6 +1042,7 @@ async function openPrDetail(
     state.detail = null
     state.analysis = null
     state.job = null
+    state.advice = null
     state.activeDiffFile = ''
     state.collapsedDiffDirs.clear()
     state.collapsedDiffFiles.clear()
@@ -1029,7 +1054,7 @@ async function openPrDetail(
     state.timelineAuthorFilter = null
     state.openTimelineReplyThreadId = null
     state.showResolvedInTimeline = false
-    state.expandedTimelineThreadIds.clear()
+    state.expandedTimelineIds.clear()
     state.mediumPane = options?.reveal ? 'diff' : 'summary'
   }
   const notification = options?.notification
@@ -1089,6 +1114,7 @@ async function openPrDetail(
     state.detail = res.detail
     state.analysis = res.analysis
     state.job = res.job
+    state.advice = res.advice
     // 取得中に別の通知を開いたときは、その通知のために取得した詳細で探す
     if (opened && opened === state.openedNotification) locateOpenedNotification(opened, res.detail)
 
@@ -1483,6 +1509,7 @@ async function handleRefresh(): Promise<void> {
         state.detail = det.detail
         state.analysis = det.analysis
         state.job = det.job
+        state.advice = det.advice
       }
     }
   } catch (err) {
@@ -1743,32 +1770,60 @@ async function handleSubmitBatchReview(): Promise<void> {
   }
 }
 
-async function handlePostGeneralComment(): Promise<void> {
-  const det = state.detail
-  if (!det) return
-  const prKey = det.summary.key
-  const body = (state.generalCommentDraftsByPr[prKey] || '').trim()
-  if (!body) return
+/** コメントの分析の枠から送信する返信。 */
+type AdviceReply = { targetId: string; roundId: string; body: string }
 
-  const actionKey = `post-comment:${prKey}`
-  if (!beginExclusiveAction(actionKey, '投稿中...')) return
+/** 返信かコメントを投稿し、最新の状態を表示する。onPosted では、入力欄を片付けて、表示するメッセージを返す。 */
+async function postReply(params: {
+  prKey: string
+  actionKey: string
+  // 入力欄ごとのキー。同じ入力欄の同じ内容の送信を、再送とみなす
+  draftKey: string
+  body: string
+  busyLabel: string
+  failureLabel: string
+  request: (clientRequestId: string) => Promise<PostedReply>
+  onPosted: (res: PostedReply) => string
+}): Promise<void> {
+  const { prKey, actionKey, draftKey, body } = params
+  if (!beginExclusiveAction(actionKey, params.busyLabel)) return
+  // 前回の送信で投稿を確認できず、内容が同じなら、同じ ID で再送する。GitHub に投稿済みのときに、二重に投稿しないため。
+  // 投稿に失敗していた場合は、worker が同じ ID でもう一度投稿する
+  const unconfirmed = state.unconfirmedReplies[draftKey]
+  const clientRequestId =
+    unconfirmed?.body === body
+      ? unconfirmed.clientRequestId
+      : `reply:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`
+  state.unconfirmedReplies[draftKey] = { body, clientRequestId }
   render()
   try {
-    const res = await orca.plugin.request(
-      'pr.postComment',
-      { prKey, body },
-      { timeoutMs: 90_000 }
-    )
-    applySnapshot(res.snapshot)
-    state.generalCommentDraftsByPr[prKey] = ''
+    const res = await params.request(clientRequestId)
+    delete state.unconfirmedReplies[draftKey]
+    if (res.snapshot) applySnapshot(res.snapshot)
     if (state.selectedPrKey === prKey) {
-      state.detail = res.detail
+      if (res.detail) state.detail = res.detail
+      if (res.advice) state.advice = res.advice
     }
-    state.banner = { tone: 'success', message: '全体コメントを投稿しました' }
+    const postedMessage = params.onPosted(res)
+    const message = res.alreadyPosted
+      ? '前回の送信で、すでに投稿されていました'
+      : postedMessage
+    const warnings = [
+      ...(res.resolveError ? [`Resolve には失敗しました: ${res.resolveError}`] : []),
+      ...(res.refreshWarning ? [`最新の状態を取得できませんでした: ${res.refreshWarning}`] : [])
+    ]
+    state.banner = {
+      tone: warnings.length > 0 ? 'warning' : 'success',
+      message: warnings.length > 0 ? `${message}（${warnings.join(' / ')}）` : message
+    }
   } catch (err) {
+    const errText = err instanceof Error ? err.message : String(err)
+    const resendNote = isPanelRequestTimeout(err)
+      ? '（同じ内容でもう一度送信しても、二重には投稿されません）'
+      : ''
     state.banner = {
       tone: 'danger',
-      message: `コメント投稿失敗: ${err instanceof Error ? err.message : String(err)}`
+      message: `${params.failureLabel}: ${errText}${resendNote}`
     }
   } finally {
     endExclusiveAction(actionKey)
@@ -1776,43 +1831,150 @@ async function handlePostGeneralComment(): Promise<void> {
   }
 }
 
-async function handleReplyThread(threadId: string): Promise<void> {
-  const det = state.detail
-  const body = (state.threadReplyDrafts[threadId] || '').trim()
-  if (!det || !body) return
-  const targetKey = det.summary.key
+/**
+ * 利用者が入力欄を空にしたら、同じ文面の次の送信を、再送ではなく新しい投稿として扱う。
+ * 送信中はタイムアウトすることがあり、そのあとの再送と区別できないので、何もしない。
+ * 通常の入力欄では、draftKey と actionKey は同じ値なので、送信中かどうかも draftKey で判定する。
+ */
+function forgetUnconfirmedReplyIfEmpty(draftKey: string, value: string): void {
+  if (!value.trim() && !isActionPending(draftKey)) delete state.unconfirmedReplies[draftKey]
+}
+
+/** 返信した枠の入力内容を消し、カードを折りたたむ。 */
+function clearAdviceReply({ targetId, roundId }: AdviceReply, res: PostedReply): void {
+  delete state.adviceEdits[roundId]
+  state.expandedTimelineIds.delete(targetId)
+  // 返信が反映された詳細を取得できたときは記録しない。GitHub で返信を削除したあとに、もう一度返信できるようにするため
+  const isReflected =
+    res.detail &&
+    res.advice &&
+    buildAdviceViews(res.detail, res.advice).get(targetId)?.status !== 'analyzed'
+  if (!isReflected) state.repliedRoundIds.add(roundId)
+}
+
+/** adviceReply を省略すると、画面の下の入力欄の内容を投稿する。 */
+async function handlePostGeneralComment(adviceReply?: AdviceReply): Promise<void> {
+  const prKey = state.detail?.summary.key
+  if (!prKey) return
+  const body = (adviceReply?.body ?? state.generalCommentDraftsByPr[prKey] ?? '').trim()
+  if (!body) return
+
+  await postReply({
+    prKey,
+    actionKey: adviceReply ? `reply-comment:${adviceReply.targetId}` : `post-comment:${prKey}`,
+    draftKey: adviceReply?.roundId ?? `post-comment:${prKey}`,
+    body,
+    busyLabel: '投稿中...',
+    failureLabel: 'コメント投稿失敗',
+    request: (clientRequestId) =>
+      orca.plugin.request(
+        'pr.postComment',
+        {
+          prKey,
+          clientRequestId,
+          body,
+          ...(adviceReply ? { replyToId: adviceReply.targetId } : {})
+        },
+        { timeoutMs: 90_000 }
+      ),
+    onPosted: (res) => {
+      if (adviceReply) clearAdviceReply(adviceReply, res)
+      else state.generalCommentDraftsByPr[prKey] = ''
+      return '全体コメントを投稿しました'
+    }
+  })
+}
+
+/** adviceReply を省略すると、通常の返信欄の内容を送信する。 */
+async function handleReplyThread(threadId: string, adviceReply?: AdviceReply): Promise<void> {
+  const prKey = state.detail?.summary.key
+  const body = (adviceReply?.body ?? state.threadReplyDrafts[threadId] ?? '').trim()
+  if (!prKey || !body) return
   const resolveThread = Boolean(state.threadResolveFlags[threadId])
 
-  const actionKey = `reply-thread:${threadId}`
-  if (!beginExclusiveAction(actionKey, '送信中...')) return
-  render()
+  await postReply({
+    prKey,
+    actionKey: `reply-thread:${threadId}`,
+    draftKey: adviceReply?.roundId ?? `reply-thread:${threadId}`,
+    body,
+    busyLabel: '送信中...',
+    failureLabel: '返信失敗',
+    request: (clientRequestId) =>
+      orca.plugin.request(
+        'pr.replyToThread',
+        { prKey, clientRequestId, threadId, body, resolveThread },
+        { timeoutMs: 90_000 }
+      ),
+    onPosted: (res) => {
+      if (adviceReply) clearAdviceReply(adviceReply, res)
+      else state.threadReplyDrafts[threadId] = ''
+      if (state.openTimelineReplyThreadId === threadId) state.openTimelineReplyThreadId = null
+      state.expandedTimelineIds.delete(threadId)
+      delete state.threadResolveFlags[threadId]
+      return resolveThread && !res.resolveError
+        ? 'スレッドに返信し Resolve しました'
+        : 'スレッドに返信しました'
+    }
+  })
+}
+
+/** 表示中の PR の、コメントの分析の状態と、分析の前に取得し直した詳細を反映する。 */
+async function refreshCommentAdvice(prKey: string): Promise<void> {
+  if (state.selectedPrKey !== prKey) return
   try {
-    const res = await orca.plugin.request(
-      'pr.replyToThread',
-      { prKey: targetKey, threadId, body, resolveThread },
+    const { advice, detail } = await orca.plugin.request(
+      'pr.getCommentAdvice',
+      { prKey },
       { timeoutMs: 90_000 }
     )
-    applySnapshot(res.snapshot)
-    if (state.selectedPrKey === targetKey) state.detail = res.detail
-    state.threadReplyDrafts[threadId] = ''
-    if (state.openTimelineReplyThreadId === threadId) {
-      state.openTimelineReplyThreadId = null
+    // 詳細の初回の取得中は、openPrDetail が表示の準備とあわせて設定する
+    if (state.selectedPrKey !== prKey || !state.detail) return
+    state.advice = advice
+    if (detail) {
+      // 大きなファイルの差分は、利用者が開いたときに読み込んでいる。
+      // commit が同じなら差分は変わらないので、読み込んだ差分が消えないように、表示中のものを残す
+      const isSameHead = detail.summary.headRefOid === state.detail.summary.headRefOid
+      state.detail = isSameHead ? { ...detail, files: state.detail.files } : detail
     }
-    // 返信した直後に自分の返信が折りたたまれて見えなくなるのを避けるため、返信一覧を開いておく
-    state.expandedTimelineThreadIds.add(threadId)
-    state.banner = {
-      tone: 'success',
-      message: resolveThread ? 'スレッドに返信し Resolve しました' : 'スレッドに返信しました'
-    }
+    requestRenderFromBackground()
+  } catch {
+    // 次に状態が変わったときか、PR を開き直したときに反映される
+  }
+}
+
+async function handleAnalyzeComment(targetId: string): Promise<void> {
+  const prKey = state.detail?.summary.key
+  const actionKey = `analyze-comment:${targetId}`
+  if (!prKey || !beginSharedAction(actionKey, '依頼中...')) return
+  render()
+  try {
+    await orca.plugin.request('pr.analyzeComment', { prKey, targetId })
   } catch (err) {
     state.banner = {
       tone: 'danger',
-      message: `返信失敗: ${err instanceof Error ? err.message : String(err)}`
+      message: `コメントの分析を開始できませんでした: ${err instanceof Error ? err.message : String(err)}`
     }
   } finally {
-    endExclusiveAction(actionKey)
+    endSharedAction(actionKey)
     render()
   }
+}
+
+/** コメント履歴を表示し、スレッドのカードまでスクロールする。 */
+function jumpToThreadAdvice(threadId: string): void {
+  state.lowerTab = 'conversation'
+  state.mediumPane = 'comments'
+  state.timelineAuthorFilter = null
+  // 通知から開いた直後は、描画のたびに通知の対象へスクロールする。移動した先から引き戻されないように止める
+  if (state.openedNotification) state.openedNotification.followsTarget = false
+  render()
+  const card = document.querySelector<HTMLElement>(`[data-tl-thread="${CSS.escape(threadId)}"]`)
+  const scroller = document.getElementById('lower-timeline-scroll')
+  if (!card || !scroller) return
+  scroller.scrollTop +=
+    card.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 12
+  card.classList.add('adv-focus')
+  window.setTimeout(() => card.classList.remove('adv-focus'), 1_600)
 }
 
 async function handleToggleThreadResolved(threadId: string, resolved: boolean): Promise<void> {
@@ -3067,9 +3229,10 @@ function renderDiffTreeNodesHtml(
 
 function renderInlineThreadHtml(
   thread: PrReviewThread,
-  evalMap: Map<string, AiCommentEvaluation>,
+  adviceViews: Map<string, AdviceView>,
   lang: SyntaxLanguage
 ): string {
+  const adviceView = adviceViews.get(thread.id)
   const draft = state.threadReplyDrafts[thread.id] ?? ''
   const resolveChecked = Boolean(state.threadResolveFlags[thread.id])
   const resolveKey = `resolve-thread:${thread.id}`
@@ -3116,34 +3279,17 @@ function renderInlineThreadHtml(
   }
 
   const commentsHtml = thread.comments
-    .map((c) => {
-      const ev = evalMap.get(c.id)
-      const validityBadge = ev ? commentValidityBadgeInfo(ev.validity) : null
-      return `
+    .map(
+      (c) => `
         <div style="display:flex;flex-direction:column;gap:5px;padding-bottom:6px;border-bottom:1px solid var(--border-subtle)">
           <div class="pr-card-top">
             <span class="author-inline">${renderAvatarImg(c.authorLogin)}<span>${esc(c.authorLogin)}</span></span>
             <span class="pr-repo-num">${esc(formatRelativeTime(c.createdAt))}</span>
           </div>
           <div class="md-prose">${renderSafeMarkdownHtml(c.body, lang)}</div>
-          ${
-            ev && validityBadge
-              ? `<div class="callout-box ${validityBadge.tone}">
-                  <div class="pr-card-top">
-                    <span class="pill ${validityBadge.tone}">AI妥当性: ${esc(validityBadge.label)}</span>
-                    ${
-                      ev.draftReply
-                        ? `<span class="badges-row">${flashPillHtml(`insert-reply:${ev.commentId}`, 'セットしました')}<button type="button" class="btn xs" data-action="insert-comment-reply" data-thread="${esc(thread.id)}" data-comment-id="${esc(ev.commentId)}">AI 返信案をセット</button></span>`
-                        : ''
-                    }
-                  </div>
-                  <div class="md-prose muted">${renderRichAiProseHtml(ev.rationale, lang)}</div>
-                </div>`
-              : ''
-          }
         </div>
       `
-    })
+    )
     .join('')
 
   return `
@@ -3168,8 +3314,9 @@ function renderInlineThreadHtml(
         </div>
       </div>
       ${commentsHtml}
+      ${renderAdviceBriefHtml(thread.id, adviceView, lang)}
       ${
-        thread.viewerCanReply !== false
+        thread.viewerCanReply !== false && !isReplyOnlyInAdvice(thread.id, adviceView)
           ? `
             <textarea class="textarea-input" rows="2" data-thread-input="${esc(thread.id)}" placeholder="スレッドへ返信...">${esc(draft)}</textarea>
             <div class="pr-card-top">
@@ -3210,9 +3357,7 @@ function renderCenterDiffColumnHtml(
 
   const prKey = detail.summary.key
   const stackItems = getStackForPr(prKey)
-  const evalMap = new Map<string, AiCommentEvaluation>(
-    (analysis?.commentEvaluations ?? []).map((e) => [e.commentId, e])
-  )
+  const adviceViews = getAdviceViews(detail)
 
   const notesByRowKey = new Map<string, AiInlineNote[]>()
   for (const n of inlineNotes) {
@@ -3302,12 +3447,12 @@ function renderCenterDiffColumnHtml(
           (t) => !t.isResolved && !selfNoteThreadIds.has(t.id)
         )
         if (unresolvedHere.length > 0) {
-          bodyHtml = `<div class="d-table">${unresolvedHere.map((t) => renderInlineThreadHtml(t, evalMap, lang)).join('')}</div>`
+          bodyHtml = `<div class="d-table">${unresolvedHere.map((t) => renderInlineThreadHtml(t, adviceViews, lang)).join('')}</div>`
         }
       } else {
         if (file.patchDeferred) {
           const threadsOnDeferred = fileThreads
-            .map((t) => renderInlineThreadHtml(t, evalMap, lang))
+            .map((t) => renderInlineThreadHtml(t, adviceViews, lang))
             .join('')
           bodyHtml = `
             <div style="padding:14px">
@@ -3317,7 +3462,7 @@ function renderCenterDiffColumnHtml(
           `
         } else if (file.patchChunks.length === 0) {
           const threadsOnBinary = fileThreads
-            .map((t) => renderInlineThreadHtml(t, evalMap, lang))
+            .map((t) => renderInlineThreadHtml(t, adviceViews, lang))
             .join('')
           bodyHtml = `
             <div style="padding:12px 14px" class="pr-repo-num">バイナリファイルまたは差分表示なしのファイルです。</div>
@@ -3397,7 +3542,7 @@ function renderCenterDiffColumnHtml(
                 return true
               })
               const threadsHtml = threadsHere
-                .map((t) => renderInlineThreadHtml(t, evalMap, lang))
+                .map((t) => renderInlineThreadHtml(t, adviceViews, lang))
                 .join('')
 
               // 4. 送信待ちスタックコメント
@@ -3478,7 +3623,7 @@ function renderCenterDiffColumnHtml(
           const unplacedList = fileThreads.filter((t) => !placedThreadIds.has(t.id))
           const outdatedHtml =
             unplacedList.length > 0
-              ? unplacedList.map((t) => renderInlineThreadHtml(t, evalMap, lang)).join('')
+              ? unplacedList.map((t) => renderInlineThreadHtml(t, adviceViews, lang)).join('')
               : ''
 
           bodyHtml = `<div class="d-table">${rowsHtml}${outdatedHtml}</div>`
@@ -3556,7 +3701,7 @@ function renderCenterDiffColumnHtml(
             orphanThreads.length > 0
               ? `<section class="d-file-card">
                   <header class="d-file-head"><strong>旧ファイルパス・差分外のスレッド (${orphanThreads.length}件)</strong></header>
-                  <div class="d-table">${orphanThreads.map((t) => renderInlineThreadHtml(t, evalMap, 'ruby')).join('')}</div>
+                  <div class="d-table">${orphanThreads.map((t) => renderInlineThreadHtml(t, adviceViews, 'ruby')).join('')}</div>
                 </section>`
               : ''
           }
@@ -3987,32 +4132,142 @@ function renderRightSummaryTabHtml(
   `
 }
 
-function renderAiValidityCalloutHtml(
-  ev: AiCommentEvaluation | undefined,
-  lang: SyntaxLanguage,
-  target: { threadId?: string }
+function getAdviceViews(detail: PrDetailData): Map<string, AdviceView> {
+  return state.advice ? buildAdviceViews(detail, state.advice) : new Map()
+}
+
+/**
+ * スレッドの返信欄を、分析の枠の中だけに表示するかを判定する。
+ * 分析が終わる前に通常の返信欄へ入力していたときは、その内容が消えたように見えないように、通常の返信欄も残す。
+ */
+function isReplyOnlyInAdvice(threadId: string, view: AdviceView | undefined): boolean {
+  return view?.status === 'analyzed' && !state.threadReplyDrafts[threadId]?.trim()
+}
+
+const ADVICE_BUSY_HTML = `<div class="adv-row" role="status"><span class="adv-busy">${spinnerLabelHtml('コメントを分析しています')}</span></div>`
+
+/** 差分ペインのスレッドに表示する要約。対応は、コメント履歴のカードでだけ決める。 */
+function renderAdviceBriefHtml(
+  threadId: string,
+  view: AdviceView | undefined,
+  lang: SyntaxLanguage
 ): string {
-  if (!ev) return ''
-  const badge = commentValidityBadgeInfo(ev.validity)
-  if (!badge) return ''
-  const insertButton = ev.draftReply
-    ? `<span class="badges-row">
-        ${flashPillHtml(`insert-reply:${ev.commentId}`, 'セットしました')}
-        ${
-          target.threadId
-            ? `<button type="button" class="btn xs" data-action="insert-comment-reply" data-thread="${esc(target.threadId)}" data-open-tl-reply="1" data-comment-id="${esc(ev.commentId)}">返信案をセット</button>`
-            : `<button type="button" class="btn xs" data-action="insert-comment-reply" data-general="1" data-comment-id="${esc(ev.commentId)}">返信案をセット</button>`
-        }
-      </span>`
-    : ''
+  if (view?.status === 'analyzing') {
+    return `<section class="advice brief">${ADVICE_BUSY_HTML}</section>`
+  }
+  if (view?.status !== 'analyzed' && view?.status !== 'replied') return ''
+  const isReplied = view.status === 'replied'
+  const badge = isReplied
+    ? { label: '返信済み', tone: 'success' }
+    : adviceKindInfo(view.advice.kind)
   return `
-    <div class="callout-box ${badge.tone}">
-      <div class="pr-card-top">
-        <span class="pill ${badge.tone}">AI妥当性: ${esc(badge.label)}</span>
-        ${insertButton}
+    <section class="advice brief">
+      <div class="adv-row">
+        <span class="pill ${badge.tone}">${esc(badge.label)}</span>
+        ${
+          isReplied
+            ? ''
+            : `<button type="button" class="btn" id="adv-jump-${esc(threadId)}" data-action="adv-jump" data-thread="${esc(threadId)}">対応を決める</button>`
+        }
       </div>
-      <div class="md-prose muted">${renderRichAiProseHtml(ev.rationale, lang)}</div>
-    </div>
+      <div class="sum">${renderRichAiProseHtml(view.advice.summary, lang)}</div>
+    </section>
+  `
+}
+
+/** コメント履歴のカードに表示する、分析の枠。thread は、全体コメントとレビューの総評のときは渡さない。 */
+function renderAdviceHtml(
+  targetId: string,
+  view: AdviceView | undefined,
+  lang: SyntaxLanguage,
+  thread?: PrTimelineItem
+): string {
+  if (!view) return ''
+  const id = esc(targetId)
+  const analyzeKey = `analyze-comment:${targetId}`
+  const analyzeButtonHtml = (label: string): string =>
+    `<button type="button" class="btn" id="adv-analyze-${id}" data-action="adv-analyze" data-target="${id}"${actionBusyAttrs(analyzeKey)}>${actionLabelHtml(analyzeKey, label)}</button>`
+
+  switch (view.status) {
+    case 'unanalyzed':
+      return `<div class="adv-row">${analyzeButtonHtml('コメントを分析する')}</div>`
+    case 'analyzing':
+      return `<section class="advice">${ADVICE_BUSY_HTML}</section>`
+    case 'failed':
+      return `
+        <section class="advice">
+          <div class="adv-row"><strong>分析に失敗しました</strong>${analyzeButtonHtml('もう一度分析する')}</div>
+          <div class="why">${esc(view.reason)}</div>
+        </section>
+      `
+    case 'replied':
+      return ''
+  }
+
+  const { advice, roundId } = view
+  if (state.repliedRoundIds.has(roundId)) {
+    return `<section class="advice"><div class="why">返信しました。</div></section>`
+  }
+  const kind = adviceKindInfo(advice.kind)
+  const edit = state.adviceEdits[roundId]
+  const isQuestion = advice.kind === 'question'
+  // 書き換えている間に分析し直して質問に変わったときは、選んだ対応を使わない
+  const choice = isQuestion ? kind.defaultChoice : (edit?.choice ?? kind.defaultChoice)
+  const replyField = choice === 'fix' ? 'replyWhenFixed' : 'replyWhenNotFixed'
+  const sendKey = thread ? `reply-thread:${targetId}` : `reply-comment:${targetId}`
+  const isSending = isActionPending(sendKey)
+
+  const choiceButtonHtml = (value: AdviceChoice, label: string): string =>
+    `<button type="button" id="adv-${value}-${id}" data-action="adv-choice" data-round="${esc(roundId)}" data-choice="${value}" aria-pressed="${choice === value}"${isSending ? ' disabled' : ''}>${label}</button>`
+  const fieldHtml = (field: 'plan' | typeof replyField, label: string): string => `
+    <label class="fld">
+      <span>${label}</span>
+      <textarea class="textarea-input" id="adv-${field}-${id}" data-adv-field="${field}" data-round="${esc(roundId)}"${isSending ? ' disabled' : ''}>${esc(edit?.[field] ?? advice[field])}</textarea>
+    </label>
+  `
+  const isReplyEmpty = !(edit?.[replyField] ?? advice[replyField]).trim()
+
+  return `
+    <section class="advice">
+      <span class="pill ${kind.tone}">${esc(kind.label)}</span>
+      <div class="sum">${renderRichAiProseHtml(advice.summary, lang)}</div>
+      <div class="why">${renderRichAiProseHtml(advice.reason, lang)}</div>
+      ${
+        advice.isDiffOnly
+          ? `<div class="why">PR のコード全体を読めなかったため、差分だけで判断しています。</div>`
+          : ''
+      }
+      ${
+        thread?.viewerCanReply === false
+          ? ''
+          : `
+            <div class="act">
+              ${
+                isQuestion
+                  ? ''
+                  : `<div class="seg" role="group" aria-label="対応">${choiceButtonHtml('fix', '修正する')}${choiceButtonHtml('no_fix', '修正しない')}</div>`
+              }
+              ${
+                choice === 'fix'
+                  ? fieldHtml('plan', '対応方針') +
+                    fieldHtml(replyField, '修正をプッシュしたあとに送る返信')
+                  : fieldHtml(replyField, '返信')
+              }
+              <div class="go">
+                ${
+                  thread && !thread.isResolved && thread.viewerCanResolve !== false
+                    ? `<label class="author-inline">
+                        <input type="checkbox" id="adv-resolve-${id}" data-thread-resolve="${id}" ${state.threadResolveFlags[targetId] ? 'checked' : ''}${isSending ? ' disabled' : ''} />
+                        <span class="pr-repo-num">返信と同時に Resolve</span>
+                      </label>`
+                    : ''
+                }
+                <button type="button" class="btn primary" id="adv-reply-${id}" data-action="adv-reply" ${thread ? 'data-thread' : 'data-comment'}="${id}" data-round="${esc(roundId)}"${isReplyEmpty ? ' disabled' : actionBusyAttrs(sendKey)}>${actionLabelHtml(sendKey, 'この内容で返信する')}</button>
+              </div>
+            </div>
+          `
+      }
+    </section>
   `
 }
 
@@ -4070,6 +4325,51 @@ function renderTimelineAuthorButtonHtml(login: string): string {
   `
 }
 
+const REPLIED_PILL_HTML = `<span class="pill success">返信済み</span>`
+
+/** コメント履歴で、返信や返信済みのコメントを開閉する行。id は、スレッドの ID か全体コメントの ID。 */
+function renderTimelineToggleBarHtml(params: {
+  id: string
+  isExpanded: boolean
+  avatarsHtml?: string
+  label: string
+  pillHtml?: string
+  latestIso?: string
+}): string {
+  const { id, isExpanded } = params
+  return `
+    <button
+      type="button"
+      class="tl-thread-expand-bar ${isExpanded ? 'expanded' : ''}"
+      id="tl-toggle-${esc(id)}"
+      data-action="toggle-tl-expand"
+      data-target="${esc(id)}"
+      aria-expanded="${isExpanded ? 'true' : 'false'}"
+    >
+      ${params.avatarsHtml ? `<span class="tl-mini-avatars">${params.avatarsHtml}</span>` : ''}
+      <span class="tl-expand-label">${isExpanded ? '▾' : '▸'} ${esc(params.label)}</span>
+      ${params.pillHtml ?? ''}
+      ${params.latestIso ? `<span class="tl-expand-time">最新 ${esc(formatRelativeTime(params.latestIso))}</span>` : ''}
+    </button>
+  `
+}
+
+/** 返信済みのコメントを、開くまで 1 行だけで表示するカード。 */
+function renderRepliedRowHtml(item: PrTimelineItem, id: string, latestIso: string): string {
+  return `
+    <article class="tl-card">
+      ${renderTimelineToggleBarHtml({
+        id,
+        isExpanded: false,
+        avatarsHtml: renderAvatarImg(item.authorLogin),
+        label: `${item.authorLogin}: ${buildCommentExcerpt(item.body)}`,
+        pillHtml: item.isResolved ? `<span class="pill success">✓ 解決済み</span>` : REPLIED_PILL_HTML,
+        latestIso
+      })}
+    </article>
+  `
+}
+
 /**
  * タイムラインのスレッドカード。
  * ヘッダー（誰が・いつ・どの行に・状態）、起票コメントの本文、返信の 3 つの帯に分け、
@@ -4077,7 +4377,7 @@ function renderTimelineAuthorButtonHtml(login: string): string {
  */
 function renderTimelineThreadItemHtml(
   item: PrTimelineItem,
-  evalMap: Map<string, AiCommentEvaluation>,
+  adviceView: AdviceView | undefined,
   dominantLang: SyntaxLanguage,
   activeAuthorFilter: string | null,
   prAuthorLogin: string
@@ -4089,8 +4389,13 @@ function renderTimelineThreadItemHtml(
   const commentCount = item.commentCount ?? replies.length + 1
   const itemLang = item.path ? detectSyntaxLanguage(item.path) || dominantLang : dominantLang
   const filterLower = (activeAuthorFilter || '').toLowerCase()
-  const isExpanded = state.expandedTimelineThreadIds.has(threadId)
-  const isComposerOpen = isExpanded || state.openTimelineReplyThreadId === threadId
+  const isExpanded = state.expandedTimelineIds.has(threadId)
+  if (item.isRepliedByViewer && !isExpanded) {
+    return renderRepliedRowHtml(item, threadId, item.latestReplyIso ?? item.timestampIso)
+  }
+  const canUseComposer = !isReplyOnlyInAdvice(threadId, adviceView)
+  const isComposerOpen =
+    canUseComposer && (isExpanded || state.openTimelineReplyThreadId === threadId)
   const resolveKey = `resolve-thread:${threadId}`
 
   const locLabel = item.path ? formatCodeLocation(item.path, item.line) : ''
@@ -4125,16 +4430,16 @@ function renderTimelineThreadItemHtml(
         item.isResolved ? '✓ 解決済み' : '未解決'
       }${item.isOutdated ? ' (旧行)' : ''}</span>`
 
-  const rootCalloutHtml = renderAiValidityCalloutHtml(evalMap.get(root.id), itemLang, { threadId })
+  const adviceHtml = renderAdviceHtml(threadId, adviceView, itemLang, item)
   const rootBodyHtml =
-    root.body.trim() || rootCalloutHtml.trim()
+    root.body.trim() || adviceHtml
       ? `<div class="tl-root-body">
           ${
             root.body.trim()
               ? `<div class="md-prose">${renderSafeMarkdownHtml(root.body, itemLang)}</div>`
               : ''
           }
-          ${rootCalloutHtml}
+          ${adviceHtml}
         </div>`
       : ''
 
@@ -4152,31 +4457,21 @@ function renderTimelineThreadItemHtml(
       .join('')
     const latestReply = replies[replies.length - 1]
 
-    const expandBarHtml = `
-      <button
-        type="button"
-        class="tl-thread-expand-bar ${isExpanded ? 'expanded' : ''}"
-        data-action="toggle-tl-thread-expand"
-        data-thread="${esc(threadId)}"
-        aria-expanded="${isExpanded ? 'true' : 'false'}"
-      >
-        <span class="tl-mini-avatars">${miniAvatarsHtml}</span>
-        <span class="tl-expand-label">${
-          isExpanded
-            ? `▾ 返信を折りたたむ（全${commentCount}件）`
-            : `▸ ${replies.length}件の返信を表示（全${commentCount}件のコメント）`
-        }</span>
-        <span class="tl-expand-time">最新 ${esc(formatRelativeTime(latestReply.createdAt))}</span>
-      </button>
-    `
+    const foldLabel = item.isRepliedByViewer ? 'スレッドを折りたたむ' : '返信を折りたたむ'
+    const expandBarHtml = renderTimelineToggleBarHtml({
+      id: threadId,
+      isExpanded,
+      avatarsHtml: miniAvatarsHtml,
+      label: isExpanded
+        ? `${foldLabel}（全${commentCount}件）`
+        : `${replies.length}件の返信を表示（全${commentCount}件のコメント）`,
+      latestIso: latestReply.createdAt
+    })
 
     const repliesHtml = isExpanded
       ? replies
           .map((reply) => {
             const isMatch = Boolean(filterLower) && reply.authorLogin.toLowerCase() === filterLower
-            const replyCalloutHtml = renderAiValidityCalloutHtml(evalMap.get(reply.id), itemLang, {
-              threadId
-            })
             return `
               <div class="tl-reply ${isMatch ? 'is-match' : ''}" ${notificationTargetAttr(reply.id)}>
                 <div class="tl-reply-head">
@@ -4187,15 +4482,8 @@ function renderTimelineThreadItemHtml(
                   ${renderNotificationTargetPillHtml(reply.id)}
                 </div>
                 ${
-                  reply.body.trim() || replyCalloutHtml.trim()
-                    ? `<div class="tl-reply-body">
-                        ${
-                          reply.body.trim()
-                            ? `<div class="md-prose">${renderSafeMarkdownHtml(reply.body, itemLang)}</div>`
-                            : ''
-                        }
-                        ${replyCalloutHtml}
-                      </div>`
+                  reply.body.trim()
+                    ? `<div class="tl-reply-body"><div class="md-prose">${renderSafeMarkdownHtml(reply.body, itemLang)}</div></div>`
                     : ''
                 }
               </div>
@@ -4211,7 +4499,7 @@ function renderTimelineThreadItemHtml(
         ${isComposerOpen ? renderTimelineThreadComposerHtml(item) : ''}
       </div>
     `
-  } else if (item.viewerCanReply !== false) {
+  } else if (item.viewerCanReply !== false && canUseComposer) {
     repliesZoneHtml = `
       <div class="tl-replies-zone">
         <div class="tl-thread-footer">
@@ -4230,6 +4518,7 @@ function renderTimelineThreadItemHtml(
           ${renderTimelineRolePillHtml(root.authorLogin, prAuthorLogin)}
           <span class="tl-time">${esc(formatRelativeTime(root.createdAt))}</span>
           ${statusPillHtml}
+          ${item.isRepliedByViewer ? REPLIED_PILL_HTML : ''}
           ${renderNotificationTargetPillHtml(root.id)}
           ${
             item.matchedByReplyOnly && activeAuthorFilter
@@ -4251,13 +4540,10 @@ function renderTimelineThreadItemHtml(
 
 function renderRightConversationTabHtml(
   detail: PrDetailData,
-  analysis: AiPrAnalysisResult | null,
   dominantLang: SyntaxLanguage
 ): string {
   const prKey = detail.summary.key
-  const evalMap = new Map<string, AiCommentEvaluation>(
-    (analysis?.commentEvaluations ?? []).map((e) => [e.commentId, e])
-  )
+  const adviceViews = getAdviceViews(detail)
   const draft = state.generalCommentDraftsByPr[prKey] || ''
   const postKey = `post-comment:${prKey}`
 
@@ -4265,7 +4551,8 @@ function renderRightConversationTabHtml(
     authorFilter: state.timelineAuthorFilter,
     sortOrder: state.timelineSortOrder,
     includeResolved: state.showResolvedInTimeline,
-    alwaysShowIds: state.openedNotification?.commentIds
+    alwaysShowIds: state.openedNotification?.commentIds,
+    viewerLogin: state.snapshot?.viewerLogin
   })
 
   const participantChipsHtml = timeline.participants
@@ -4372,14 +4659,13 @@ function renderRightConversationTabHtml(
       if (item.kind === 'thread') {
         return renderTimelineThreadItemHtml(
           item,
-          evalMap,
+          adviceViews.get(item.threadId ?? ''),
           dominantLang,
           timeline.activeAuthorFilter,
           prAuthorLogin
         )
       }
 
-      const ev = item.commentId ? evalMap.get(item.commentId) : undefined
       const statusPill =
         item.kind === 'review'
           ? `<span class="pill ${item.tone}">${
@@ -4391,7 +4677,13 @@ function renderRightConversationTabHtml(
             }</span>`
           : `<span class="pill neutral">全体</span>`
 
-      const calloutHtml = renderAiValidityCalloutHtml(ev, dominantLang, {})
+      const commentId = item.commentId ?? ''
+      const adviceView = adviceViews.get(commentId)
+      const isReplied = adviceView?.status === 'replied'
+      if (isReplied && !state.expandedTimelineIds.has(commentId)) {
+        return renderRepliedRowHtml(item, commentId, item.timestampIso)
+      }
+      const adviceHtml = renderAdviceHtml(commentId, adviceView, dominantLang)
       return `
         <article class="tl-card ${item.tone}" ${notificationTargetAttr(item.commentId)}>
           <div class="tl-card-head">
@@ -4400,21 +4692,23 @@ function renderRightConversationTabHtml(
               ${renderTimelineRolePillHtml(item.authorLogin, prAuthorLogin)}
               <span class="tl-time">${esc(item.actionLabel)} · ${esc(formatRelativeTime(item.timestampIso))}</span>
               ${statusPill}
+              ${isReplied ? REPLIED_PILL_HTML : ''}
               ${renderNotificationTargetPillHtml(item.commentId)}
             </div>
           </div>
           ${
-            item.body.trim() || calloutHtml.trim()
+            item.body.trim() || adviceHtml
               ? `<div class="tl-root-body">
                   ${
                     item.body.trim()
                       ? `<div class="md-prose">${renderSafeMarkdownHtml(item.body, dominantLang)}</div>`
                       : ''
                   }
-                  ${calloutHtml}
+                  ${adviceHtml}
                 </div>`
               : ''
           }
+          ${isReplied ? renderTimelineToggleBarHtml({ id: commentId, isExpanded: true, label: 'コメントを折りたたむ' }) : ''}
         </article>
       `
     })
@@ -4769,7 +5063,7 @@ function renderPrMainShellHtml(snap: DashboardSnapshot): string {
               <span class="badges-row">${timelineCountPillsHtml}</span>
             </header>
             <div class="right-scroll" id="lower-timeline-scroll">
-              ${renderRightConversationTabHtml(detail, state.analysis, dominantLang)}
+              ${renderRightConversationTabHtml(detail, dominantLang)}
             </div>
           </section>
         </div>
@@ -4821,7 +5115,8 @@ function restoreFocusedInput(snap: FocusedInputSnapshot | null): void {
   if (!snap) return
   const el = document.querySelector<HTMLInputElement | HTMLTextAreaElement>(snap.selector)
   if (!el) return
-  el.focus()
+  // ボタンを押したあとに別の場所を読んでいるとき、バックグラウンドの再描画でボタンの位置へスクロールさせない
+  el.focus({ preventScroll: true })
   if (snap.selStart !== null && snap.selEnd !== null) {
     try {
       el.setSelectionRange(snap.selStart, snap.selEnd)
@@ -5745,7 +6040,7 @@ function wireDomEvents(): void {
           })
           for (const item of filtered.items) {
             if (item.matchedByReplyOnly && item.threadId) {
-              state.expandedTimelineThreadIds.add(item.threadId)
+              state.expandedTimelineIds.add(item.threadId)
             }
           }
         }
@@ -5760,15 +6055,15 @@ function wireDomEvents(): void {
         state.showResolvedInTimeline = !state.showResolvedInTimeline
         render()
         break
-      case 'toggle-tl-thread-expand': {
-        const tid = btn.dataset.thread
-        if (tid) {
-          if (state.expandedTimelineThreadIds.has(tid)) {
-            state.expandedTimelineThreadIds.delete(tid)
+      case 'toggle-tl-expand': {
+        const id = btn.dataset.target
+        if (id) {
+          if (state.expandedTimelineIds.has(id)) {
+            state.expandedTimelineIds.delete(id)
             // 折りたたんだあとに返信欄だけが残らないよう、開いていた返信欄も閉じる
-            if (state.openTimelineReplyThreadId === tid) state.openTimelineReplyThreadId = null
+            if (state.openTimelineReplyThreadId === id) state.openTimelineReplyThreadId = null
           } else {
-            state.expandedTimelineThreadIds.add(tid)
+            state.expandedTimelineIds.add(id)
           }
           render()
         }
@@ -5780,24 +6075,35 @@ function wireDomEvents(): void {
         render()
         break
       }
-      case 'insert-comment-reply': {
-        const commentId = btn.dataset.commentId
-        const evObj = state.analysis?.commentEvaluations.find((c) => c.commentId === commentId)
-        if (evObj?.draftReply && state.detail) {
-          const threadId = btn.dataset.thread
-          if (threadId) {
-            state.threadReplyDrafts[threadId] = evObj.draftReply
-            if (btn.dataset.openTlReply === '1') {
-              state.openTimelineReplyThreadId = threadId
-            }
-          } else if (btn.dataset.general === '1') {
-            state.generalCommentDraftsByPr[state.detail.summary.key] = evObj.draftReply
+      case 'adv-analyze':
+        if (btn.dataset.target) void handleAnalyzeComment(btn.dataset.target)
+        break
+      case 'adv-choice': {
+        const roundId = btn.dataset.round
+        if (roundId) {
+          state.adviceEdits[roundId] = {
+            ...state.adviceEdits[roundId],
+            choice: btn.dataset.choice as AdviceChoice
           }
-          if (commentId) flashFeedback(`insert-reply:${commentId}`)
           render()
         }
         break
       }
+      case 'adv-reply': {
+        // 入力中は再描画を保留しているので、state には、まだ表示していない新しい分析の返信案が入っていることがある。
+        // 画面で確認した内容を送信するために、入力欄の値を使う
+        const body = btn
+          .closest('.advice')
+          ?.querySelector<HTMLTextAreaElement>('[data-adv-field^="reply"]')?.value
+        const { thread, comment, round: roundId } = btn.dataset
+        if (!body || !roundId) break
+        if (thread) void handleReplyThread(thread, { targetId: thread, roundId, body })
+        else if (comment) void handlePostGeneralComment({ targetId: comment, roundId, body })
+        break
+      }
+      case 'adv-jump':
+        if (btn.dataset.thread) jumpToThreadAdvice(btn.dataset.thread)
+        break
       case 'format-thread-draft': {
         const threadId = btn.dataset.thread
         if (threadId) {
@@ -5854,6 +6160,7 @@ function wireDomEvents(): void {
     if (el.id === 'preset-label-input') state.presetLabel = el.value
     else if (el.id === 'general-comment-input' && state.detail) {
       state.generalCommentDraftsByPr[state.detail.summary.key] = el.value
+      forgetUnconfirmedReplyIfEmpty(`post-comment:${state.detail.summary.key}`, el.value)
     } else if (el.id === 'review-body-input' && state.detail) {
       state.reviewDraftsByPr[state.detail.summary.key] = el.value
       syncPrStackToWorker(state.detail.summary.key, false)
@@ -5866,6 +6173,14 @@ function wireDomEvents(): void {
       state.editingStackDraft = el.value
     } else if (el.dataset.threadInput) {
       state.threadReplyDrafts[el.dataset.threadInput] = el.value
+      forgetUnconfirmedReplyIfEmpty(`reply-thread:${el.dataset.threadInput}`, el.value)
+    } else if (el.dataset.advField && el.dataset.round) {
+      state.adviceEdits[el.dataset.round] = {
+        ...state.adviceEdits[el.dataset.round],
+        [el.dataset.advField]: el.value
+      }
+      const sendBtn = el.closest('.advice')?.querySelector<HTMLButtonElement>('.go > .btn')
+      if (sendBtn && el.dataset.advField !== 'plan') sendBtn.disabled = !el.value.trim()
     }
   })
 
@@ -6087,6 +6402,10 @@ async function boot(): Promise<void> {
       }
     }
     requestRenderFromBackground()
+  })
+
+  orca.plugin.on('advice.updated', ({ prKey }) => {
+    void refreshCommentAdvice(prKey)
   })
 
   try {

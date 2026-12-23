@@ -3,6 +3,8 @@ import type {
   AiPrAnalysisResult,
   DashboardSnapshot,
   PendingReviewCommentItem,
+  PostedReply,
+  PrCommentAdviceState,
   PrDetailData,
   RepoCollaboratorEntry,
   RepoReviewerPreset
@@ -44,6 +46,7 @@ declare module 'orca' {
         detail: PrDetailData
         analysis: AiPrAnalysisResult | null
         job: AiJobState | null
+        advice: PrCommentAdviceState
         snapshot: DashboardSnapshot
       }
     }
@@ -127,17 +130,19 @@ declare module 'orca' {
       output: { ok: true }
     }
     'pr.postComment': {
-      input: { prKey: string; body: string }
-      output: { detail: PrDetailData; snapshot: DashboardSnapshot }
+      // replyToId は、分析の枠から返信するときの、相手のコメントの ID
+      input: { prKey: string; clientRequestId: string; body: string; replyToId?: string }
+      output: PostedReply
     }
     'pr.replyToThread': {
       input: {
         prKey: string
+        clientRequestId: string
         threadId: string
         body: string
         resolveThread?: boolean
       }
-      output: { detail: PrDetailData; snapshot: DashboardSnapshot }
+      output: PostedReply
     }
     'pr.setThreadResolved': {
       input: {
@@ -150,6 +155,16 @@ declare module 'orca' {
     'pr.runAiCheck': {
       input: { prKey: string; refreshNotion?: boolean }
       output: { job: AiJobState }
+    }
+    'pr.analyzeComment': {
+      // targetId は、スレッドの ID または全体コメント・レビューの ID
+      input: { prKey: string; targetId: string }
+      output: { ok: true }
+    }
+    'pr.getCommentAdvice': {
+      input: { prKey: string }
+      // detail は、GitHub から取得できなければ null
+      output: { advice: PrCommentAdviceState; detail: PrDetailData | null }
     }
     'presets.save': {
       input: { preset: { id?: string; repo: string; label: string; reviewers: string[] } }
@@ -178,6 +193,9 @@ declare module 'orca' {
       analysis: AiPrAnalysisResult | null
       snapshot: DashboardSnapshot
     }
+    // 分析の結果と詳細は、イベントの上限（256 KiB）を超えることがある。
+    // 超えたイベントは届かないので、内容は含めず、パネルが pr.getCommentAdvice で取得する
+    'advice.updated': { prKey: string }
     'stack.updated': {
       prKey: string
       items: PendingReviewCommentItem[]

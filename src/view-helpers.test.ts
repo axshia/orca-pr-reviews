@@ -1,4 +1,4 @@
-import { assert, describe, test } from 'orca/testing'
+import { assert, describe, hostError, test } from 'orca/testing'
 import {
   deriveApprovalDisplay,
   enforcePerspectiveHonesty,
@@ -42,6 +42,7 @@ import {
   hasReleaseRequestedPrs,
   isAuthorSelfExplanatoryThread,
   isCiAiTriggerComment,
+  isPanelRequestTimeout,
   isReleaseRequestedPr,
   resolveDefaultReviewerPresetAction,
   resolveReviewerSetupActions,
@@ -909,6 +910,23 @@ describe('buildPrActivityTimeline', () => {
     })
   })
 
+  describe('viewerLogin を渡した場合', () => {
+    const cases: [string, string[], boolean][] = [
+      ['ほかの人のコメントに、自分が返信した', ['bob', 'ken'], true],
+      ['自分が返信したあとに、ほかの人がコメントした', ['ken', 'bob'], false],
+      ['自分のコメントしかない', ['ken'], false]
+    ]
+    cases.forEach(([name, replyAuthors, expected]) => {
+      test(`最後の発言が自分で、ほかの人の発言もあるスレッドだけを返信済みにすること: ${name}`, () => {
+        const tl = buildPrActivityTimeline(
+          buildAuthorNoteDetail({ viewerIsAuthor: true, replyAuthors }),
+          { viewerLogin: 'ken', includeResolved: true }
+        )
+        assert.equal(tl.items[0].isRepliedByViewer, expected)
+      })
+    })
+  })
+
   describe('他の人の PR で、PR の作成者が自分で起票したスレッドを渡した場合', () => {
     test('レビューする側には読む対象なので、通常の未解決スレッドとして表示すること', () => {
       const tl = buildPrActivityTimeline(
@@ -1327,6 +1345,26 @@ describe('hasCommentByOthers', () => {
   describe('自分のログインが空の場合', () => {
     test('投稿者を自分と判定せず true を返すこと', () => {
       assert.equal(check(['ken: 解説'], ''), true)
+    })
+  })
+})
+
+describe('isPanelRequestTimeout', () => {
+  describe('worker の応答を待つ間に、Orca がタイムアウトにした場合', () => {
+    test('エラーの文面に関係なく true を返すこと', () => {
+      for (const message of [
+        'host did not answer',
+        '[plugin:pr-reviews] pr.postComment timed out after 90000ms'
+      ]) {
+        assert.equal(isPanelRequestTimeout(hostError('timeout', message)), true)
+      }
+    })
+  })
+
+  describe('worker が、GitHub のタイムアウトのエラーを返した場合', () => {
+    test('false を返すこと', () => {
+      assert.equal(isPanelRequestTimeout(new Error('HTTP 504: Gateway Timeout')), false)
+      assert.equal(isPanelRequestTimeout('gh がタイムアウトした'), false)
     })
   })
 })
@@ -3029,8 +3067,7 @@ describe('enforcePerspectiveHonesty / toAnalysisViewModel', () => {
           findings: [],
           suggestedReviewEvent: 'APPROVE',
           suggestedReviewBody: ''
-        },
-        commentEvaluations: []
+        }
       }
 
       const legacyVm = toAnalysisViewModel(

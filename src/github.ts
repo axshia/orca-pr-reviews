@@ -234,7 +234,7 @@ query PrDetail($owner: String!, $name: String!, $number: Int!) {
         nodes {
           id
           databaseId
-          author { login avatarUrl(size: 64) }
+          author { __typename login avatarUrl(size: 64) }
           state
           body
           submittedAt
@@ -246,7 +246,7 @@ query PrDetail($owner: String!, $name: String!, $number: Int!) {
         nodes {
           id
           databaseId
-          author { login avatarUrl(size: 64) }
+          author { __typename login avatarUrl(size: 64) }
           body
           createdAt
           url
@@ -433,8 +433,9 @@ export class GitHubClient {
       timeoutMs
     })
 
+    const isMutation = /^\s*mutation\b/i.test(query)
     if (res.timedOut) {
-      throw new Error('gh api graphql がタイムアウトした')
+      throw new Error(isMutation ? describeGhWriteFailure(res) : 'gh api graphql がタイムアウトした')
     }
     if (res.truncated) {
       throw new GraphqlResponseTooLargeError()
@@ -443,7 +444,6 @@ export class GitHubClient {
     // Fine-grained PAT で一部 Team レビュアー等が FORBIDDEN になると gh は exitCode 1 を返すが、
     // 読み取り query で stdout に data が含まれている場合はデータを利用して同期を継続する。
     // 一方、書き込み mutation では errors がある場合に失敗を握りつぶさないよう必ず例外化する。
-    const isMutation = /^\s*mutation\b/i.test(query)
     const trimmedOut = res.stdout.trim()
     if (trimmedOut.startsWith('{')) {
       let parsed: { data?: T; errors?: { message: string }[] } | null = null
@@ -829,6 +829,7 @@ query OpenPrBranches(${chunk.map((_, idx) => `$owner${idx}: String!, $name${idx}
           id: String(r.id || ''),
           databaseId: typeof r.databaseId === 'number' ? r.databaseId : null,
           authorLogin: r.author?.login || 'ghost',
+          authorIsBot: r.author?.__typename === 'Bot',
           state: String(r.state || 'COMMENTED'),
           body: truncateForOrca(String(r.body || ''), 6_000),
           submittedAt: r.submittedAt ?? null,
@@ -844,6 +845,7 @@ query OpenPrBranches(${chunk.map((_, idx) => `$owner${idx}: String!, $name${idx}
           id: String(c.id || ''),
           databaseId: typeof c.databaseId === 'number' ? c.databaseId : null,
           authorLogin: c.author?.login || 'ghost',
+          authorIsBot: c.author?.__typename === 'Bot',
           body: truncateForOrca(String(c.body || ''), 6_000),
           createdAt: String(c.createdAt || ''),
           url: String(c.url || summary.url)
@@ -1120,7 +1122,8 @@ query OpenPrBranches(${chunk.map((_, idx) => `$owner${idx}: String!, $name${idx}
     })
   }
 
-  async postGeneralComment(prKey: string, body: string): Promise<void> {
+  /** 投稿したコメントの databaseId を返す。gh の出力から読み取れないときは null を返す。 */
+  async postGeneralComment(prKey: string, body: string): Promise<string | null> {
     const trimmed = body.trim()
     if (!trimmed) {
       throw new Error('空のコメントは投稿できない')
@@ -1133,8 +1136,9 @@ query OpenPrBranches(${chunk.map((_, idx) => `$owner${idx}: String!, $name${idx}
       timeoutMs: 30_000
     })
     if (res.exitCode !== 0) {
-      throw new Error(`コメント投稿失敗 (${prKey}): ${safeShortText(res.stderr || res.stdout)}`)
+      throw new Error(`コメント投稿失敗 (${prKey}): ${describeGhWriteFailure(res)}`)
     }
+    return res.stdout.match(/#issuecomment-(\d+)/)?.[1] ?? null
   }
 
   async replyToReviewThread(

@@ -8,12 +8,6 @@ export type AiOverallVerdictKind =
   | 'not_approvable'
   | 'critical_defect'
 
-export type AiCommentValidityKind =
-  | 'valid_must_fix'
-  | 'valid_discussion'
-  | 'optional_nit'
-  | 'invalid_or_misunderstanding'
-
 export type AiJobStage =
   | 'queued'
   | 'fetching_notion'
@@ -145,6 +139,7 @@ export type PrIssueComment = {
   id: string
   databaseId: number | null
   authorLogin: string
+  authorIsBot?: boolean
   body: string
   createdAt: string
   url: string
@@ -154,6 +149,7 @@ export type PrReviewRecord = {
   id: string
   databaseId: number | null
   authorLogin: string
+  authorIsBot?: boolean
   state: string
   body: string
   submittedAt: string | null
@@ -228,7 +224,6 @@ export type NotionTicketSummary = {
 export type AiDriverInvestigationPlan = {
   focusAreas: string[]
   ticketCheckpoints: string[]
-  commentTargets: { commentId: string; questionToVerify: string }[]
 }
 
 export type AiPerspectiveKey =
@@ -297,24 +292,59 @@ export type AiFinding = {
   suggestedComment?: string
 }
 
-export type AiCommentEvaluation = {
-  commentId: string
-  threadId: string | null
-  authorLogin: string
-  path: string | null
-  line: number | null
-  commentExcerpt: string
-  validity: AiCommentValidityKind
-  rationale: string
-  suggestedAction: string
-  draftReply: string
+export type CommentAdviceKind =
+  | 'must_fix'
+  | 'should_fix'
+  | 'rather_not'
+  | 'must_not'
+  | 'question'
+
+/** 自分の PR に付いたコメント（スレッドのときは会話全体）を AI が分析した結果。 */
+export type CommentAdvice = {
+  // 分析したときに最後だった、自分以外の人のコメントの ID。今の最後のコメントと違えば、結果は古い
+  lastCommentId: string
+  kind: CommentAdviceKind
+  summary: string
+  reason: string
+  plan: string
+  replyWhenFixed: string
+  replyWhenNotFixed: string
+  // PR のコード全体を読めず、差分だけで判断した
+  isDiffOnly: boolean
+}
+
+/** 1 つの PR のコメントの分析の状態。advices のキーは、スレッドの ID または全体コメント・レビューの ID。 */
+export type PrCommentAdviceState = {
+  advices: Record<string, CommentAdvice>
+  // 失敗した対象の ID と、その理由
+  failures: Record<string, string>
+  // 分析待ちと分析中の対象の ID。
+  // 同期で検知した新着コメントは、PR の詳細を取得するまで対象が分からないので、failures のキーも含めて `new:<コメントの ID>` とする
+  pendingIds: string[]
+  // 分析の枠から投稿した全体コメントの databaseId と、返信した相手のコメントの ID。
+  // GitHub の全体コメントは、どのコメントへの返信かを持たないため
+  replyTargets: Record<string, string>
+}
+
+/**
+ * 返信かコメントを投稿したあとの状態。
+ * 取得し直せなくても投稿は済んでいるので、例外にせず、取得できなかったものを null にして refreshWarning に理由を入れる。
+ */
+export type PostedReply = {
+  detail: PrDetailData | null
+  advice: PrCommentAdviceState | null
+  snapshot: DashboardSnapshot | null
+  refreshWarning?: string
+  // 同じ clientRequestId の前回の送信で、すでに投稿していた場合
+  alreadyPosted?: true
+  // 返信はできたが、同時に依頼した Resolve に失敗した理由
+  resolveError?: string
 }
 
 export type AiPrAnalysisResult = {
   formatVersion?: 2
   prKey: string
   analyzedHeadOid: string
-  analyzedCommentIds: string[]
   analyzedAt: number
   // 'agy' は、Gemini がドライバーだった頃に保存した解析結果に残っている
   driverEngine: 'claude' | 'agy'
@@ -340,7 +370,6 @@ export type AiPrAnalysisResult = {
     suggestedReviewEvent: 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT'
     suggestedReviewBody: string
   }
-  commentEvaluations: AiCommentEvaluation[]
 }
 
 export type RepoCollaboratorEntry = {

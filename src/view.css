@@ -2643,13 +2643,13 @@ body {
 .tl-reply-body > .md-prose {
   max-width: 70ch;
 }
-.tl-root-body > .callout-box,
-.tl-reply-body > .callout-box {
-  margin-top: 12px;
+.tl-root-body > .advice,
+.tl-root-body > .adv-row {
+  margin-top: 14px;
 }
-.tl-root-body > .callout-box:first-child,
-.tl-reply-body > .callout-box:first-child {
-  margin-top: 0;
+.tl-card.adv-focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 /* 帯 C: 返信。起票コメントと地続きに見えないよう、背景色を変えて上を罫線で区切る */
@@ -3116,17 +3116,128 @@ a.pill.ext-link:focus-visible {
   background: var(--accent-soft);
   border-color: rgba(76, 141, 255, 0.45);
 }
-.callout-box.warning {
-  background: var(--amber-soft);
-  border-color: rgba(245, 158, 11, 0.45);
-}
-.callout-box.danger {
-  background: var(--red-soft);
-  border-color: rgba(229, 72, 77, 0.5);
-}
 .callout-box.success {
   background: var(--green-soft);
   border-color: rgba(48, 164, 108, 0.45);
+}
+/* コメントの分析の枠。カードの中に置くので、カードと違う背景色にして本文と見分けられるようにする */
+.advice {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-muted);
+  min-width: 0;
+  font-size: var(--fs-sub);
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.advice > .pill {
+  align-self: flex-start;
+  padding: 3px 11px;
+  white-space: normal;
+}
+.advice .sum {
+  color: var(--fg-strong);
+  font-weight: 700;
+}
+.advice .why {
+  color: var(--fg-muted);
+  max-width: 70ch;
+}
+.advice .act {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 6px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+.advice .seg {
+  align-self: flex-start;
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  overflow: hidden;
+}
+.advice .seg button {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--fg-muted);
+  font: inherit;
+  padding: 5px 16px;
+  cursor: pointer;
+}
+.advice .seg button:hover:not(:disabled) {
+  color: var(--fg-strong);
+  background: var(--bg-card-hover);
+}
+.advice .seg button[aria-pressed='true'] {
+  background: var(--accent-soft);
+  color: var(--fg-strong);
+  font-weight: 700;
+}
+.advice .seg button:disabled {
+  cursor: default;
+}
+.advice .seg button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.advice .fld {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.advice .fld > span {
+  font-size: var(--fs-meta);
+  color: var(--fg-muted);
+}
+.advice .fld textarea {
+  field-sizing: content;
+  resize: none;
+  padding: 9px 12px;
+  line-height: 1.7;
+}
+.advice .go,
+.adv-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.advice .go > .btn,
+.advice > .adv-row > .btn {
+  margin-left: auto;
+}
+.adv-row strong {
+  color: var(--fg-strong);
+}
+.adv-busy {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--fg-muted);
+}
+/* 差分ペインが狭いときは、ボタンが評価と要約の間に割り込まないように、最後へ移す */
+.d-inter:has(> .advice.brief) {
+  container-type: inline-size;
+}
+@container (max-width: 320px) {
+  .advice.brief > .adv-row {
+    display: contents;
+  }
+  .advice.brief .pill {
+    align-self: flex-start;
+  }
+  .advice.brief .btn {
+    order: 3;
+    align-self: flex-end;
+  }
 }
 .form-field {
   display: flex;

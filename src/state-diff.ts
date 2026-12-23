@@ -19,7 +19,6 @@ export type SeenPrTracking = {
   reviewerStates: Record<string, string>
   wasReviewRequestedToMe: boolean
   autoAssignedAttempted: boolean
-  lastAiSignature: string | null
   failedAiAttempts?: Record<string, number>
   lastSeenAt?: number
 }
@@ -27,6 +26,9 @@ export type SeenPrTracking = {
 export type PersistedTrackerState = {
   initialized: boolean
   seenByPr: Record<string, SeenPrTracking>
+  // 前回の同期で、一覧の取得を始める前の時刻（epoch ms）。この項目がなかった頃に保存した状態には入っていない。
+  // 取得中に作成された PR は一覧に含まれないため、取得したあとの時刻だと、次の同期で「前回の同期より前からある PR」とみなしてしまう
+  syncedAt?: number
 }
 
 export type DiffEvaluationOutput = {
@@ -34,6 +36,13 @@ export type DiffEvaluationOutput = {
   newNotifications: NotificationItem[]
   prsToAutoAssign: PrSummaryCard[]
   prsNeedingAiCheck: PrSummaryCard[]
+  // 自分の PR に新しく付いた、自分以外の人のコメントとレビューの ID
+  newCommentsOnMyPrs: {
+    prKey: string
+    commentIds: string[]
+    // 前回の同期の時刻（epoch ms）。前回の同期のあとに作成された PR では、PR の作成日時
+    since: number
+  }[]
 }
 
 export function buildAiSignature(
@@ -96,6 +105,8 @@ export function evaluatePrStateTransitions(params: {
   allowAutoActions?: boolean
   existingAnalyses: Record<string, AiPrAnalysisResult>
   now?: number
+  // 一覧の取得を始める前の時刻（epoch ms）。省略すると now と同じ
+  fetchStartedAt?: number
 }): DiffEvaluationOutput {
   const now = params.now ?? Date.now()
   const allowAuto = params.allowAutoActions ?? true
@@ -104,9 +115,11 @@ export function evaluatePrStateTransitions(params: {
   const newNotifications: NotificationItem[] = []
   const prsToAutoAssign: PrSummaryCard[] = []
   const prsNeedingAiCheck: PrSummaryCard[] = []
+  const newCommentsOnMyPrs: DiffEvaluationOutput['newCommentsOnMyPrs'] = []
 
   const viewerLower = params.viewerLogin.toLowerCase()
   const activeKeys = new Set<string>()
+  const previousSyncAt = params.previous.syncedAt ?? now
 
   for (const pr of params.prs) {
     activeKeys.add(pr.key)
@@ -141,8 +154,8 @@ export function evaluatePrStateTransitions(params: {
       (t) =>
         !prevTokenSet.has(t.id) && (!viewerLower || t.authorLogin.toLowerCase() !== viewerLower)
     )
-
-    let hasNewExternalComment = false
+    // トークンは、種別の接頭辞（`ic:` など）と GitHub 上の ID をつないだ文字列
+    const newExternalIds = newExternalTokens.map((t) => t.id.replace(/^[a-z]+:/, ''))
 
     if (!isBaseline) {
       if (!prev) {
@@ -200,7 +213,6 @@ export function evaluatePrStateTransitions(params: {
 
         if (currentTokens.length > 0) {
           if (newExternalTokens.length > 0) {
-            hasNewExternalComment = true
             const authorLogins = newExternalTokens.map((t) => t.authorLogin)
             newNotifications.push({
               id: `notif:${pr.key}:comment:${newExternalTokens[0].id}:${now}`,
@@ -213,12 +225,10 @@ export function evaluatePrStateTransitions(params: {
               summary: buildCommentedSummary(authorLogins, newExternalTokens.length),
               createdAt: now,
               read: false,
-              // トークンは、種別の接頭辞（`ic:` など）と GitHub 上の ID をつないだ文字列
-              targetIds: newExternalTokens.map((t) => t.id.replace(/^[a-z]+:/, ''))
+              targetIds: newExternalIds
             })
           }
         } else if (countDelta > 0) {
-          hasNewExternalComment = true
           newNotifications.push({
             id: `notif:${pr.key}:comment:${currComments}:${now}`,
             prKey: pr.key,
@@ -268,14 +278,26 @@ export function evaluatePrStateTransitions(params: {
       isRelevantRole &&
       failedCount < MAX_AUTO_AI_FAILURES_PER_SIGNATURE
     ) {
-      const signatureChanged = prev?.lastAiSignature !== currentAiSig
-      const needsInitialOrNewHead =
-        !alreadyAnalyzedCurrentHead && (!prev || prev.headRefOid !== pr.headRefOid)
-      const hasNewCommentOnMyPr = pr.roles.isAuthor && hasNewExternalComment && signatureChanged
-
-      if (needsInitialOrNewHead || hasNewCommentOnMyPr) {
+      if (!alreadyAnalyzedCurrentHead && (!prev || prev.headRefOid !== pr.headRefOid)) {
         prsNeedingAiCheck.push(pr)
       }
+    }
+
+    // 初回の同期と、監視を始めたばかりの PR では、以前からのコメントもすべて新着に見えるので、対象から外す。
+    // 前回の同期のあとに作成された PR も初めて見つかるが、コメントはすべて新着なので、対象に含める
+    const createdAt = Date.parse(pr.createdAt)
+    if (
+      (prev || createdAt > previousSyncAt) &&
+      allowAuto &&
+      params.autoAiCheck &&
+      pr.roles.isAuthor &&
+      newExternalIds.length > 0
+    ) {
+      newCommentsOnMyPrs.push({
+        prKey: pr.key,
+        commentIds: newExternalIds,
+        since: prev ? (prev.lastSeenAt ?? now) : createdAt
+      })
     }
 
     const mergedTokenIds = Array.from(
@@ -290,7 +312,6 @@ export function evaluatePrStateTransitions(params: {
       reviewerStates,
       wasReviewRequestedToMe: pr.roles.isReviewRequested,
       autoAssignedAttempted,
-      lastAiSignature: prev?.lastAiSignature ?? (alreadyAnalyzedCurrentHead ? currentAiSig : null),
       ...(prev?.failedAiAttempts ? { failedAiAttempts: prev.failedAiAttempts } : {}),
       lastSeenAt: now
     }
@@ -308,11 +329,13 @@ export function evaluatePrStateTransitions(params: {
   return {
     nextTracker: {
       initialized: true,
-      seenByPr: nextSeen
+      seenByPr: nextSeen,
+      syncedAt: params.fetchStartedAt ?? now
     },
     newNotifications,
     prsToAutoAssign,
-    prsNeedingAiCheck
+    prsNeedingAiCheck,
+    newCommentsOnMyPrs
   }
 }
 

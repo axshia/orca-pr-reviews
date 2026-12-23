@@ -119,14 +119,14 @@
       {
         "key": "autoAiCheck",
         "title": "バックグラウンド AI 自動チェック",
-        "description": "新規 PR・新コミット・新着コメント検知時に Claude の計画・調査・判定と Gemini の日本語解説・文案作成をバックグラウンド実行する。",
+        "description": "新規 PR・新コミットの検知時に PR 全体の AI チェックを、自分の PR への新着コメントの検知時にコメントの分析（評価・対応方針・返信案の作成）を、バックグラウンドで実行する。",
         "type": "boolean",
         "default": true
       },
       {
         "key": "analystCli",
         "title": "調査・分析委任先 CLI",
-        "description": "Claude ドライバーからコード差分・コメント調査を委任するアナリスト CLI（既定は Claude Opus 5.6・Effort High、Codex に切替可。Notion チケット取得は Claude が Notion MCP で実行）。",
+        "description": "Claude ドライバーからコード差分の調査を委任するアナリスト CLI（既定は Claude Opus 5.6・Effort High、Codex に切替可。Notion チケット取得は Claude が Notion MCP で実行）。",
         "type": "string",
         "default": "claude",
         "enum": ["claude", "codex"],

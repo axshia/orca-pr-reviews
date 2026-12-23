@@ -996,7 +996,7 @@ describe('evaluatePrStateTransitions', () => {
   })
 
   describe('2回目以降の同期で他者のスレッド返信と承認が追加され自分のコメントも混在する場合', () => {
-    test('自分のコメントは除外しつつ他者の返信と承認を未読通知および AI 再チェック対象に含めること', () => {
+    test('自分のコメントを除いて、他者の返信と承認を未読通知に、返信をコメントの分析の対象に含め、PR 全体の AI チェックはやり直さないこと', () => {
       const initial = evaluatePrStateTransitions({
         previous: { initialized: false, seenByPr: {} },
         prs: [
@@ -1043,7 +1043,11 @@ describe('evaluatePrStateTransitions', () => {
       assert.ok(commentNotif)
       assert.equal(commentNotif.summary, '@sato からコメントが 1 件追加された')
       assert.deepEqual(commentNotif.targetIds, ['3'])
-      assert.equal(second.prsNeedingAiCheck.length, 1)
+      assert.deepEqual(
+        second.newCommentsOnMyPrs.map((c) => [c.prKey, c.commentIds]),
+        [['acme/app#10', ['3']]]
+      )
+      assert.equal(second.prsNeedingAiCheck.length, 0)
     })
   })
 })
@@ -1288,10 +1292,7 @@ describe('worker 統合リクエスト処理', () => {
                   is_error: false,
                   structured_output: {
                     focusAreas: ['ループ終了条件'],
-                    ticketCheckpoints: ['最大3回の上限'],
-                    commentTargets: [
-                      { commentId: 'PRRC_1', questionToVerify: '例外発生時にカウンタが進むか' }
-                    ]
+                    ticketCheckpoints: ['最大3回の上限']
                   }
                 }),
                 stderr: '',
@@ -1314,15 +1315,7 @@ describe('worker 統合リクエスト処理', () => {
                       reviewPerspectives: byPerspective({ status: 'warn', summary: '要確認' }),
                       findings: [],
                       suggestedReviewEvent: 'REQUEST_CHANGES'
-                    },
-                    commentEvaluations: [
-                      {
-                        commentId: 'PRRC_1',
-                        validity: 'valid_must_fix',
-                        rationale: 'catch で attempts が増えない',
-                        suggestedAction: 'catch で加算'
-                      }
-                    ]
+                    }
                   }
                 }),
                 stderr: '',
@@ -1347,15 +1340,7 @@ describe('worker 統合リクエスト処理', () => {
                       }
                     ],
                     ticketVerification: 'Notion 仕様の最大3回要件と一致',
-                    potentialIssues: [],
-                    commentFindings: [
-                      {
-                        commentId: 'PRRC_1',
-                        factualAssessment: 'catch 内で attempts が増えない',
-                        matchesCodeAndSpec: 'accurate_issue',
-                        recommendedHandling: 'catch 内で加算する'
-                      }
-                    ]
+                    potentialIssues: []
                   }
                 }),
                 stderr: '',
@@ -1414,16 +1399,7 @@ describe('worker 統合リクエスト処理', () => {
                     }),
                     findings: [],
                     suggestedReviewBody: 'リトライ上限の扱いに懸念があります。確認をお願いします。'
-                  },
-                  commentEvaluations: [
-                    {
-                      commentId: 'PRRC_1',
-                      rationale: 'catch ブロックで attempts が増えないため、指摘は妥当です。',
-                      suggestedAction: 'catch 内で attempts を加算します。',
-                      draftReply:
-                        'ご指摘ありがとうございます。catch 経路で attempts が加算されていなかったため修正します。'
-                    }
-                  ]
+                  }
                 }
               }),
               stderr: '',
@@ -1435,7 +1411,15 @@ describe('worker 統合リクエスト処理', () => {
         }
       })
 
+      // Orca が保存できる上限（262,144 バイト）に近い、ほかの PR の解析結果
+      const largeAnalyses = Object.fromEntries(
+        Array.from({ length: 10 }, (_, i) => [
+          `acme/app#${100 + i}`,
+          { analyzedAt: i, note: 'あ'.repeat(8_000) }
+        ])
+      )
       const host = mockHost({
+        storage: { 'prReviews.analyses': largeAnalyses },
         settings: {
           autoAiCheck: false,
           autoAssignSelf: true
@@ -1499,10 +1483,16 @@ describe('worker 統合リクエスト処理', () => {
       )
       assert.equal(detailRes.analysis.notionTickets[0].status, 'fetched')
       assert.equal(detailRes.analysis.notionTickets[0].title, '決済リトライ仕様')
-      assert.ok(
-        detailRes.analysis.commentEvaluations[0].draftReply.includes(
-          'ご指摘ありがとうございます。\n\ncatch 経路で attempts が加算されていなかったため修正します。'
-        )
+      assert.equal(
+        detailRes.analysis.overallVerdict.suggestedReviewBody,
+        'リトライ上限の扱いに懸念があります。\n\n確認をお願いします。'
+      )
+      // 保存できるサイズに収まるように、古い解析結果から削除すること
+      const storedAnalyses = host.data().storage['prReviews.analyses'] as object
+      assert.ok(utf8ByteLength(JSON.stringify(storedAnalyses)) <= 262_144)
+      assert.deepEqual(
+        ['acme/app#10', 'acme/app#109', 'acme/app#100'].map((key) => key in storedAnalyses),
+        [true, true, false]
       )
 
       assert.deepEqual(worker.refusals, [])
@@ -2823,7 +2813,7 @@ describe('createImageResolver / media.getImageDataUri', () => {
 })
 
 describe('AiOrchestrator.analyzePullRequest', () => {
-  const plan = { focusAreas: ['認可'], ticketCheckpoints: [], commentTargets: [] }
+  const plan = { focusAreas: ['認可'], ticketCheckpoints: [] }
   const analystReport = {
     inlineNotes: [
       {
@@ -2855,8 +2845,7 @@ describe('AiOrchestrator.analyzePullRequest', () => {
       checked: ['Opus の checked 1', 'Opus の checked 2'],
       notChecked: ['Opus の notChecked']
     }),
-    potentialIssues: [],
-    commentFindings: []
+    potentialIssues: []
   }
   const judgment = {
     fileExplanations: [
@@ -2891,21 +2880,7 @@ describe('AiOrchestrator.analyzePullRequest', () => {
         }
       ],
       suggestedReviewEvent: 'REQUEST_CHANGES'
-    },
-    commentEvaluations: [
-      {
-        commentId: 'C1',
-        validity: 'valid_must_fix',
-        rationale: 'Opus の rationale 1',
-        suggestedAction: 'Opus の suggestedAction 1'
-      },
-      {
-        commentId: 'C2',
-        validity: 'optional_nit',
-        rationale: 'Opus の rationale 2',
-        suggestedAction: ''
-      }
-    ]
+    }
   }
   // 配列は判定と逆の順番で返す。判定値の項目（verdict・severity など）には、Opus と矛盾する値を入れる
   const writing = {
@@ -2950,23 +2925,7 @@ describe('AiOrchestrator.analyzePullRequest', () => {
         }
       ],
       suggestedReviewBody: '総評です。'
-    },
-    commentEvaluations: [
-      {
-        commentId: 'C2',
-        validity: 'valid_must_fix',
-        rationale: '根拠2です。',
-        suggestedAction: '',
-        draftReply: '返信2です。'
-      },
-      {
-        commentId: 'C1',
-        validity: 'invalid_or_misunderstanding',
-        rationale: '根拠1です。',
-        suggestedAction: '対応1です。',
-        draftReply: '返信1です。'
-      }
-    ]
+    }
   }
 
   type Call = {
@@ -3035,14 +2994,7 @@ describe('AiOrchestrator.analyzePullRequest', () => {
       summary: makePr({ notionUrls: [] }),
       body: options.body ?? '権限の変更',
       reviews: [],
-      issueComments: ['C1', 'C2'].map((id, i) => ({
-        id,
-        databaseId: i + 1,
-        authorLogin: 'reviewer-bob',
-        body: `${id} の本文`,
-        createdAt: '2026-12-21T01:00:00Z',
-        url: ''
-      })),
+      issueComments: [],
       reviewThreads: [],
       files: [
         {
@@ -3060,7 +3012,6 @@ describe('AiOrchestrator.analyzePullRequest', () => {
     }
     const promise = ai.analyzePullRequest({
       detail,
-      viewerLogin: 'axshia',
       settings: {
         repositories: '',
         autoDiscoverOrcaProjects: true,
@@ -3182,19 +3133,6 @@ describe('AiOrchestrator.analyzePullRequest', () => {
           ['export const name = params.name', '行の見出し2', '行の解説2です。', -1]
         ]
       )
-      assert.deepEqual(
-        result.commentEvaluations.map((c) => [
-          c.commentId,
-          c.validity,
-          c.rationale,
-          c.suggestedAction,
-          c.draftReply
-        ]),
-        [
-          ['C1', 'valid_must_fix', '根拠1です。', '対応1です。', '返信1です。'],
-          ['C2', 'optional_nit', '根拠2です。', '', '返信2です。']
-        ]
-      )
       assert.equal(JSON.stringify(result).includes('Opus の'), false)
     })
 
@@ -3205,16 +3143,13 @@ describe('AiOrchestrator.analyzePullRequest', () => {
       const writingPrompt = argValue(calls[3], '-p') ?? ''
 
       assert.ok(planning.includes('権限の変更'))
-      assert.ok(planning.includes('C1 の本文'))
       assert.ok(investigating.includes(JSON.stringify(plan, null, 2)))
       assert.ok(investigating.includes('+export const role = params.role'))
       for (const prompt of [judging, writingPrompt]) {
         assert.ok(prompt.includes(JSON.stringify(plan)))
         assert.ok(prompt.includes(JSON.stringify(analystReport)))
-        assert.ok(prompt.includes('C1 の本文'))
       }
       assert.ok(writingPrompt.includes('Opus の problem 1'))
-      assert.ok(writingPrompt.includes('Opus の rationale 1'))
       // Gemini が id と件数を合わせるために使う材料
       assert.ok(writingPrompt.includes('"id":"n2","file":"src/user.ts"'))
       assert.ok(writingPrompt.includes('"id":"f2"'))
@@ -3299,13 +3234,6 @@ describe('AiOrchestrator.analyzePullRequest', () => {
         (w) => (w.overallVerdict.findings[1].suggestedComment = '')
       ],
       ['指摘の id が重複', 'findings:f2', (w) => (w.overallVerdict.findings[1].id = 'f2')],
-      ['コメントの評価がない', 'commentEvaluations:C1', (w) => w.commentEvaluations.pop()],
-      [
-        'コメントの対応方針が空文字',
-        'commentEvaluations:C1',
-        (w) => (w.commentEvaluations[1].suggestedAction = '')
-      ],
-      ['返信案が空文字', 'commentEvaluations:C2', (w) => (w.commentEvaluations[0].draftReply = '')],
       [
         '観点の要約が空文字',
         'reviewPerspectives:spec',
@@ -3382,12 +3310,10 @@ describe('AiOrchestrator.analyzePullRequest', () => {
     })
   })
 
-  describe('Opus の最終判定に、verdict・観点の status・コメントの評価のいずれかが欠けている場合', () => {
+  describe('Opus の最終判定に、verdict か観点の status が欠けている場合', () => {
     const lackingCases: [string, (j: any) => void][] = [
       ['verdict', (j) => delete j.overallVerdict.verdict],
-      ['reviewPerspectives:spec', (j) => delete j.overallVerdict.reviewPerspectives.spec],
-      ['commentEvaluations:C2', (j) => j.commentEvaluations.pop()],
-      ['commentEvaluations:C1', (j) => (j.commentEvaluations[1].commentId = 'C1')]
+      ['reviewPerspectives:spec', (j) => delete j.overallVerdict.reviewPerspectives.spec]
     ]
 
     lackingCases.forEach(([label, edit]) => {
@@ -3407,20 +3333,15 @@ describe('AiOrchestrator.analyzePullRequest', () => {
     })
   })
 
-  describe('Opus の最終判定に、検証対象にないコメントの評価と、同じファイルの説明の重複がある場合', () => {
-    test('余分な要素を除外し、残りの判定で結果を返すこと', async () => {
+  describe('Opus の最終判定に、同じファイルの説明の重複がある場合', () => {
+    test('先の説明だけを使い、残りの判定で結果を返すこと', async () => {
       const { promise } = analyze({
         agyOutputs: [writing],
         judgment: edited(judgment, (j) => {
-          j.commentEvaluations.push({ ...j.commentEvaluations[0], commentId: 'C99' })
           j.fileExplanations.push({ ...j.fileExplanations[0], riskLevel: 'low' })
         })
       })
       const { result } = await promise
-      assert.deepEqual(
-        result.commentEvaluations.map((c) => c.commentId),
-        ['C1', 'C2']
-      )
       assert.deepEqual(
         result.summary.fileExplanations.map((f) => [f.path, f.riskLevel]),
         [['src/user.ts', 'high']]

@@ -1,9 +1,11 @@
 import { baseNameOf } from './file-tree'
 import type {
-  AiCommentValidityKind,
   AiOverallVerdictKind,
   CiRollupState,
+  CommentAdvice,
+  CommentAdviceKind,
   NotificationItem,
+  PrCommentAdviceState,
   PrDetailData,
   PrReviewThread,
   PrSummaryCard,
@@ -32,21 +34,33 @@ export function verdictBadgeInfo(verdict: AiOverallVerdictKind | string): {
   }
 }
 
-export function commentValidityBadgeInfo(validity: AiCommentValidityKind | string): {
+export type AdviceChoice = 'fix' | 'no_fix'
+
+/** defaultChoice は、最初に選んでおく対応。質問は修正するかを選ばないので、返信だけの no_fix にする。 */
+export function adviceKindInfo(kind: CommentAdviceKind): {
   label: string
   tone: ToneKind
+  defaultChoice: AdviceChoice
 } {
-  switch (validity) {
-    case 'valid_must_fix':
-      return { label: '妥当・修正推奨', tone: 'danger' }
-    case 'valid_discussion':
-      return { label: '一理あり・議論推奨', tone: 'warning' }
-    case 'optional_nit':
-      return { label: '軽微・任意対応', tone: 'accent' }
-    case 'invalid_or_misunderstanding':
-      return { label: '誤解・対応不要の可能性', tone: 'neutral' }
-    default:
-      return { label: '確認推奨', tone: 'warning' }
+  switch (kind) {
+    case 'must_fix':
+      return { label: '修正すべき', tone: 'danger', defaultChoice: 'fix' }
+    case 'should_fix':
+      return {
+        label: 'どちらかというと修正した方が良い',
+        tone: 'warning',
+        defaultChoice: 'fix'
+      }
+    case 'rather_not':
+      return {
+        label: 'どちらかというと修正しない方が良い',
+        tone: 'accent',
+        defaultChoice: 'no_fix'
+      }
+    case 'must_not':
+      return { label: '修正すべきではない', tone: 'neutral', defaultChoice: 'no_fix' }
+    case 'question':
+      return { label: '質問', tone: 'accent', defaultChoice: 'no_fix' }
   }
 }
 
@@ -715,6 +729,8 @@ export type PrTimelineItem = {
   matchedByReplyOnly?: boolean
   // 自分の PR に自分が書いた、他の人の返信がない未解決スレッド。レビュアー向けの解説なので未解決として扱わない
   isSelfExplanatoryNote?: boolean
+  // 自分が返信したあとに、ほかの人のコメントが付いていないスレッド。読み返す必要が少ないため、view 側で 1 行に折りたたむ
+  isRepliedByViewer?: boolean
   viewerCanReply?: boolean
   viewerCanResolve?: boolean
   viewerCanUnresolve?: boolean
@@ -736,7 +752,7 @@ export type PrActivityTimelineModel = {
 /**
  * CI 上の AI レビューを起動するためのトリガーコメント（`!ai review` など）かを判定する。
  *
- * 人が読む内容を持たない合図なので、コメント履歴や AI の妥当性評価の対象から外すために使う。
+ * 人が読む内容を持たない合図なので、コメント履歴や AI の分析の対象から外すために使う。
  * 前後の空白を除いた本文が `!ai` で始まるものだけを対象にし、文の途中に `!ai` が出てくるコメントや
  * `!aim` のような別の語は対象にしない。
  */
@@ -880,6 +896,152 @@ export function isAuthorSelfExplanatoryThread(
   return !thread.comments.slice(1).some((c) => c.authorLogin.toLowerCase() !== prAuthorLower)
 }
 
+/**
+ * worker の応答を待つ間に、Orca がリクエストをタイムアウトにしたかを判定する。
+ * worker の処理は続いているため、GitHub への書き込みは反映されることがある。
+ * エラーの文面は「host did not answer」など複数あるため、code で判定する。
+ */
+export function isPanelRequestTimeout(err: unknown): boolean {
+  return (err as { code?: unknown } | null | undefined)?.code === 'timeout'
+}
+
+/** スレッドの最後のコメントが、ほかの人のコメントへの自分の返信かを判定する。 */
+export function isRepliedByViewer(thread: PrReviewThread, viewerLogin: string): boolean {
+  const { comments } = stripCiAiTriggerComments(thread)
+  const last = comments[comments.length - 1]
+  return (
+    last?.authorLogin.toLowerCase() === viewerLogin.toLowerCase() &&
+    hasCommentByOthers(comments, viewerLogin)
+  )
+}
+
+export type AdviceTarget = {
+  // スレッドの ID。全体コメントとレビューの総評のときは、そのコメントの ID
+  id: string
+  // 自分以外の人の、最後のコメントの ID
+  lastCommentId: string
+  // この対象を指す ID。対象の ID と、同期で検知した新着コメント・レビューの ID（`new:` を付けたもの）。
+  // レビューの総評と、そのレビューに含まれるスレッドは同じレビューの ID を持つため、`new:` で区別する
+  refIds: string[]
+  // 最後のコメントの投稿日時（epoch ms）。自動で分析しないものは null
+  autoDetectableAt: number | null
+  // 自分の返信で区切った、やり取りの 1 回ごとの ID。入力中の返信を、返信したあとの新しいコメントに引き継がないために使う
+  roundId: string
+  isReplied: boolean
+}
+
+/**
+ * 自分の PR に付いた、AI が分析するコメントを返す。
+ *
+ * 返信済みのものも含める。返信したあとのカードに「返信済み」と表示するため。
+ * スレッドに属さない Bot の投稿は、CI の結果などの自動の投稿なので含めない。
+ */
+export function listAdviceTargets(
+  detail: PrDetailData,
+  { advices, failures, pendingIds, replyTargets }: PrCommentAdviceState
+): AdviceTarget[] {
+  if (!detail.summary.roles.isAuthor) return []
+  const myLogin = detail.summary.authorLogin.toLowerCase()
+  const isMine = (c: { authorLogin: string }): boolean => c.authorLogin.toLowerCase() === myLogin
+  const targets: AdviceTarget[] = []
+
+  for (const thread of detail.reviewThreads) {
+    const { comments } = stripCiAiTriggerComments(thread)
+    const others = comments.filter((c) => !isMine(c))
+    const lastByOthers = others[others.length - 1]
+    if (!lastByOthers) continue
+    const isReplied = comments[comments.length - 1] !== lastByOthers
+    if (thread.isResolved && !isReplied) continue
+    const mine = comments.filter(isMine)
+    targets.push({
+      id: thread.id,
+      lastCommentId: lastByOthers.id,
+      refIds: [
+        thread.id,
+        ...others.flatMap((c) => (c.reviewId ? [c.id, c.reviewId] : [c.id])).map(toDetectedId)
+      ],
+      autoDetectableAt: toTimestampMs(lastByOthers.createdAt),
+      roundId: `${thread.id}:${mine[mine.length - 1]?.id ?? ''}`,
+      isReplied
+    })
+  }
+
+  const generalComments = [
+    ...detail.reviews
+      .filter((r) => ['CHANGES_REQUESTED', 'COMMENTED', 'APPROVED'].includes(r.state))
+      .map((r) => ({
+        ...r,
+        createdAt: r.submittedAt ?? '',
+        // 承認の本文は「LGTM」だけのことが多いので、利用者がボタンを押したときだけ分析する
+        isAutoDetectable: r.state !== 'APPROVED'
+      })),
+    ...detail.issueComments.map((c) => ({ ...c, isAutoDetectable: true }))
+  ]
+  const myComments = detail.issueComments.filter((c) => isMine(c) && !isCiAiTriggerComment(c.body))
+  const isRepliedByMe = (target: { id: string; createdAt: string }): boolean =>
+    myComments.some((mine) => {
+      const repliedId = replyTargets[String(mine.databaseId)]
+      if (repliedId) return repliedId === target.id
+      // どのコメントへの返信か分からないときは、それより前のコメントに返信したとみなす。
+      // ただし、分析の結果・失敗・分析中の表示があるコメントは、別の用件のコメントで表示が消えないように、返信済みにしない。
+      // 同期で検知して順番を待っているもの（`new:` の付いた ID）は、検知する前に返信していることがあるので、返信済みにする
+      const hasAdviceState =
+        target.id in advices || target.id in failures || pendingIds.includes(target.id)
+      return !hasAdviceState && toTimestampMs(mine.createdAt) > toTimestampMs(target.createdAt)
+    })
+  for (const c of generalComments) {
+    if (isMine(c) || isAutomatedBotLogin(c.authorLogin, c.authorIsBot)) continue
+    if (!c.body.trim() || isCiAiTriggerComment(c.body)) continue
+    targets.push({
+      id: c.id,
+      lastCommentId: c.id,
+      refIds: c.isAutoDetectable ? [c.id, toDetectedId(c.id)] : [c.id],
+      autoDetectableAt: c.isAutoDetectable ? toTimestampMs(c.createdAt) : null,
+      roundId: c.id,
+      isReplied: isRepliedByMe(c)
+    })
+  }
+  return targets
+}
+
+/** 同期で検知した新着コメント・レビューの ID を、分析の対象の ID と区別できる形にする。 */
+export function toDetectedId(commentId: string): string {
+  return `new:${commentId}`
+}
+
+export type AdviceView =
+  | { status: 'analyzed'; advice: CommentAdvice; roundId: string }
+  | { status: 'replied'; advice: CommentAdvice }
+  | { status: 'failed'; reason: string }
+  | { status: 'analyzing' | 'unanalyzed' }
+
+/** 分析の対象ごとに、カードに表示する状態を返す。キーは対象の ID。 */
+export function buildAdviceViews(
+  detail: PrDetailData,
+  state: PrCommentAdviceState
+): Map<string, AdviceView> {
+  const views = new Map<string, AdviceView>()
+  for (const target of listAdviceTargets(detail, state)) {
+    const advice = state.advices[target.id]
+    if (target.isReplied) {
+      // 分析していないコメントに返信したときは、カードに追加で伝えることがない
+      if (advice) views.set(target.id, { status: 'replied', advice })
+      continue
+    }
+    const failedId = target.refIds.find((id) => id in state.failures)
+    if (advice?.lastCommentId === target.lastCommentId) {
+      views.set(target.id, { status: 'analyzed', advice, roundId: target.roundId })
+    } else if (target.refIds.some((id) => state.pendingIds.includes(id))) {
+      views.set(target.id, { status: 'analyzing' })
+    } else if (failedId) {
+      views.set(target.id, { status: 'failed', reason: state.failures[failedId] })
+    } else {
+      views.set(target.id, { status: 'unanalyzed' })
+    }
+  }
+  return views
+}
+
 function toTimestampMs(iso: string): number {
   const ms = Date.parse(iso)
   return Number.isFinite(ms) ? ms : 0
@@ -901,6 +1063,7 @@ export function buildPrActivityTimeline(
     sortOrder?: 'asc' | 'desc'
     includeResolved?: boolean
     alwaysShowIds?: readonly string[]
+    viewerLogin?: string | null
   }
 ): PrActivityTimelineModel {
   const includeResolved = options?.includeResolved === true
@@ -1022,6 +1185,7 @@ export function buildPrActivityTimeline(
       participantLogins,
       latestReplyIso: replies.length > 0 ? replies[replies.length - 1].createdAt : null,
       isSelfExplanatoryNote,
+      isRepliedByViewer: isRepliedByViewer(thread, options?.viewerLogin ?? ''),
       viewerCanReply: thread.viewerCanReply,
       viewerCanResolve: thread.viewerCanResolve,
       viewerCanUnresolve: thread.viewerCanUnresolve

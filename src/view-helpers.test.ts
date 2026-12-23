@@ -28,6 +28,7 @@ import {
 } from './syntax-highlight'
 import {
   buildCardReviewerRowModel,
+  buildCommentExcerpt,
   buildFallbackAvatarDataUri,
   buildPrActivityTimeline,
   computeTabBadges,
@@ -36,6 +37,7 @@ import {
   filterInboxPrs,
   filterMyPrs,
   filterReleaseRequestedPrs,
+  findNotificationComments,
   hasCommentByOthers,
   hasReleaseRequestedPrs,
   isAuthorSelfExplanatoryThread,
@@ -50,6 +52,7 @@ import {
 import { computeStatusBarState, decoratePrCardsWithState } from './state-diff'
 import type {
   AiPrAnalysisResult,
+  NotificationItem,
   PrChangedFile,
   PrDetailData,
   PrSummaryCard,
@@ -402,6 +405,70 @@ describe('buildCardReviewerRowModel', () => {
   })
 })
 
+describe('buildCommentExcerpt', () => {
+  describe('Markdown と HTML を含むコメントを渡した場合', () => {
+    test('記号と HTML コメントを除き、1 行にまとめて返すこと', () => {
+      const body = [
+        '<!-- marker -->',
+        '## 確認結果',
+        '- **user_id** が `nil` のとき、[仕様](https://example.com/spec) と違います',
+        '```suggestion',
+        'return if a < b',
+        '```',
+        '<details><summary>詳細</summary>![図](https://example.com/a.png)</details>'
+      ].join('\n')
+      assert.equal(
+        buildCommentExcerpt(body),
+        '確認結果 user_id が nil のとき、仕様 と違います return if a < b 詳細 （画像）'
+      )
+    })
+  })
+
+  describe('コードの中に山括弧を含むコメントを渡した場合', () => {
+    test('コードブロックの中身を残すこと', () => {
+      assert.equal(
+        buildCommentExcerpt('```suggestion\n  <UserCard :user="user" />\n```'),
+        '<UserCard :user="user" />'
+      )
+      // GitHub のコメントには、改行が CRLF のものがある
+      assert.equal(buildCommentExcerpt('```ruby\r\nreturn if a\r\n```'), 'return if a')
+    })
+
+    test('インラインコードの中身を残し、外側の HTML のタグだけを除くこと', () => {
+      assert.equal(
+        buildCommentExcerpt('`<UserCard>` は `Promise<void>` を<br>返す<b>関数</b>です'),
+        '<UserCard> は Promise<void> を 返す 関数 です'
+      )
+    })
+  })
+
+  describe('ほかの人の発言を引用したコメントを渡した場合', () => {
+    test('引用した行を除き、投稿者の発言だけを返すこと', () => {
+      assert.equal(
+        buildCommentExcerpt('> ここは nil になりませんか？\n> 確認してください\n\nなりません'),
+        'なりません'
+      )
+    })
+
+    test('引用だけのコメントでは、引用した文章を返すこと', () => {
+      assert.equal(buildCommentExcerpt('> ここは nil になりませんか？'), 'ここは nil になりませんか？')
+    })
+  })
+
+  describe('長い HTML コメントで始まり、切り詰めで閉じ記号がなくなる場合', () => {
+    test('HTML コメントの中身を返さないこと', () => {
+      assert.equal(buildCommentExcerpt(`<!-- ${'a'.repeat(10_000)} -->本文`), '')
+    })
+  })
+
+  describe('90 文字を超えるコメントを渡した場合', () => {
+    test('絵文字を途中で分割せず、90 文字で切り詰めて … を付けること', () => {
+      assert.equal(buildCommentExcerpt('😀'.repeat(91)), `${'😀'.repeat(90)}…`)
+      assert.equal(buildCommentExcerpt('あ'.repeat(90)), 'あ'.repeat(90))
+    })
+  })
+})
+
 describe('buildPrActivityTimeline', () => {
   // 未解決スレッド T1（bob 起票・ken 返信）、解決済みスレッド T2（alice 起票・bob 返信）、
   // Bot が起票した未解決スレッド T3、承認・修正依頼・空の COMMENTED レビュー、全体コメント、Bot の投稿を混ぜた PR 詳細
@@ -593,7 +660,6 @@ describe('buildPrActivityTimeline', () => {
         ['th:T3', 'th:T1', 'rev:R2', 'ic:IC1', 'rev:R3']
       )
       assert.equal(tl.totalCount, 5)
-      assert.equal(tl.visibleDefaultCount, 5)
       assert.equal(tl.resolvedThreadCount, 1)
       assert.equal(tl.unresolvedThreadCount, 2)
       // 隠している T2 のコメント（alice の起票・bob の返信）は件数に含めない
@@ -629,6 +695,27 @@ describe('buildPrActivityTimeline', () => {
     })
   })
 
+  describe('alwaysShowIds に、既定では表示しないコメントを指定した場合', () => {
+    test('Bot の全体コメントとレビュー、解決済みのスレッドを、指定したものだけ表示すること', () => {
+      const idsFor = (...alwaysShowIds: string[]) => {
+        const tl = buildPrActivityTimeline(buildMixedActivityDetail(), {
+          sortOrder: 'asc',
+          alwaysShowIds
+        })
+        assert.equal(tl.totalCount, tl.items.length)
+        return tl.items.map((i) => i.id)
+      }
+      const defaults = ['th:T3', 'th:T1', 'rev:R2', 'ic:IC1', 'rev:R3']
+      const added = (...ids: string[]) => idsFor(...ids).filter((id) => !defaults.includes(id))
+
+      assert.deepEqual(added('IC2'), ['ic:IC2'])
+      assert.deepEqual(added('R4'), ['rev:R4'])
+      assert.deepEqual(added('C3'), ['th:T2'])
+      assert.deepEqual(added('C4'), ['th:T2'])
+      assert.deepEqual(added('C1'), [])
+    })
+  })
+
   describe('includeResolved: true を指定した場合', () => {
     test('解決済みスレッドを isResolved: true の 1 件として含め、参加者集計にもそのコメントを加えること', () => {
       const tl = buildPrActivityTimeline(buildMixedActivityDetail(), {
@@ -641,8 +728,6 @@ describe('buildPrActivityTimeline', () => {
         ['th:T3', 'th:T1', 'th:T2', 'rev:R2', 'ic:IC1', 'rev:R3']
       )
       assert.equal(tl.totalCount, 6)
-      // 既定表示の件数は includeResolved の指定で変わらない
-      assert.equal(tl.visibleDefaultCount, 5)
       assert.equal(tl.resolvedThreadCount, 1)
 
       const resolved = tl.items.find((i) => i.id === 'th:T2')
@@ -771,7 +856,6 @@ describe('buildPrActivityTimeline', () => {
       assert.equal(tl.unresolvedThreadCount, 0)
       assert.equal(tl.resolvedThreadCount, 0)
       assert.equal(tl.selfExplanatoryThreadCount, 1)
-      assert.equal(tl.visibleDefaultCount, 0)
       assert.equal(tl.totalCount, 0)
       assert.deepEqual(tl.participants, [])
     })
@@ -789,6 +873,17 @@ describe('buildPrActivityTimeline', () => {
       assert.equal(tl.unresolvedThreadCount, 0)
       assert.equal(tl.selfExplanatoryThreadCount, 1)
       assert.equal(tl.participants[0].unresolvedThreadCount, 0)
+    })
+
+    test('alwaysShowIds に含まれるコメントのスレッドは、既定でも表示すること', () => {
+      const tl = buildPrActivityTimeline(
+        buildAuthorNoteDetail({ viewerIsAuthor: true, replyAuthors: [] }),
+        { alwaysShowIds: ['NC1'] }
+      )
+      assert.deepEqual(
+        tl.items.map((i) => i.id),
+        ['th:N1']
+      )
     })
 
     test('自分の追記だけが続くスレッドも、ログインの大文字小文字を区別せず解説として扱うこと', () => {
@@ -811,7 +906,6 @@ describe('buildPrActivityTimeline', () => {
       )
       assert.equal(tl.unresolvedThreadCount, 1)
       assert.equal(tl.selfExplanatoryThreadCount, 0)
-      assert.equal(tl.visibleDefaultCount, 1)
     })
   })
 
@@ -1033,7 +1127,6 @@ describe('buildPrActivityTimeline', () => {
       assert.equal(tl.resolvedThreadCount, 0)
       assert.equal(tl.selfExplanatoryThreadCount, 0)
       assert.equal(tl.totalCount, 4)
-      assert.equal(tl.visibleDefaultCount, 4)
       // ken と dave はトリガーしか投稿していないので、絞り込みチップに出さない
       assert.deepEqual(
         tl.participants.map((p) => `${p.login}:${p.eventCount}`).sort(),
@@ -1060,6 +1153,138 @@ describe('buildPrActivityTimeline', () => {
       })
       assert.equal(tl.activeAuthorFilter, null)
       assert.equal(tl.items.length, 4)
+    })
+  })
+})
+
+describe('findNotificationComments', () => {
+  const review = (id: string, authorLogin: string, state: string, body: string, day: number) => ({
+    id,
+    databaseId: null,
+    authorLogin,
+    state,
+    body,
+    submittedAt: `2026-12-${day}T00:00:00Z`,
+    url: ''
+  })
+  const threadComment = (id: string, reviewId: string) => ({
+    id,
+    reviewId,
+    databaseId: null,
+    authorLogin: 'bob',
+    body: '確認してください',
+    path: 'app/report.rb',
+    line: 1,
+    originalLine: 1,
+    diffHunk: '',
+    createdAt: '2026-12-21T00:00:00Z',
+    url: '',
+    replyToDatabaseId: null
+  })
+  const thread = (id: string, comments: ReturnType<typeof threadComment>[]) => ({
+    id,
+    isResolved: false,
+    isOutdated: false,
+    path: 'app/report.rb',
+    line: 1,
+    originalLine: 1,
+    diffSide: 'RIGHT' as const,
+    comments
+  })
+  const detail: PrDetailData = {
+    summary: buildSamplePr({}),
+    body: '',
+    reviews: [
+      review('APPROVED_NEW', 'alice', 'APPROVED', '', 22),
+      review('APPROVED_OLD', 'alice', 'APPROVED', '', 20),
+      review('CHANGES', 'bob', 'CHANGES_REQUESTED', '', 20),
+      review('CHANGES_WITH_CODE', 'dave', 'CHANGES_REQUESTED', '', 20),
+      review('WITH_BODY', 'bob', 'COMMENTED', '確認しました', 20),
+      review('CODE_ONLY', 'bob', 'COMMENTED', '', 20)
+    ],
+    reviewThreads: [
+      thread('T1', [threadComment('C1', 'OTHER'), threadComment('C2', 'CODE_ONLY')]),
+      thread('T2', [threadComment('C3', 'CODE_ONLY')]),
+      thread('T3', [threadComment('C4', 'CHANGES_WITH_CODE')])
+    ],
+    issueComments: [
+      {
+        id: 'ISSUE',
+        databaseId: null,
+        authorLogin: 'bob',
+        body: '全体を確認しました',
+        createdAt: '2026-12-21T00:00:00Z',
+        url: ''
+      }
+    ],
+    files: [],
+    fetchedAt: 0
+  }
+  const find = (overrides: Partial<NotificationItem>) =>
+    findNotificationComments(
+      {
+        id: 'n1',
+        prKey: 'acme/app#1',
+        repo: 'acme/app',
+        prNumber: 1,
+        prTitle: '',
+        kind: 'commented',
+        actor: 'bob',
+        summary: '',
+        createdAt: Date.parse('2026-12-21T00:00:00Z'),
+        read: false,
+        ...overrides
+      },
+      detail
+    )
+
+  describe('コメントの通知を渡した場合', () => {
+    test('全体コメントと本文のあるレビューは、ID が一致するものを返すこと', () => {
+      assert.deepEqual(find({ targetIds: ['ISSUE', 'WITH_BODY'] }), ['ISSUE', 'WITH_BODY'])
+    })
+
+    test('本文のないレビューは、そのレビューで送信したコードへのコメントをすべて返すこと', () => {
+      assert.deepEqual(find({ targetIds: ['CODE_ONLY'] }), ['C2', 'C3'])
+    })
+
+    test('削除されて見つからないときは、空の配列を返すこと', () => {
+      assert.deepEqual(find({ targetIds: ['DELETED'] }), [])
+    })
+  })
+
+  describe('targetIds のない以前の通知を渡した場合', () => {
+    test('通知の ID に含まれるコメントとレビューを返すこと', () => {
+      assert.deepEqual(find({ id: 'notif:acme/app#1:comment:ic:ISSUE:1797981691080' }), ['ISSUE'])
+      assert.deepEqual(find({ id: 'notif:acme/app#1:comment:rv:CODE_ONLY:1797981691080' }), [
+        'C2',
+        'C3'
+      ])
+    })
+
+    test('件数の増加だけで検知した通知では、null を返すこと', () => {
+      assert.equal(find({ id: 'notif:acme/app#1:comment:12:1797981691080' }), null)
+    })
+  })
+
+  describe('承認または変更要求の通知を渡した場合', () => {
+    const approved = { kind: 'approved', actor: 'Alice' } as const
+
+    test('通知の作成時点で最新だった、同じ人の同じ種類のレビューを返すこと', () => {
+      assert.deepEqual(find(approved), ['APPROVED_OLD'])
+      const createdAt = Date.parse('2026-12-23T00:00:00Z')
+      assert.deepEqual(find({ ...approved, createdAt }), ['APPROVED_NEW'])
+      assert.deepEqual(find({ kind: 'changes_requested', actor: 'bob' }), ['CHANGES'])
+    })
+
+    test('レビューと一緒に送信したコードへのコメントも返すこと', () => {
+      assert.deepEqual(find({ kind: 'changes_requested', actor: 'dave' }), [
+        'CHANGES_WITH_CODE',
+        'C4'
+      ])
+    })
+
+    test('取り消されて見つからないときは、空の配列を返すこと', () => {
+      assert.deepEqual(find({ kind: 'changes_requested', actor: 'alice' }), [])
     })
   })
 })

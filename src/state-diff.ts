@@ -2,6 +2,7 @@ import { isInboxCandidatePr } from './panel-helpers'
 import type {
   AiJobState,
   AiPrAnalysisResult,
+  FetchedCommentPreview,
   NotificationItem,
   PrSummaryCard,
   PrUnreadSummary
@@ -46,6 +47,44 @@ export function buildAiSignature(
     .map((t) => t.id)
     .join(',')
   return `${pr.headRefOid}:${pr.commentCount}:${pr.totalThreadCount}:${tokenTail}`
+}
+
+/** 「@bob からコメントが 1 件追加された」の形の要約を返す。 */
+function buildCommentedSummary(logins: string[], count: number): string {
+  const names = [...new Set(logins.map((login) => login || 'reviewer'))]
+  const from =
+    names.length <= 2
+      ? `${names.map((name) => `@${name}`).join('、')} から`
+      : `@${names[0]} ほか ${names.length - 1} 人から`
+  return `${from}コメントが ${count} 件追加された`
+}
+
+/**
+ * 新着コメントの通知に、コメントの冒頭と実際の件数を設定する。
+ *
+ * 一覧で取得できる新着は、レビュー単位の ID になっている。
+ * コードへのコメントを 5 件まとめて送信したレビューも 1 件に数えるため、件数は GitHub から取得した値で書き直す。
+ * 取得できなかった通知は変更しない。
+ */
+export function attachCommentPreviews(
+  notifications: NotificationItem[],
+  fetchedById: ReadonlyMap<string, FetchedCommentPreview>
+): NotificationItem[] {
+  return notifications.map((notif) => {
+    const fetched = (notif.targetIds ?? []).flatMap((id) => fetchedById.get(id) ?? [])
+    if (fetched.length === 0) return notif
+    const oldestFirst = [...fetched].sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    const missingCount = (notif.targetIds ?? []).length - fetched.length
+    const first = oldestFirst.find((c) => c.text)
+    return {
+      ...notif,
+      summary: buildCommentedSummary(
+        oldestFirst.map((c) => c.authorLogin),
+        fetched.reduce((sum, c) => sum + c.commentCount, missingCount)
+      ),
+      ...(first ? { preview: { text: first.text, location: first.location } } : {})
+    }
+  })
 }
 
 export function evaluatePrStateTransitions(params: {
@@ -162,8 +201,7 @@ export function evaluatePrStateTransitions(params: {
         if (currentTokens.length > 0) {
           if (newExternalTokens.length > 0) {
             hasNewExternalComment = true
-            const lastActor =
-              newExternalTokens[newExternalTokens.length - 1].authorLogin || 'reviewer'
+            const authorLogins = newExternalTokens.map((t) => t.authorLogin)
             newNotifications.push({
               id: `notif:${pr.key}:comment:${newExternalTokens[0].id}:${now}`,
               prKey: pr.key,
@@ -171,10 +209,12 @@ export function evaluatePrStateTransitions(params: {
               prNumber: pr.number,
               prTitle: pr.title,
               kind: 'commented',
-              actor: lastActor,
-              summary: `@${lastActor} らから新しいコメントが ${newExternalTokens.length} 件追加された`,
+              actor: authorLogins[authorLogins.length - 1] || 'reviewer',
+              summary: buildCommentedSummary(authorLogins, newExternalTokens.length),
               createdAt: now,
-              read: false
+              read: false,
+              // トークンは、種別の接頭辞（`ic:` など）と GitHub 上の ID をつないだ文字列
+              targetIds: newExternalTokens.map((t) => t.id.replace(/^[a-z]+:/, ''))
             })
           }
         } else if (countDelta > 0) {

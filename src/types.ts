@@ -43,6 +43,24 @@ export type NotificationItem = {
   summary: string
   createdAt: number
   read: boolean
+  // 新しく付いたコメントとレビューの GitHub 上の ID。通知を開いたときに、該当のコメントへ移動するために使う
+  targetIds?: string[]
+  // 新しく付いたコメントのうち、最初の 1 件の冒頭
+  preview?: CommentPreview
+}
+
+export type CommentPreview = {
+  text: string
+  // コードへのコメントのときだけ、ファイル名と行番号（`order_summary.rb:L42`）が入る
+  location: string | null
+}
+
+/** GitHub から取得した、新着コメント（レビューを含む）の冒頭と件数。 */
+export type FetchedCommentPreview = CommentPreview & {
+  authorLogin: string
+  createdAt: string
+  // レビューのときは、本文とコードへのコメントの合計
+  commentCount: number
 }
 
 export type ReviewerStatusEntry = {
@@ -154,6 +172,8 @@ export type PrThreadComment = {
   createdAt: string
   url: string
   replyToDatabaseId: number | null
+  // このコメントを送信したレビューの ID。返信も 1 件ごとに別のレビューになる
+  reviewId?: string | null
 }
 
 export type PrReviewThread = {

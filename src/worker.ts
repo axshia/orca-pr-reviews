@@ -18,6 +18,7 @@ import { pickStackedPrs } from './pr-stack'
 import './protocol'
 import { parseUnifiedPatchLines } from './snippet-anchor'
 import {
+  attachCommentPreviews,
   buildAiSignature,
   computeStatusBarState,
   decoratePrCardsWithState,
@@ -29,6 +30,7 @@ import type {
   AiJobState,
   AiPrAnalysisResult,
   DashboardSnapshot,
+  FetchedCommentPreview,
   NotionTicketSummary,
   NotificationItem,
   PendingReviewCommentItem,
@@ -475,6 +477,16 @@ export default function activate(orca: OrcaWorkerApi): void {
           existingAnalyses: preAnalyses
         })
 
+        // storage のロック中に GitHub の応答を待たないよう、ロックを取る前に取得する
+        const commentPreviews = await gh
+          .fetchCommentPreviews(preDiff.newNotifications.flatMap((n) => n.targetIds ?? []))
+          .catch((err) => {
+            orca.log(
+              `新着コメントの取得エラー: ${safeShortText(err instanceof Error ? err.message : String(err))}`
+            )
+            return new Map<string, FetchedCommentPreview>()
+          })
+
         const succeededAutoAssignKeys = new Set<string>()
         const autoAssignedNotifications: NotificationItem[] = []
         for (const targetPr of preDiff.prsToAutoAssign) {
@@ -523,6 +535,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             allowAutoActions,
             existingAnalyses: latestAnalyses
           })
+          diff.newNotifications = attachCommentPreviews(diff.newNotifications, commentPreviews)
 
           for (const key of succeededAutoAssignKeys) {
             if (diff.nextTracker.seenByPr[key]) {
@@ -560,7 +573,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           await notifyDesktop(
             settings,
             `PR #${notif.prNumber} (${notif.repo})`,
-            `${notif.summary}: ${notif.prTitle}`
+            `${notif.preview ? `${notif.summary}「${notif.preview.text}」` : notif.summary}\n${notif.prTitle}`
           )
         }
 
@@ -925,11 +938,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { snapshot }
   })
 
-  orca.panels.handle('pr.selectInViews', async ({ prKey, reveal }) => {
-    orca.panels.post('ui.prSelected', {
-      prKey,
-      ...(reveal ? { reveal } : {})
-    })
+  orca.panels.handle('pr.selectInViews', async (selection) => {
+    orca.panels.post('ui.prSelected', selection)
     return { ok: true }
   })
 

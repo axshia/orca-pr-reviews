@@ -1,7 +1,9 @@
+import { baseNameOf } from './file-tree'
 import type {
   AiCommentValidityKind,
   AiOverallVerdictKind,
   CiRollupState,
+  NotificationItem,
   PrDetailData,
   PrReviewThread,
   PrSummaryCard,
@@ -722,8 +724,6 @@ export type PrActivityTimelineModel = {
   participants: TimelineParticipantSummary[]
   // 現在の includeResolved 設定で表示対象になる件数（発言者絞り込みの前）
   totalCount: number
-  // 解決済みスレッドを隠した既定表示での件数。タブの件数表示が隠れたスレッドで膨らまないようにするための値
-  visibleDefaultCount: number
   resolvedThreadCount: number
   // 自分の解説スレッド（isSelfExplanatoryNote）を除いた未解決スレッドの件数
   unresolvedThreadCount: number
@@ -753,6 +753,95 @@ export function stripCiAiTriggerComments(thread: PrReviewThread): PrReviewThread
   const meaningfulComments = thread.comments.filter((c) => !isCiAiTriggerComment(c.body))
   if (meaningfulComments.length === thread.comments.length) return thread
   return { ...thread, comments: meaningfulComments }
+}
+
+/** コードの位置を `order_summary.rb:L42` の形で返す。 */
+export function formatCodeLocation(path: string, line: number | null | undefined): string {
+  return `${baseNameOf(path)}${line ? `:L${line}` : ''}`
+}
+
+const COMMENT_EXCERPT_MAX_CHARS = 90
+
+/**
+ * コメントの本文から Markdown と HTML の記号を除き、通知と履歴に 1 行で表示できる長さに切り詰める。
+ *
+ * 引用した行は、ほかの人の発言をコメントの投稿者の発言と読み違えるため除く。引用だけのコメントでは残す。
+ */
+export function buildCommentExcerpt(body: string): string {
+  // 長い本文では正規表現の処理に数秒かかるため、冒頭を作るのに十分な長さに切ってから処理する
+  const withoutComments = body
+    .slice(0, 10_000)
+    .replace(/\r\n/g, '\n')
+    .replace(/<!--[\s\S]*?(?:-->|$)/g, ' ')
+  const withoutQuotes = withoutComments.replace(/^\s*>.*$/gm, '')
+  const text = (withoutQuotes.trim() ? withoutQuotes : withoutComments)
+    .replace(/!\[[^\]]*\]\([^)]*\)|<img\b[^>]*>/gi, '（画像）')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    // コードの中の `<UserCard>` や `Promise<void>` は、HTML のタグとして扱わずに残す
+    .replace(
+      /```.*\n([\s\S]*?)```|`([^`\n]*)`|<\/?[a-z][^>]*>/gi,
+      (_, block?: string, code?: string) => block ?? code ?? ' '
+    )
+    .replace(/^\s*(?:#{1,6}|>+|[-*+]|\d+\.)\s+/gm, '')
+    .replace(/\*\*|`/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const chars = Array.from(text)
+  return chars.length > COMMENT_EXCERPT_MAX_CHARS
+    ? `${chars.slice(0, COMMENT_EXCERPT_MAX_CHARS).join('')}…`
+    : text
+}
+
+/**
+ * 通知の対象になったコメントとレビューの ID を返す。
+ * targetIds がない以前の通知では、通知の ID（`notif:<PR>:comment:<種別>:<コメントの ID>:<時刻>`）から取り出す。
+ * 件数の増加だけで検知した通知には ID がないため、null を返す。
+ */
+function notificationTargetIds(notif: NotificationItem): string[] | null {
+  if (notif.targetIds) return notif.targetIds
+  const legacyId = /:comment:(?:ic|rv):(.+):\d+$/.exec(notif.id)?.[1]
+  return legacyId ? [legacyId] : null
+}
+
+/**
+ * 通知の対象を、PR の詳細のコメントとレビューから探し、その ID を返す。
+ * 削除や取り消しで見つからないときは空の配列、どのコメントの通知かを特定できないときは null を返す。
+ *
+ * 承認と変更要求の通知には ID がないため、通知の作成時点で最新だった、同じ人の同じ種類のレビューを対象にする。
+ * コードへのコメントは、通知にはレビューの ID しか残っていないため、そのレビューで送信したコメントをすべて対象にする。
+ */
+export function findNotificationComments(
+  notif: NotificationItem,
+  detail: PrDetailData
+): string[] | null {
+  const codeCommentIds = (reviewIds: string[]) =>
+    detail.reviewThreads
+      .flatMap((t) => t.comments)
+      .filter((c) => c.reviewId && reviewIds.includes(c.reviewId))
+      .map((c) => c.id)
+
+  if (notif.kind === 'approved' || notif.kind === 'changes_requested') {
+    const reviewState = notif.kind === 'approved' ? 'APPROVED' : 'CHANGES_REQUESTED'
+    const actorLower = notif.actor.toLowerCase()
+    const latest = detail.reviews
+      .filter(
+        (r) =>
+          r.authorLogin.toLowerCase() === actorLower &&
+          r.state.toUpperCase() === reviewState &&
+          toTimestampMs(r.submittedAt || '') <= notif.createdAt
+      )
+      .sort((a, b) => toTimestampMs(a.submittedAt || '') - toTimestampMs(b.submittedAt || ''))
+      .pop()
+    return latest ? [latest.id, ...codeCommentIds([latest.id])] : []
+  }
+
+  const targetIds = notificationTargetIds(notif)
+  if (!targetIds) return null
+  return [
+    ...detail.issueComments.filter((c) => targetIds.includes(c.id)).map((c) => c.id),
+    ...detail.reviews.filter((r) => targetIds.includes(r.id) && r.body.trim()).map((r) => r.id),
+    ...codeCommentIds(targetIds)
+  ]
 }
 
 /**
@@ -803,6 +892,7 @@ function toTimestampMs(iso: string): number {
  * インラインスレッドは返信の数だけカードが並ぶと会話の流れを追えないため、1 スレッドを 1 アイテムにまとめる。
  * 解決済みスレッドと自分の解説スレッドは既定で items から外す（includeResolved: true で含める）。
  * AI レビューのトリガーコメント（`!ai review` など）は読む内容がないため、表示設定によらず items・件数・参加者から外す。
+ * alwaysShowIds のコメントは、Bot の投稿や解決済みのスレッドでも表示する。通知から開いたコメントが、履歴に出ないことを避けるため。
  */
 export function buildPrActivityTimeline(
   detail: PrDetailData,
@@ -810,9 +900,11 @@ export function buildPrActivityTimeline(
     authorFilter?: string | null
     sortOrder?: 'asc' | 'desc'
     includeResolved?: boolean
+    alwaysShowIds?: readonly string[]
   }
 ): PrActivityTimelineModel {
   const includeResolved = options?.includeResolved === true
+  const alwaysShowIds = new Set(options?.alwaysShowIds)
   const statusByLower = new Map<string, ReviewerStatusEntry>()
   for (const rs of detail.summary.reviewerStatuses) {
     statusByLower.set(rs.login.toLowerCase(), rs)
@@ -824,7 +916,9 @@ export function buildPrActivityTimeline(
   // 1. レビューイベント（承認・変更要求・本文付き総評コメント。空の COMMENTED ラッパーは重複防止のため除外）
   for (const rev of detail.reviews) {
     const rsEntry = statusByLower.get(rev.authorLogin.toLowerCase())
-    if (isAutomatedBotLogin(rev.authorLogin, rsEntry?.isBot)) continue
+    if (isAutomatedBotLogin(rev.authorLogin, rsEntry?.isBot) && !alwaysShowIds.has(rev.id)) {
+      continue
+    }
     const upper = rev.state.toUpperCase()
     // 本文が AI レビューのトリガーだけのレビューは、本文なしとして扱う。
     // 承認と変更要求はレビューの状態そのものに意味があるためイベントを残し、COMMENTED は下の判定で落ちる
@@ -937,7 +1031,9 @@ export function buildPrActivityTimeline(
   // 3. 一般 PR コメント (IssueComment)
   for (const ic of detail.issueComments) {
     const rsEntry = statusByLower.get(ic.authorLogin.toLowerCase())
-    if (isAutomatedBotLogin(ic.authorLogin, rsEntry?.isBot)) continue
+    if (isAutomatedBotLogin(ic.authorLogin, rsEntry?.isBot) && !alwaysShowIds.has(ic.id)) {
+      continue
+    }
     if (isCiAiTriggerComment(ic.body)) continue
     nonThreadItems.push({
       id: `ic:${ic.id}`,
@@ -955,7 +1051,11 @@ export function buildPrActivityTimeline(
 
   const visibleThreadItems = includeResolved
     ? threadItems
-    : threadItems.filter((item) => !item.isResolved && !item.isSelfExplanatoryNote)
+    : threadItems.filter(
+        (item) =>
+          (!item.isResolved && !item.isSelfExplanatoryNote) ||
+          [item.rootComment, ...(item.replies ?? [])].some((c) => c && alwaysShowIds.has(c.id))
+      )
   const scopedItems: PrTimelineItem[] = [...nonThreadItems, ...visibleThreadItems]
 
   const sortOrder = options?.sortOrder ?? 'asc'
@@ -1042,7 +1142,6 @@ export function buildPrActivityTimeline(
   return {
     participants,
     totalCount: scopedItems.length,
-    visibleDefaultCount: nonThreadItems.length + unresolvedThreadCount,
     resolvedThreadCount,
     unresolvedThreadCount,
     selfExplanatoryThreadCount,

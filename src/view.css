@@ -815,6 +815,17 @@ body {
   gap: 6px;
   transition: border-color 0.12s, background 0.12s;
 }
+.notification-card {
+  cursor: pointer;
+}
+.notification-card:not(.selected):hover {
+  background: var(--bg-card-hover);
+}
+.notification-preview {
+  color: var(--fg-muted);
+  font-size: var(--fs-sub);
+  overflow-wrap: anywhere;
+}
 /* Draft はまだレビューに出していないので、Open のカードより目立たせない */
 .pr-card.draft {
   background: transparent;
@@ -1743,6 +1754,51 @@ body {
 }
 .d-row.is-linked > .d-ln:first-child {
   box-shadow: inset 3px 0 0 var(--amber);
+}
+
+/* 通知から開いた PR のヘッダーと、対象のコメントの強調表示。子要素の背景色に隠れないよう、上に重ねる */
+.is-notified {
+  position: relative;
+}
+.is-notified::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 2px var(--accent);
+  opacity: 0;
+  pointer-events: none;
+  /* 長さは view.ts の NOTIFICATION_FLASH_MS と同じ値にする */
+  animation: notification-flash 2.6s ease-out var(--flash-elapsed, 0ms) 1;
+}
+@keyframes notification-flash {
+  0%,
+  15% {
+    opacity: 1;
+  }
+  30% {
+    opacity: 0.2;
+  }
+  45%,
+  65% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .is-notified::after {
+    animation-name: notification-flash-static;
+  }
+}
+@keyframes notification-flash-static {
+  0%,
+  99% {
+    opacity: 1;
+  }
 }
 
 /* 差分内のインライン要素（AIロジック解説・既存スレッド・送信待ちスタック・新規入力） */

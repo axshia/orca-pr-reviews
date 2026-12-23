@@ -6,9 +6,15 @@ import {
   type SpawnResult
 } from './exec'
 import { chunkTextByLines, safeShortText, truncateForOrca } from './japanese-format'
-import { extractReleaseRequestFromComments, hasCommentByOthers } from './panel-helpers'
+import {
+  buildCommentExcerpt,
+  extractReleaseRequestFromComments,
+  formatCodeLocation,
+  hasCommentByOthers
+} from './panel-helpers'
 import type {
   CiRollupState,
+  FetchedCommentPreview,
   PrBranchInfo,
   PrChangedFile,
   PrDetailData,
@@ -158,6 +164,29 @@ query ThreadComments($ids: [ID!]!) {
 }
 `
 
+const COMMENT_PREVIEWS_QUERY = `
+query CommentPreviews($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    ... on IssueComment {
+      id
+      body
+      createdAt
+      author { login }
+    }
+    ... on PullRequestReview {
+      id
+      body
+      createdAt
+      author { login }
+      comments(first: 1) {
+        totalCount
+        nodes { body path line originalLine }
+      }
+    }
+  }
+}
+`
+
 const PR_DETAIL_QUERY = `
 query PrDetail($owner: String!, $name: String!, $number: Int!) {
   viewer { login avatarUrl(size: 64) }
@@ -250,6 +279,7 @@ query PrDetail($owner: String!, $name: String!, $number: Int!) {
               url
               author { login avatarUrl(size: 64) }
               replyTo { databaseId }
+              pullRequestReview { id }
             }
           }
         }
@@ -621,6 +651,39 @@ export class GitHubClient {
   }
 
   /**
+   * 新着のコメントとレビューの冒頭を、ID ごとに返す。
+   * 本文のないレビュー（コードへのコメントだけを送信したもの）は、最初のコードへのコメントの冒頭を返す。
+   * 削除されたコメントは、結果に含まれない。
+   */
+  async fetchCommentPreviews(ids: string[]): Promise<Map<string, FetchedCommentPreview>> {
+    const previews = new Map<string, FetchedCommentPreview>()
+    if (ids.length === 0) return previews
+    // nodes(ids:) に指定できる ID は 100 件まで。超えた分の通知には、冒頭を表示しない
+    const data = await this.graphql<{ nodes?: RawPrNode[] }>(
+      COMMENT_PREVIEWS_QUERY,
+      { ids: ids.slice(0, 100) },
+      15_000
+    )
+    for (const node of data.nodes ?? []) {
+      if (!node?.id) continue
+      const reviewBody = String(node.body || '').trim()
+      const codeComment = reviewBody ? null : node.comments?.nodes?.[0]
+      previews.set(String(node.id), {
+        text: buildCommentExcerpt(reviewBody || String(codeComment?.body || '')),
+        location: codeComment?.path
+          ? formatCodeLocation(codeComment.path, codeComment.line ?? codeComment.originalLine)
+          : null,
+        authorLogin: String(node.author?.login || 'ghost'),
+        createdAt: String(node.createdAt || ''),
+        commentCount: node.comments
+          ? Math.max(1, Number(node.comments.totalCount || 0) + (reviewBody ? 1 : 0))
+          : 1
+      })
+    }
+    return previews
+  }
+
+  /**
    * リポジトリの Open PR のブランチ名を取得する。
    *
    * fetchPullRequests は、自分が作成者・アサイン先・レビュー依頼先であるか、自分がレビュー済みの PR だけを返す。
@@ -816,7 +879,8 @@ query OpenPrBranches(${chunk.map((_, idx) => `$owner${idx}: String!, $name${idx}
             createdAt: String(c.createdAt || ''),
             url: String(c.url || summary.url),
             replyToDatabaseId:
-              typeof c.replyTo?.databaseId === 'number' ? c.replyTo.databaseId : null
+              typeof c.replyTo?.databaseId === 'number' ? c.replyTo.databaseId : null,
+            reviewId: c.pullRequestReview?.id ? String(c.pullRequestReview.id) : null
           }
         })
       }))

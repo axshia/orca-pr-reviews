@@ -28,6 +28,8 @@ import {
   filterInboxPrs,
   filterMyPrs,
   filterReleaseRequestedPrs,
+  findNotificationComments,
+  formatCodeLocation,
   hasReleaseRequestedPrs,
   isAuthorSelfExplanatoryThread,
   isAutomatedBotLogin,
@@ -67,6 +69,7 @@ import type {
   AiJobState,
   AiPrAnalysisResult,
   DashboardSnapshot,
+  NotificationItem,
   PendingReviewCommentItem,
   PrChangedFile,
   PrDetailData,
@@ -134,6 +137,20 @@ const pickerState = {
   triggerSelector: ''
 }
 
+type OpenedNotification = {
+  item: NotificationItem
+  // 対象のコメントとレビューの ID。PR の詳細を取得するまでは空
+  commentIds: string[]
+  // 対象の位置に合わせてスクロールするか。対象を見つけてから、利用者が対象のペインを操作するまでの間だけ true
+  followsTarget: boolean
+  // 強調表示を始めた時刻（performance.now()）。対象は、PR の詳細を表示した時点で始まる
+  headerFlashAt: number
+  targetFlashAt: number | null
+}
+
+// 同じパネルを複数開いているときに、自分が送信した ui.prSelected を見分けるための ID
+const VIEW_ID = Math.random().toString(36).slice(2)
+
 const state = {
   prefs: {
     wantLeftWidth: 340,
@@ -145,6 +162,9 @@ const state = {
     showAiNotes: true,
     wrapDiff: true
   } as UiPrefs,
+  // 通知・アクティビティ履歴から開いた通知。該当のコメントへの移動と、対象の強調表示に使う
+  openedNotification: null as OpenedNotification | null,
+
   layoutMode: 'xs' as LayoutMode,
   leftRailForced: null as boolean | null,
   treeOpen: false,
@@ -431,6 +451,8 @@ function pumpRemoteImageQueue(): void {
         for (const img of document.querySelectorAll<HTMLImageElement>('img.md-img[data-remote-src]')) {
           if (img.dataset.remoteSrc === url) applyRemoteImageEntry(img, url, entry)
         }
+        // 取得に失敗した画像はリンクに置き換わり、load イベントが発生しない
+        scrollToNotificationTarget()
       })
       .finally(() => {
         remoteImageActiveCount -= 1
@@ -846,11 +868,140 @@ function lineDraftStateKey(
   return `${prKey}|${path}::${side}::${line}`
 }
 
+// 強調表示の長さ。view.css の notification-flash と同じ値にする
+const NOTIFICATION_FLASH_MS = 2_600
+
+function isAiVerdictNotification(item: NotificationItem): boolean {
+  return item.kind === 'ai_verdict'
+}
+
+/** コメントまたはレビューを対象とする通知かを返す。 */
+function isCommentNotification(item: NotificationItem): boolean {
+  return (
+    item.kind === 'commented' || item.kind === 'approved' || item.kind === 'changes_requested'
+  )
+}
+
+/** 履歴の通知を開き、該当の PR とコメントへ移動する。 */
+function openNotification(notificationId: string): void {
+  const item = state.snapshot?.notifications.find((n) => n.id === notificationId)
+  if (item) void openPrDetail(item.prKey, { notification: item })
+}
+
+/**
+ * 開いた通知の対象を、PR の詳細から探す。見つかったら、次の描画から対象の位置までスクロールする。
+ *
+ * 詳細を取得した直後にだけ呼び出す。
+ * 取得する前から表示していた詳細は通知より古いことがあり、同じ人の前回の承認などを対象と取り違えるため。
+ */
+function locateOpenedNotification(opened: OpenedNotification, detail: PrDetailData): void {
+  if (isCommentNotification(opened.item)) {
+    const commentIds = findNotificationComments(opened.item, detail)
+    opened.commentIds = commentIds ?? []
+    // 新着の件数だけが分かり、どのコメントかを特定できない通知では、コメント履歴を表示するだけにする
+    if (commentIds === null) return
+    if (commentIds.length === 0) {
+      state.banner = {
+        tone: 'warning',
+        message:
+          opened.item.kind === 'commented'
+            ? '通知のコメントは見つかりませんでした。削除された可能性があります。'
+            : '通知のレビューは見つかりませんでした。取り消された可能性があります。'
+      }
+      return
+    }
+    // 返信は既定で折りたたんでいるため、対象の返信があるスレッドを開く
+    for (const thread of detail.reviewThreads) {
+      if (thread.comments.slice(1).some((c) => commentIds.includes(c.id))) {
+        state.expandedTimelineThreadIds.add(thread.id)
+      }
+    }
+  } else if (!isAiVerdictNotification(opened.item) || !state.analysis) {
+    return
+  }
+  opened.targetFlashAt = performance.now()
+  opened.followsTarget = true
+}
+
+/** 通知の対象になったコメントに付けるピル。強調表示が終わったあとも、どれが対象かを見分けられるようにする。 */
+function renderNotificationTargetPillHtml(commentId: string | undefined): string {
+  const opened = state.openedNotification
+  if (!commentId || !opened?.commentIds.includes(commentId)) return ''
+  return `<span class="pill accent">${opened.item.kind === 'commented' ? '通知のコメント' : '通知のレビュー'}</span>`
+}
+
+/** 通知の対象になったコメントの要素に付ける属性。スクロールと強調表示の対象を探すために使う。 */
+function notificationTargetAttr(commentId: string | undefined): string {
+  return commentId && state.openedNotification?.commentIds.includes(commentId)
+    ? 'data-notified="1"'
+    : ''
+}
+
+function findNotificationTargetEls(opened: OpenedNotification): HTMLElement[] {
+  return Array.from(
+    document.querySelectorAll<HTMLElement>(
+      isAiVerdictNotification(opened.item) ? '.rbox.verdict' : '[data-notified]'
+    )
+  )
+}
+
+/**
+ * 通知の対象の位置までスクロールする。描画のたびと、画像を読み込むたびに呼び出す。
+ * 手前のコメントの画像はあとから表示されるので、1 回だけの移動では、対象が画面の外に押し出されるため。
+ */
+function scrollToNotificationTarget(): void {
+  const opened = state.openedNotification
+  if (!opened?.followsTarget) return
+  const targetEl = findNotificationTargetEls(opened)[0]
+  const scroller = targetEl?.closest<HTMLElement>('.right-scroll')
+  // 狭い幅でほかのペインに切り替えている間は、高さが 0 になる
+  if (!scroller?.clientHeight) return
+  // 直後の再描画でスクロールが途中で止まらないよう、アニメーションなしで移動する
+  scroller.scrollTop +=
+    targetEl.getBoundingClientRect().top -
+    scroller.getBoundingClientRect().top -
+    Math.round(scroller.clientHeight * 0.1)
+}
+
+/** 利用者が対象のペインの操作を始めたら、対象に合わせたスクロールをやめる。 */
+function stopFollowingNotificationTarget(ev: Event): void {
+  const opened = state.openedNotification
+  if (!opened?.followsTarget) return
+  const pane = (ev.target as Element | null)?.closest?.('.right-scroll')
+  if (pane?.contains(findNotificationTargetEls(opened)[0] ?? null)) opened.followsTarget = false
+}
+
+/**
+ * 通知の対象までスクロールし、PR のヘッダーと対象を強調表示する。描画のたびに呼び出す。
+ *
+ * PR の詳細を取得した直後は、同期の結果などで画面全体が続けて再描画される。
+ * 再描画で要素が差し替わるとアニメーションが最初から始まるので、経過した時間の分だけ進めた状態から再開する。
+ */
+function applyNotificationEffects(): void {
+  const opened = state.openedNotification
+  if (!opened || opened.item.prKey !== state.selectedPrKey) return
+
+  const flash = (el: HTMLElement, startedAt: number): void => {
+    const elapsedMs = performance.now() - startedAt
+    if (elapsedMs >= NOTIFICATION_FLASH_MS) return
+    el.style.setProperty('--flash-elapsed', `-${Math.round(elapsedMs)}ms`)
+    el.classList.add('is-notified')
+  }
+
+  const headerEl = document.querySelector<HTMLElement>('.pr-top-header')
+  if (headerEl) flash(headerEl, opened.headerFlashAt)
+  if (opened.targetFlashAt === null) return
+
+  for (const el of findNotificationTargetEls(opened)) flash(el, opened.targetFlashAt)
+  scrollToNotificationTarget()
+}
+
 async function openPrDetail(
   prKey: string,
   options?: {
     broadcast?: boolean
     reveal?: { file: string; side?: 'LEFT' | 'RIGHT'; line?: number }
+    notification?: NotificationItem
   }
 ): Promise<void> {
   const changedPr = state.selectedPrKey !== prKey
@@ -875,6 +1026,31 @@ async function openPrDetail(
     state.expandedTimelineThreadIds.clear()
     state.mediumPane = options?.reveal ? 'diff' : 'summary'
   }
+  const notification = options?.notification
+  // 前に開いた通知の「見つかりませんでした」を、別の PR や通知の画面に残さない
+  if (notification || state.openedNotification) state.banner = null
+  const opened: OpenedNotification | null = notification
+    ? {
+        item: notification,
+        // 同じ通知を開き直したときに、表示していた対象が取得中だけ消えないよう引き継ぐ
+        commentIds:
+          state.openedNotification?.item.id === notification.id
+            ? state.openedNotification.commentIds
+            : [],
+        followsTarget: false,
+        headerFlashAt: performance.now(),
+        targetFlashAt: null
+      }
+    : null
+  state.openedNotification = opened
+  if (notification && isCommentNotification(notification)) {
+    state.lowerTab = 'conversation'
+    state.mediumPane = 'comments'
+    state.timelineAuthorFilter = null
+  } else if (notification && isAiVerdictNotification(notification)) {
+    state.lowerTab = 'summary'
+    state.mediumPane = 'summary'
+  }
   if (options?.reveal) {
     state.pendingReveal = {
       file: options.reveal.file,
@@ -888,7 +1064,9 @@ async function openPrDetail(
     void orca.plugin
       .request('pr.selectInViews', {
         prKey,
-        ...(options?.reveal ? { reveal: options.reveal } : {})
+        sourceViewId: VIEW_ID,
+        ...(options?.reveal ? { reveal: options.reveal } : {}),
+        ...(notification ? { notificationId: notification.id } : {})
       })
       .catch(() => {})
   }
@@ -905,6 +1083,8 @@ async function openPrDetail(
     state.detail = res.detail
     state.analysis = res.analysis
     state.job = res.job
+    // 取得中に別の通知を開いたときは、その通知のために取得した詳細で探す
+    if (opened && opened === state.openedNotification) locateOpenedNotification(opened, res.detail)
 
     if (res.detail.files.length > 0 && !state.activeDiffFile) {
       state.activeDiffFile = res.detail.files[0].filename
@@ -2637,7 +2817,7 @@ function renderPresetsAndNotificationsHtml(snap: DashboardSnapshot): string {
           .slice(0, 30)
           .map(
             (n) => `
-          <div class="pr-card ${!n.read ? 'unread' : ''}">
+          <div class="pr-card notification-card ${!n.read ? 'unread' : ''} ${state.openedNotification?.item.id === n.id ? 'selected' : ''}" data-action="open-notification" data-notification="${esc(n.id)}">
             <div class="pr-card-top">
               <div class="badges-row">
                 ${!n.read ? `<span class="pill unread-label">新着</span>` : ''}
@@ -2646,7 +2826,12 @@ function renderPresetsAndNotificationsHtml(snap: DashboardSnapshot): string {
               <span class="pr-repo-num">${esc(formatRelativeTime(n.createdAt))}</span>
             </div>
             <div>${esc(n.summary)}</div>
-            <button type="button" class="pr-title-btn" data-action="open-pr" data-pr="${esc(n.prKey)}">${esc(n.prTitle)}</button>
+            ${
+              n.preview
+                ? `<div class="notification-preview">${esc(n.preview.text)}${n.preview.location ? ` <span class="pr-repo-num">${esc(n.preview.location)}</span>` : ''}</div>`
+                : ''
+            }
+            <button type="button" class="pr-title-btn" data-action="open-notification" data-notification="${esc(n.id)}">${esc(n.prTitle)}</button>
           </div>
         `
           )
@@ -3896,9 +4081,7 @@ function renderTimelineThreadItemHtml(
   const isComposerOpen = isExpanded || state.openTimelineReplyThreadId === threadId
   const resolveKey = `resolve-thread:${threadId}`
 
-  const locLabel = item.path
-    ? `${baseNameOf(item.path)}${item.line ? `:L${item.line}` : ''}`
-    : ''
+  const locLabel = item.path ? formatCodeLocation(item.path, item.line) : ''
 
   const resolveButtonHtml = item.isResolved
     ? item.viewerCanUnresolve !== false
@@ -3983,12 +4166,13 @@ function renderTimelineThreadItemHtml(
               threadId
             })
             return `
-              <div class="tl-reply ${isMatch ? 'is-match' : ''}">
+              <div class="tl-reply ${isMatch ? 'is-match' : ''}" ${notificationTargetAttr(reply.id)}>
                 <div class="tl-reply-head">
                   ${renderAvatarImg(reply.authorLogin, 'tl-sm')}
                   <strong class="tl-reply-author">${esc(reply.authorLogin)}</strong>
                   ${renderTimelineRolePillHtml(reply.authorLogin, prAuthorLogin)}
                   <span class="tl-time">${esc(formatRelativeTime(reply.createdAt))}</span>
+                  ${renderNotificationTargetPillHtml(reply.id)}
                 </div>
                 ${
                   reply.body.trim() || replyCalloutHtml.trim()
@@ -4027,13 +4211,14 @@ function renderTimelineThreadItemHtml(
   }
 
   return `
-    <article class="tl-card tl-thread ${item.tone}" data-tl-thread="${esc(threadId)}">
+    <article class="tl-card tl-thread ${item.tone}" data-tl-thread="${esc(threadId)}" ${notificationTargetAttr(root.id)}>
       <div class="tl-card-head">
         <div class="tl-head-main">
           ${renderTimelineAuthorButtonHtml(root.authorLogin)}
           ${renderTimelineRolePillHtml(root.authorLogin, prAuthorLogin)}
           <span class="tl-time">${esc(formatRelativeTime(root.createdAt))}</span>
           ${statusPillHtml}
+          ${renderNotificationTargetPillHtml(root.id)}
           ${
             item.matchedByReplyOnly && activeAuthorFilter
               ? `<span class="pill accent">@${esc(activeAuthorFilter)} が返信</span>`
@@ -4067,7 +4252,8 @@ function renderRightConversationTabHtml(
   const timeline = buildPrActivityTimeline(detail, {
     authorFilter: state.timelineAuthorFilter,
     sortOrder: state.timelineSortOrder,
-    includeResolved: state.showResolvedInTimeline
+    includeResolved: state.showResolvedInTimeline,
+    alwaysShowIds: state.openedNotification?.commentIds
   })
 
   const participantChipsHtml = timeline.participants
@@ -4195,13 +4381,14 @@ function renderRightConversationTabHtml(
 
       const calloutHtml = renderAiValidityCalloutHtml(ev, dominantLang, {})
       return `
-        <article class="tl-card ${item.tone}">
+        <article class="tl-card ${item.tone}" ${notificationTargetAttr(item.commentId)}>
           <div class="tl-card-head">
             <div class="tl-head-main">
               ${renderTimelineAuthorButtonHtml(item.authorLogin)}
               ${renderTimelineRolePillHtml(item.authorLogin, prAuthorLogin)}
               <span class="tl-time">${esc(item.actionLabel)} · ${esc(formatRelativeTime(item.timestampIso))}</span>
               ${statusPill}
+              ${renderNotificationTargetPillHtml(item.commentId)}
             </div>
           </div>
           ${
@@ -4271,7 +4458,7 @@ function renderReviewStackDockHtml(
   const stackedCards = stack
     .map((item) => {
       const locLabel = item.path
-        ? `${baseNameOf(item.path)}${item.line ? `:L${item.line}` : ''}`
+        ? formatCodeLocation(item.path, item.line)
         : '総評への追加項目'
       return `
         <div class="stacked-item-card">
@@ -4399,7 +4586,10 @@ function renderPrMainShellHtml(snap: DashboardSnapshot): string {
   const updateReviewersKey = `update-reviewers:${summary.key}`
   // 件数は解決済みの表示設定に合わせる。隠しているスレッドを数に含めると、開いたときの件数と食い違う
   const timelineCounts = detail
-    ? buildPrActivityTimeline(detail, { includeResolved: state.showResolvedInTimeline })
+    ? buildPrActivityTimeline(detail, {
+        includeResolved: state.showResolvedInTimeline,
+        alwaysShowIds: state.openedNotification?.commentIds
+      })
     : null
 
   const stackCount = getStackForPr(summary.key).length
@@ -4802,12 +4992,14 @@ function render(): void {
   `
 
   applyLayoutSolver()
-  restoreScrollPositions(prScope)
   restoreMarkdownDetailsOpenState()
+  hydrateRemoteImagesInDom()
+  // <details> の開閉と画像の表示で高さが変わるため、スクロール位置はそのあとに決める
+  restoreScrollPositions(prScope)
   restoreFocusedInput(focusSnap)
   fitReviewerRowsInDom()
   hydrateMissingAvatarsInDom()
-  hydrateRemoteImagesInDom()
+  applyNotificationEffects()
 }
 
 // --------------------------------------------------------------------------- Event Delegation & Full Keyboard Handling
@@ -4816,6 +5008,13 @@ function wireDomEvents(): void {
   const root = document.getElementById('app')
   const overlay = document.getElementById('overlay-root')
   if (!root || !overlay) return
+
+  // load はバブリングしないため、キャプチャで受け取る
+  document.addEventListener('load', scrollToNotificationTarget, true)
+  // Tab キーでペインの外から移動したときの keydown は、移動する前の要素で発生するため、focusin も監視する
+  for (const type of ['wheel', 'touchmove', 'pointerdown', 'keydown', 'focusin']) {
+    document.addEventListener(type, stopFollowingNotificationTarget, { capture: true, passive: true })
+  }
 
   document.addEventListener('compositionstart', () => {
     isImeComposing = true
@@ -5189,8 +5388,18 @@ function wireDomEvents(): void {
         if (prKey) void openPrDetail(prKey)
         break
       }
+      case 'open-notification': {
+        const notificationId = btn.dataset.notification
+        // カードの文章をドラッグして選択しただけのときは、通知を開かない
+        const selection = window.getSelection()
+        if (selection && !selection.isCollapsed && btn.contains(selection.anchorNode)) break
+        if (notificationId) openNotification(notificationId)
+        break
+      }
       case 'back-to-list':
         state.selectedPrKey = null
+        if (state.openedNotification) state.banner = null
+        state.openedNotification = null
         render()
         break
       case 'set-mpane': {
@@ -5519,7 +5728,8 @@ function wireDomEvents(): void {
         if (state.timelineAuthorFilter && state.detail) {
           const filtered = buildPrActivityTimeline(state.detail, {
             authorFilter: state.timelineAuthorFilter,
-            includeResolved: state.showResolvedInTimeline
+            includeResolved: state.showResolvedInTimeline,
+            alwaysShowIds: state.openedNotification?.commentIds
           })
           for (const item of filtered.items) {
             if (item.matchedByReplyOnly && item.threadId) {
@@ -5840,12 +6050,18 @@ async function boot(): Promise<void> {
     requestRenderFromBackground()
   })
 
-  orca.plugin.on('ui.prSelected', ({ prKey, reveal }) => {
-    if (pickerState.open || isUserTypingInField()) return
-    if (state.layoutMode !== 'xs' && prKey && (state.selectedPrKey !== prKey || reveal)) {
+  orca.plugin.on('ui.prSelected', ({ prKey, reveal, notificationId, sourceViewId }) => {
+    if (sourceViewId === VIEW_ID || pickerState.open || isUserTypingInField()) return
+    const notification = state.snapshot?.notifications.find((n) => n.id === notificationId)
+    if (
+      state.layoutMode !== 'xs' &&
+      prKey &&
+      (state.selectedPrKey !== prKey || reveal || notification)
+    ) {
       void openPrDetail(prKey, {
         broadcast: false,
-        ...(reveal ? { reveal } : {})
+        ...(reveal ? { reveal } : {}),
+        ...(notification ? { notification } : {})
       })
     }
   })

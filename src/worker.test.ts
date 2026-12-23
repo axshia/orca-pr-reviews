@@ -14,7 +14,11 @@ import {
   type ImageTransport,
   type ImageTransportResponse
 } from './media'
-import { computeStatusBarState, evaluatePrStateTransitions } from './state-diff'
+import {
+  attachCommentPreviews,
+  computeStatusBarState,
+  evaluatePrStateTransitions
+} from './state-diff'
 import type { PrDetailData, PrSummaryCard } from './types'
 import * as workerModule from './worker'
 
@@ -809,14 +813,16 @@ describe('GitHubClient の未解決のスレッドの件数', () => {
 
   describe('PR の詳細を取得した場合', () => {
     test('summary の件数を、一覧と同じ条件で数えること', async () => {
+      let detailQuery = ''
       const client = new GitHubClient(async (spec) => {
         if (!spec.args.includes('graphql')) {
           return { exitCode: 0, stdout: '[[]]', stderr: '', timedOut: false }
         }
+        detailQuery = JSON.parse(String(spec.stdin)).query
         const node = (id: string, login: string) => ({
           id,
           isResolved: false,
-          comments: { nodes: [comment(login)] }
+          comments: { nodes: [{ ...comment(login), pullRequestReview: { id: `RV_${id}` } }] }
         })
         const pullRequest = buildRawPrNode({
           reviewThreads: { totalCount: 2, nodes: [node('MY_NOTE', 'axshia'), node('KEN', 'ken')] }
@@ -832,7 +838,141 @@ describe('GitHubClient の未解決のスレッドの件数', () => {
       })
       const { detail } = await client.fetchPullRequestDetail('acme/app#1')
       assert.equal(detail.summary.unresolvedThreadCount, 1)
-      assert.equal(detail.reviewThreads.length, 2)
+      assert.match(detailQuery, /comments\(last: 50\) \{[\s\S]*?pullRequestReview \{ id \}/)
+      assert.deepEqual(
+        detail.reviewThreads.map((t) => t.comments[0].reviewId),
+        ['RV_MY_NOTE', 'RV_KEN']
+      )
+    })
+  })
+})
+
+describe('GitHubClient.fetchCommentPreviews', () => {
+  async function fetchPreviews(ids: string[], nodes: unknown[]) {
+    const requests: { query: string; variables: { ids: string[] } }[] = []
+    const client = new GitHubClient(async (spec) => {
+      requests.push(JSON.parse(String(spec.stdin)))
+      const stdout = JSON.stringify({ data: { nodes } })
+      return { exitCode: 0, stdout, stderr: '', timedOut: false }
+    })
+    return { previews: await client.fetchCommentPreviews(ids), requests }
+  }
+
+  describe('全体コメントと、本文とコードへのコメントの両方があるレビューを取得した場合', () => {
+    test('それぞれの本文を冒頭とし、レビューはコードへのコメントも含めた件数を返すこと', async () => {
+      const { previews, requests } = await fetchPreviews(
+        ['IC_1', 'RV_1', 'DELETED'],
+        [
+          { id: 'IC_1', body: '全体コメント', createdAt: '2026-12-21T00:00:00Z', author: null },
+          {
+            id: 'RV_1',
+            body: '総評',
+            createdAt: '2026-12-21T01:00:00Z',
+            author: { login: 'bob' },
+            comments: { totalCount: 2, nodes: [{ body: 'コード', path: 'a.rb', line: 1 }] }
+          },
+          null
+        ]
+      )
+      assert.deepEqual(Object.fromEntries(previews), {
+        IC_1: {
+          text: '全体コメント',
+          location: null,
+          authorLogin: 'ghost',
+          createdAt: '2026-12-21T00:00:00Z',
+          commentCount: 1
+        },
+        RV_1: {
+          text: '総評',
+          location: null,
+          authorLogin: 'bob',
+          createdAt: '2026-12-21T01:00:00Z',
+          commentCount: 3
+        }
+      })
+      const { query } = requests[0]
+      assert.match(query, /on IssueComment \{\s+id\s+body\s+createdAt\s+author \{ login \}/)
+      assert.match(query, /on PullRequestReview \{\s+id\s+body\s+createdAt\s+author \{ login \}/)
+      assert.match(query, /comments\(first: 1\) \{\s+totalCount\s+nodes \{ body path line originalLine \}/)
+    })
+  })
+
+  describe('100 件を超える ID を渡した場合', () => {
+    test('GitHub が受け付ける上限の 100 件だけを取得すること', async () => {
+      const { requests } = await fetchPreviews(
+        Array.from({ length: 101 }, (_, i) => `IC_${i}`),
+        []
+      )
+      assert.deepEqual(
+        requests.map((r) => r.variables.ids.length),
+        [100]
+      )
+    })
+  })
+})
+
+describe('attachCommentPreviews', () => {
+  const attach = (
+    targetIds: string[],
+    fetched: Record<string, { login: string; text?: string; count?: number }>
+  ) => {
+    const [notif] = attachCommentPreviews(
+      [
+        {
+          id: 'n1',
+          prKey: 'acme/app#1',
+          repo: 'acme/app',
+          prNumber: 1,
+          prTitle: '',
+          kind: 'commented',
+          actor: 'bob',
+          summary: '元の要約',
+          createdAt: 0,
+          read: false,
+          targetIds
+        }
+      ],
+      new Map(
+        Object.entries(fetched).map(([id, { login, text = '本文', count = 1 }], i) => [
+          id,
+          {
+            text,
+            location: null,
+            authorLogin: login,
+            createdAt: `2026-12-21T00:00:0${i}Z`,
+            commentCount: count
+          }
+        ])
+      )
+    )
+    return notif
+  }
+
+  describe('3 人以上のコメントを取得した場合', () => {
+    test('最初の 1 人の名前と、重複を除いた残りの人数を要約に書くこと', () => {
+      const notif = attach(['A', 'B', 'C', 'D'], {
+        A: { login: 'bob' },
+        B: { login: 'carol' },
+        C: { login: 'bob' },
+        D: { login: 'dave' }
+      })
+      assert.equal(notif.summary, '@bob ほか 2 人からコメントが 4 件追加された')
+    })
+  })
+
+  describe('一部のコメントだけを取得できた場合', () => {
+    test('取得できなかったコメントを 1 件ずつ数えて、件数に含めること', () => {
+      const notif = attach(['A', 'B', 'C'], { A: { login: 'bob', count: 3 } })
+      assert.equal(notif.summary, '@bob からコメントが 5 件追加された')
+    })
+  })
+
+  describe('冒頭として表示できる文章のないコメントが含まれる場合', () => {
+    test('表示できる最初のコメントを冒頭にし、1 件もなければ冒頭を設定しないこと', () => {
+      const empty = { login: 'bob', text: '' }
+      const notif = attach(['A', 'B'], { A: empty, B: { login: 'carol', text: '2 件目' } })
+      assert.equal(notif.preview?.text, '2 件目')
+      assert.equal(attach(['A'], { A: empty }).preview, undefined)
     })
   })
 })
@@ -901,7 +1041,8 @@ describe('evaluatePrStateTransitions', () => {
       assert.equal(second.newNotifications.length, 2)
       const commentNotif = second.newNotifications.find((n) => n.kind === 'commented')
       assert.ok(commentNotif)
-      assert.match(commentNotif.summary, /1 件追加/)
+      assert.equal(commentNotif.summary, '@sato からコメントが 1 件追加された')
+      assert.deepEqual(commentNotif.targetIds, ['3'])
       assert.equal(second.prsNeedingAiCheck.length, 1)
     })
   })
@@ -1570,6 +1711,136 @@ describe('worker 統合リクエスト処理', () => {
       shouldFail = true
       assert.deepEqual(await refresh(), { title: '取得失敗', count: 1, syncError: null })
       assert.equal(hasErrorLog(), true)
+    })
+  })
+
+  describe('パネルで通知を開いた場合', () => {
+    test('同じ PR を表示するほかのパネルに、通知と送信元を伝えること', async () => {
+      const worker = await mountWorker(workerModule, { host: mockHost() })
+      const selection = { prKey: 'acme/app#1', notificationId: 'n1', sourceViewId: 'view-1' }
+      await worker.request('pr.selectInViews', selection)
+      assert.deepEqual(
+        worker.posts.filter((p) => p.event === 'ui.prSelected').map((p) => p.payload),
+        [selection]
+      )
+    })
+  })
+
+  describe('コメント・レビュー・承認が付いたあとに同期した場合', () => {
+    async function syncNewActivity(previewResponse: { exitCode: number; stdout: string }) {
+      let updated = false
+      const requestedIds: string[][] = []
+      workerModule.__setWorkerTestConfig({
+        disableTimers: true,
+        runner: async (spec) => {
+          const ok = (stdout: string) => ({ exitCode: 0, stdout, stderr: '', timedOut: false })
+          if (spec.command === 'git') return ok('git@github.com:acme/app.git\n')
+          const { query, variables } = JSON.parse(spec.stdin || '{}')
+          if (query?.includes('query PrList')) {
+            const activity = {
+              comments: {
+                totalCount: 1,
+                nodes: [{ id: 'IC_1', author: { login: 'carol' } }]
+              },
+              reviews: {
+                totalCount: 2,
+                nodes: [
+                  { id: 'RV_1', state: 'COMMENTED', body: '', author: { login: 'bob' } },
+                  { id: 'RV_2', state: 'APPROVED', body: '', author: { login: 'dave' } }
+                ]
+              },
+              latestReviews: { nodes: [{ author: { login: 'dave' }, state: 'APPROVED' }] }
+            }
+            return ok(buildListResponse({ authored: [buildRawPrNode(updated ? activity : {})] }))
+          }
+          if (query?.includes('query CommentPreviews')) {
+            requestedIds.push(variables.ids)
+            return { ...previewResponse, stderr: 'HTTP 504', timedOut: false }
+          }
+          return ok('')
+        }
+      })
+      const host = mockHost({
+        settings: { autoAiCheck: false, autoAssignSelf: false },
+        results: {
+          'project.list': {
+            projects: [{ id: 'p1', name: 'app', kind: 'git', hostId: 'local', path: '/repo/app' }],
+            truncated: false
+          },
+          'workspace.list': { workspaces: [], truncated: false },
+          'workspace.readContext': null,
+          'statusBar.update': { ok: true },
+          'notifications.show': { delivered: true }
+        }
+      })
+      const worker = await mountWorker(workerModule, { host })
+      await worker.request('pr.refresh')
+      assert.deepEqual(requestedIds, [])
+      updated = true
+      const { snapshot } = await worker.request('pr.refresh')
+      assert.deepEqual(requestedIds, [['IC_1', 'RV_1']])
+      return {
+        logs: worker.logs,
+        syncError: snapshot.syncError,
+        commented: snapshot.notifications.find((n) => n.kind === 'commented'),
+        desktopBodies: host.calls
+          .filter((c) => c.method === 'notifications.show')
+          .map((c) => (c.params as { body: string }).body)
+      }
+    }
+
+    test('最初のコメントの冒頭と、レビューに含まれるコメントの件数を、通知と履歴に設定すること', async () => {
+      const result = await syncNewActivity({
+        exitCode: 0,
+        stdout: JSON.stringify({
+          data: {
+            nodes: [
+              {
+                id: 'IC_1',
+                body: '全体を確認しました',
+                createdAt: '2026-12-21T02:00:00Z',
+                author: { login: 'carol' }
+              },
+              {
+                id: 'RV_1',
+                body: '',
+                createdAt: '2026-12-21T01:00:00Z',
+                author: { login: 'bob' },
+                comments: {
+                  totalCount: 3,
+                  nodes: [
+                    {
+                      body: '**`User.find`** を\nまとめて呼びませんか？',
+                      path: 'app/services/order_summary.rb',
+                      line: null,
+                      originalLine: 42
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        })
+      })
+      assert.equal(result.commented?.summary, '@bob、@carol からコメントが 4 件追加された')
+      assert.deepEqual(result.commented?.targetIds, ['IC_1', 'RV_1'])
+      assert.deepEqual(result.commented?.preview, {
+        text: 'User.find を まとめて呼びませんか？',
+        location: 'order_summary.rb:L42'
+      })
+      assert.deepEqual(result.desktopBodies, [
+        '@dave が PR を承認 (Approved)\nfeat: release target',
+        '@bob、@carol からコメントが 4 件追加された「User.find を まとめて呼びませんか？」\nfeat: release target'
+      ])
+    })
+
+    test('コメントの冒頭を取得できないときも、通知を出してログを残すこと', async () => {
+      const result = await syncNewActivity({ exitCode: 1, stdout: '' })
+      assert.equal(result.syncError, null)
+      assert.equal(result.commented?.summary, '@carol、@bob からコメントが 2 件追加された')
+      assert.equal(result.commented?.preview, undefined)
+      assert.equal(result.desktopBodies.length, 2)
+      assert.ok(result.logs.some((l) => l.includes('新着コメントの取得エラー') && l.includes('504')))
     })
   })
 

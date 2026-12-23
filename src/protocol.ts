@@ -58,6 +58,9 @@ declare module 'orca' {
       input: {
         prKey: string
         reveal?: { file: string; side?: 'LEFT' | 'RIGHT'; line?: number }
+        notificationId?: string
+        // 送信元のビュー。送信元にも ui.prSelected が届くので、受け取った側で自分の送信を無視するために使う
+        sourceViewId?: string
       }
       output: { ok: true }
     }
@@ -167,6 +170,8 @@ declare module 'orca' {
     'ui.prSelected': {
       prKey: string
       reveal?: { file: string; side?: 'LEFT' | 'RIGHT'; line?: number }
+      notificationId?: string
+      sourceViewId?: string
     }
     'ai.jobUpdated': {
       job: AiJobState

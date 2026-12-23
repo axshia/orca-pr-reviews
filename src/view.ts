@@ -47,9 +47,12 @@ import {
   resolveEffectiveLeftTab,
   resolveReviewerSetupActions,
   type ReviewerSetupAction,
+  reviewContentKey,
   reviewDecisionBadgeInfo,
   reviewerStatusPresentation,
   stripCiAiTriggerComments,
+  takeClientRequestId,
+  type UnconfirmedPosts,
   verdictBadgeInfo
 } from './panel-helpers'
 import { groupPrsByStack, type PrStackPlacement, type StackedPrGroup } from './pr-stack'
@@ -241,8 +244,8 @@ const state = {
   adviceEdits: {} as Record<string, AdviceEdit>,
   // 返信を投稿したが、返信が反映された詳細を取得できていない枠の roundId。もう一度返信できないようにする
   repliedRoundIds: new Set<string>(),
-  // 送信したが、投稿できたことを確認できていない返信。キーは postReply の draftKey
-  unconfirmedReplies: {} as Record<string, { body: string; clientRequestId: string }>,
+  // 送信したが、投稿できたことを確認できていないコメントとレビュー。キーは takeClientRequestId の draftKey
+  unconfirmedPosts: {} as UnconfirmedPosts,
 
   timelineAuthorFilter: null as string | null,
   timelineSortOrder: 'asc' as 'asc' | 'desc',
@@ -250,7 +253,6 @@ const state = {
   // 解決済みスレッドは件数が多く未解決の指摘を埋もれさせるため、既定では隠す
   showResolvedInTimeline: false,
   expandedTimelineIds: new Set<string>(),
-  pendingSubmitRequestIdByPr: {} as Record<string, string>,
 
   presetEditId: '',
   presetRepo: '',
@@ -602,6 +604,8 @@ function requestRenderFromBackground(): void {
 const saveDraftTimersByPr = new Map<string, number>()
 
 function syncPrStackToWorker(prKey: string, immediate = true): void {
+  // このパネルでスタックか総評を変更すると、必ずここを通る
+  forgetUnconfirmedReviewIfEmpty(prKey)
   const existingTimer = saveDraftTimersByPr.get(prKey)
   if (existingTimer) {
     window.clearTimeout(existingTimer)
@@ -1649,6 +1653,15 @@ async function handleReviewerSetup(
   }
 }
 
+const ALREADY_POSTED_MESSAGE = '前回の送信で、すでに投稿されていました'
+
+function postFailureMessage(label: string, err: unknown): string {
+  const resendNote = isPanelRequestTimeout(err)
+    ? '（同じ内容でもう一度送信しても、二重には投稿されません。内容を変える場合は、投稿されたかを GitHub で確認してください）'
+    : ''
+  return `${label}: ${err instanceof Error ? err.message : String(err)}${resendNote}`
+}
+
 async function handleSubmitBatchReview(): Promise<void> {
   const det = state.detail
   if (!det) return
@@ -1659,7 +1672,7 @@ async function handleSubmitBatchReview(): Promise<void> {
   const rawReviewDraft = state.reviewDraftsByPr[prKey] || ''
   const body = rawReviewDraft.trim()
   const stackSnapshot = [...getStackForPr(prKey)]
-  const sentStackIds = new Set(stackSnapshot.map((s) => s.id))
+  const sentStackBodies = new Map(stackSnapshot.map((s) => [s.id, s.body]))
 
   if (event !== 'APPROVE' && !body && stackSnapshot.length === 0) {
     state.banner = {
@@ -1698,10 +1711,18 @@ async function handleSubmitBatchReview(): Promise<void> {
 
   if (!beginExclusiveAction(actionKey, 'レビュー送信中...')) return
 
-  const clientRequestId =
-    state.pendingSubmitRequestIdByPr[prKey] ||
-    `sub:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`
-  state.pendingSubmitRequestIdByPr[prKey] = clientRequestId
+  const clientRequestId = takeClientRequestId(
+    state.unconfirmedPosts,
+    actionKey,
+    reviewContentKey({
+      event,
+      // worker が整形してから投稿するので、整形の前後を同じ内容として扱う
+      body: formatJapanesePrComment(body),
+      inlineComments,
+      generalStackBodies,
+      headOid: det.summary.headRefOid
+    })
+  )
 
   render()
   try {
@@ -1719,7 +1740,6 @@ async function handleSubmitBatchReview(): Promise<void> {
       { timeoutMs: 90_000 }
     )
 
-    delete state.pendingSubmitRequestIdByPr[prKey]
     if (res.snapshot) applySnapshot(res.snapshot)
     if (res.detail && state.selectedPrKey === prKey) {
       state.detail = res.detail
@@ -1733,8 +1753,9 @@ async function handleSubmitBatchReview(): Promise<void> {
       return
     }
 
-    // 送信リクエスト中に追加された新しいスタック項目は消さず、送信完了分のみ除去する
-    const remaining = getStackForPr(prKey).filter((s) => !sentStackIds.has(s.id))
+    delete state.unconfirmedPosts[actionKey]
+    // 送信リクエスト中に追加・編集されたスタック項目は消さず、送信完了分のみ除去する
+    const remaining = getStackForPr(prKey).filter((s) => sentStackBodies.get(s.id) !== s.body)
     state.pendingStacksByPr[prKey] = remaining
     if ((state.reviewDraftsByPr[prKey] || '') === rawReviewDraft) {
       state.reviewDraftsByPr[prKey] = ''
@@ -1744,8 +1765,9 @@ async function handleSubmitBatchReview(): Promise<void> {
     if (state.selectedPrKey === prKey && remaining.length === 0) {
       state.stackDockExpanded = false
     }
-    const baseMsg =
-      stackSnapshot.length > 0
+    const baseMsg = res.alreadyPosted
+      ? ALREADY_POSTED_MESSAGE
+      : stackSnapshot.length > 0
         ? `スタック ${stackSnapshot.length} 件を含むレビュー (${event}) をまとめて送信しました`
         : `レビュー (${event}) を送信しました`
     state.banner = {
@@ -1755,15 +1777,7 @@ async function handleSubmitBatchReview(): Promise<void> {
         : baseMsg
     }
   } catch (err) {
-    const errText = err instanceof Error ? err.message : String(err)
-    // タイムアウト以外（バリデーションエラー・GraphQLエラー）の場合は次回再送用に新しいリクエスト ID に戻す
-    if (!/timeout|タイムアウト/i.test(errText)) {
-      delete state.pendingSubmitRequestIdByPr[prKey]
-    }
-    state.banner = {
-      tone: 'danger',
-      message: `レビュー一括送信失敗: ${errText}`
-    }
+    state.banner = { tone: 'danger', message: postFailureMessage('レビュー一括送信失敗', err) }
   } finally {
     endExclusiveAction(actionKey)
     render()
@@ -1787,27 +1801,23 @@ async function postReply(params: {
 }): Promise<void> {
   const { prKey, actionKey, draftKey, body } = params
   if (!beginExclusiveAction(actionKey, params.busyLabel)) return
-  // 前回の送信で投稿を確認できず、内容が同じなら、同じ ID で再送する。GitHub に投稿済みのときに、二重に投稿しないため。
-  // 投稿に失敗していた場合は、worker が同じ ID でもう一度投稿する
-  const unconfirmed = state.unconfirmedReplies[draftKey]
-  const clientRequestId =
-    unconfirmed?.body === body
-      ? unconfirmed.clientRequestId
-      : `reply:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`
-  state.unconfirmedReplies[draftKey] = { body, clientRequestId }
+  const clientRequestId = takeClientRequestId(
+    state.unconfirmedPosts,
+    draftKey,
+    // worker が整形してから投稿するので、整形の前後を同じ内容として扱う
+    formatJapanesePrComment(body)
+  )
   render()
   try {
     const res = await params.request(clientRequestId)
-    delete state.unconfirmedReplies[draftKey]
+    delete state.unconfirmedPosts[draftKey]
     if (res.snapshot) applySnapshot(res.snapshot)
     if (state.selectedPrKey === prKey) {
       if (res.detail) state.detail = res.detail
       if (res.advice) state.advice = res.advice
     }
     const postedMessage = params.onPosted(res)
-    const message = res.alreadyPosted
-      ? '前回の送信で、すでに投稿されていました'
-      : postedMessage
+    const message = res.alreadyPosted ? ALREADY_POSTED_MESSAGE : postedMessage
     const warnings = [
       ...(res.resolveError ? [`Resolve には失敗しました: ${res.resolveError}`] : []),
       ...(res.refreshWarning ? [`最新の状態を取得できませんでした: ${res.refreshWarning}`] : [])
@@ -1817,14 +1827,7 @@ async function postReply(params: {
       message: warnings.length > 0 ? `${message}（${warnings.join(' / ')}）` : message
     }
   } catch (err) {
-    const errText = err instanceof Error ? err.message : String(err)
-    const resendNote = isPanelRequestTimeout(err)
-      ? '（同じ内容でもう一度送信しても、二重には投稿されません）'
-      : ''
-    state.banner = {
-      tone: 'danger',
-      message: `${params.failureLabel}: ${errText}${resendNote}`
-    }
+    state.banner = { tone: 'danger', message: postFailureMessage(params.failureLabel, err) }
   } finally {
     endExclusiveAction(actionKey)
     render()
@@ -1836,8 +1839,14 @@ async function postReply(params: {
  * 送信中はタイムアウトすることがあり、そのあとの再送と区別できないので、何もしない。
  * 通常の入力欄では、draftKey と actionKey は同じ値なので、送信中かどうかも draftKey で判定する。
  */
-function forgetUnconfirmedReplyIfEmpty(draftKey: string, value: string): void {
-  if (!value.trim() && !isActionPending(draftKey)) delete state.unconfirmedReplies[draftKey]
+function forgetUnconfirmedPostIfEmpty(draftKey: string, value: string): void {
+  if (!value.trim() && !isActionPending(draftKey)) delete state.unconfirmedPosts[draftKey]
+}
+
+/** スタックと総評の両方が空になったら、次のレビューを、再送ではなく新しい投稿として扱う。 */
+function forgetUnconfirmedReviewIfEmpty(prKey: string): void {
+  if (getStackForPr(prKey).length > 0) return
+  forgetUnconfirmedPostIfEmpty(`submit-review:${prKey}`, state.reviewDraftsByPr[prKey] || '')
 }
 
 /** 返信した枠の入力内容を消し、カードを折りたたむ。 */
@@ -6160,7 +6169,7 @@ function wireDomEvents(): void {
     if (el.id === 'preset-label-input') state.presetLabel = el.value
     else if (el.id === 'general-comment-input' && state.detail) {
       state.generalCommentDraftsByPr[state.detail.summary.key] = el.value
-      forgetUnconfirmedReplyIfEmpty(`post-comment:${state.detail.summary.key}`, el.value)
+      forgetUnconfirmedPostIfEmpty(`post-comment:${state.detail.summary.key}`, el.value)
     } else if (el.id === 'review-body-input' && state.detail) {
       state.reviewDraftsByPr[state.detail.summary.key] = el.value
       syncPrStackToWorker(state.detail.summary.key, false)
@@ -6173,7 +6182,7 @@ function wireDomEvents(): void {
       state.editingStackDraft = el.value
     } else if (el.dataset.threadInput) {
       state.threadReplyDrafts[el.dataset.threadInput] = el.value
-      forgetUnconfirmedReplyIfEmpty(`reply-thread:${el.dataset.threadInput}`, el.value)
+      forgetUnconfirmedPostIfEmpty(`reply-thread:${el.dataset.threadInput}`, el.value)
     } else if (el.dataset.advField && el.dataset.round) {
       state.adviceEdits[el.dataset.round] = {
         ...state.adviceEdits[el.dataset.round],
@@ -6374,6 +6383,7 @@ async function boot(): Promise<void> {
       if (reviewDraft) state.reviewDraftsByPr[prKey] = reviewDraft
       else delete state.reviewDraftsByPr[prKey]
     }
+    forgetUnconfirmedReviewIfEmpty(prKey)
     requestRenderFromBackground()
   })
 

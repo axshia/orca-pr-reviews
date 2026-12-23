@@ -335,8 +335,8 @@ export type PostedReply = {
   advice: PrCommentAdviceState | null
   snapshot: DashboardSnapshot | null
   refreshWarning?: string
-  // 同じ clientRequestId の前回の送信で、すでに投稿していた場合
-  alreadyPosted?: true
+  // 同じ clientRequestId の前回の送信で、すでに投稿していた場合は true
+  alreadyPosted: boolean
   // 返信はできたが、同時に依頼した Resolve に失敗した理由
   resolveError?: string
 }

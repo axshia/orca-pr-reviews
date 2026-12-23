@@ -1112,7 +1112,7 @@ query OpenPrBranches(${chunk.map((_, idx) => `$owner${idx}: String!, $name${idx}
     })
 
     if (res.exitCode !== 0) {
-      throw new Error(`レビュー送信失敗 (${prKey}): ${safeShortText(res.stderr || res.stdout)}`)
+      throw new Error(`レビュー送信失敗 (${prKey}): ${describeGhWriteFailure(res)}`)
     }
   }
 

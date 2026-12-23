@@ -119,12 +119,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let initialTimer: ReturnType<typeof setTimeout> | null = null
   let currentPollIntervalSec = 180
-  // mutation 成功後のリトライ重複送信を防ぐためコミット済みの clientRequestId を保持する
-  const committedSubmitIds = new Map<string, number>()
-  // 返信の投稿を clientRequestId ごとに保持する。
+  // GitHub へのコメントとレビューの投稿を、PR のキーと clientRequestId の組ごとに保持する。
   // 画面がタイムアウトしたあとに再送されたときに、2 回投稿せず、1 回目の結果を返すため。
   // 再送までの時間は決まっていないので、期限では消さない
-  const replyPosts = new Map<string, Promise<Pick<PostedReply, 'resolveError'>>>()
+  const githubPosts = new Map<string, Promise<unknown>>()
 
   type PersistedStacksStore = {
     stacksByPr: Record<string, PendingReviewCommentItem[]>
@@ -1071,30 +1069,36 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  /** post を実行する。同じ key で投稿済みか投稿中のときは、実行せずにその結果を返す。失敗した key は、もう一度投稿できる。 */
+  async function postOnce<T>(
+    key: string,
+    post: () => Promise<T>
+  ): Promise<{ result: T; alreadyPosted: boolean }> {
+    const previous = githubPosts.get(key) as Promise<T> | undefined
+    const posting = previous ?? post()
+    githubPosts.set(key, posting)
+    try {
+      return { result: await posting, alreadyPosted: previous !== undefined }
+    } catch (err) {
+      githubPosts.delete(key)
+      throw err
+    }
+  }
+
   /** 返信を投稿し、最新の状態を返す。同じ clientRequestId では 1 回だけ post を実行する。 */
   async function postReplyOnce(
     { prKey, clientRequestId }: { prKey: string; clientRequestId: string },
     post: () => Promise<Pick<PostedReply, 'resolveError'>>
   ): Promise<PostedReply> {
-    const key = `${prKey}::${clientRequestId}`
-    const previous = replyPosts.get(key)
-    const posting = previous ?? post()
-    replyPosts.set(key, posting)
-    try {
-      const { resolveError } = await posting
-      const refreshed = await refreshAfterPosting(prKey)
-      // ほかのパネルに残っている、返信のボタンを更新する
-      orca.panels.post('advice.updated', { prKey })
-      return {
-        ...refreshed,
-        ...(previous ? { alreadyPosted: true as const } : {}),
-        ...(resolveError ? { resolveError } : {}),
-        advice: await readCommentAdvice(prKey).catch(() => null)
-      }
-    } catch (err) {
-      // 投稿に失敗したときは、同じ内容でもう一度送信できるようにする
-      replyPosts.delete(key)
-      throw err
+    const { result, alreadyPosted } = await postOnce(`${prKey}::${clientRequestId}`, post)
+    const refreshed = await refreshAfterPosting(prKey)
+    // ほかのパネルに残っている、返信のボタンを更新する
+    orca.panels.post('advice.updated', { prKey })
+    return {
+      ...refreshed,
+      ...result,
+      alreadyPosted,
+      advice: await readCommentAdvice(prKey).catch(() => null)
     }
   }
 
@@ -1524,106 +1528,104 @@ export default function activate(orca: OrcaWorkerApi): void {
       inlineComments,
       generalStackBodies
     }) => {
-      const now = Date.now()
-      for (const [reqId, ts] of committedSubmitIds.entries()) {
-        if (now - ts > 15 * 60 * 1000) committedSubmitIds.delete(reqId)
-      }
+      const postKey = `${prKey}::${clientRequestId}`
+      // 投稿したあとに対象の行が変わっていると、再送のときの検証で中断してしまうので、検証も 1 回だけにする
+      const { result: blocked, alreadyPosted } = await postOnce(postKey, async () => {
+        // インライン指摘を含む場合は最新の headRefOid と差分に対して行位置を検証する
+        const hasInlineInput = Boolean(inlineComments && inlineComments.length > 0)
+        const currentDetail = await fetchDetailDeduped(prKey, hasInlineInput)
+        const actualHeadOid = currentDetail.summary.headRefOid
 
-      const reqDedupeKey = clientRequestId ? `${prKey}::${clientRequestId}` : ''
-      if (reqDedupeKey && committedSubmitIds.has(reqDedupeKey)) {
-        return { submitted: true, ...(await refreshAfterPosting(prKey)) }
-      }
+        const validInlineThreads: {
+          path: string
+          line: number
+          side: 'LEFT' | 'RIGHT'
+          body: string
+        }[] = []
+        const fallbackBodySections: string[] = []
 
-      // インライン指摘を含む場合は最新の headRefOid と差分に対して行位置を検証する
-      const hasInlineInput = Boolean(inlineComments && inlineComments.length > 0)
-      const currentDetail = await fetchDetailDeduped(prKey, hasInlineInput)
-      const actualHeadOid = currentDetail.summary.headRefOid
-
-      const validInlineThreads: {
-        path: string
-        line: number
-        side: 'LEFT' | 'RIGHT'
-        body: string
-      }[] = []
-      const fallbackBodySections: string[] = []
-
-      for (const extra of generalStackBodies ?? []) {
-        if (extra.trim()) {
-          fallbackBodySections.push(formatJapanesePrComment(extra))
-        }
-      }
-
-      // コミットが前進している場合、対象行のコード内容が変化していれば誤行投稿を防ぐため中断して最新差分を返す
-      const headChangedFromExpected = Boolean(
-        expectedHeadOid && actualHeadOid && expectedHeadOid !== actualHeadOid
-      )
-
-      for (const item of inlineComments ?? []) {
-        const formatted = formatJapanesePrComment(item.body)
-        if (!formatted) continue
-        const fileObj = currentDetail.files.find((f) => f.filename === item.path)
-        const itemHeadMismatch =
-          headChangedFromExpected ||
-          Boolean(item.headOid && actualHeadOid && item.headOid !== actualHeadOid)
-
-        let matchedDiffRow: ReturnType<typeof parseUnifiedPatchLines>[number] | undefined
-        if (fileObj && fileObj.patchChunks.length > 0 && item.line > 0) {
-          const parsedRows = parseUnifiedPatchLines(fileObj.patchChunks.join('\n'))
-          matchedDiffRow = parsedRows.find((r) =>
-            item.side === 'LEFT' ? r.oldLine === item.line : r.newLine === item.line
-          )
-        }
-
-        if (itemHeadMismatch) {
-          const normPreview = (item.codePreview || '').trim().replace(/\s+/g, ' ')
-          const normActual = (matchedDiffRow?.content || '').trim().replace(/\s+/g, ' ')
-          const stillSameLineCode = Boolean(
-            matchedDiffRow && normPreview && normActual && normActual.includes(normPreview)
-          )
-          if (!stillSameLineCode) {
-            const snapshot = await buildSnapshot().catch(() => null)
-            return {
-              submitted: false,
-              headMoved: {
-                currentHeadOid: actualHeadOid,
-                reason: `新しいコミット (${actualHeadOid.slice(0, 7)}) がプッシュされ ${item.path}:L${item.line} の行内容が移動・変更されたため、誤行への投稿を防止しました。最新の差分で行位置を確認して再送信してください。`
-              },
-              detail: boundDetailPatchesForIpc(currentDetail, DETAIL_PATCH_BUDGET_BYTES),
-              snapshot
-            }
+        for (const extra of generalStackBodies ?? []) {
+          if (extra.trim()) {
+            fallbackBodySections.push(formatJapanesePrComment(extra))
           }
         }
 
-        if (matchedDiffRow) {
-          validInlineThreads.push({
-            path: item.path,
-            line: item.line,
-            side: item.side,
-            body: formatted
-          })
-        } else {
-          const locHeader = item.path
-            ? `**\`${item.path}${item.line > 0 ? `:L${item.line}` : ''}\`**`
-            : '**確認事項**'
-          fallbackBodySections.push(`${locHeader}\n\n${formatted}`)
+        // コミットが前進している場合、対象行のコード内容が変化していれば誤行投稿を防ぐため中断して最新差分を返す
+        const headChangedFromExpected = Boolean(
+          expectedHeadOid && actualHeadOid && expectedHeadOid !== actualHeadOid
+        )
+
+        for (const item of inlineComments ?? []) {
+          const formatted = formatJapanesePrComment(item.body)
+          if (!formatted) continue
+          const fileObj = currentDetail.files.find((f) => f.filename === item.path)
+          const itemHeadMismatch =
+            headChangedFromExpected ||
+            Boolean(item.headOid && actualHeadOid && item.headOid !== actualHeadOid)
+
+          let matchedDiffRow: ReturnType<typeof parseUnifiedPatchLines>[number] | undefined
+          if (fileObj && fileObj.patchChunks.length > 0 && item.line > 0) {
+            const parsedRows = parseUnifiedPatchLines(fileObj.patchChunks.join('\n'))
+            matchedDiffRow = parsedRows.find((r) =>
+              item.side === 'LEFT' ? r.oldLine === item.line : r.newLine === item.line
+            )
+          }
+
+          if (itemHeadMismatch) {
+            const normPreview = (item.codePreview || '').trim().replace(/\s+/g, ' ')
+            const normActual = (matchedDiffRow?.content || '').trim().replace(/\s+/g, ' ')
+            const stillSameLineCode = Boolean(
+              matchedDiffRow && normPreview && normActual && normActual.includes(normPreview)
+            )
+            if (!stillSameLineCode) {
+              return {
+                currentDetail,
+                headMoved: {
+                  currentHeadOid: actualHeadOid,
+                  reason: `新しいコミット (${actualHeadOid.slice(0, 7)}) がプッシュされ ${item.path}:L${item.line} の行内容が移動・変更されたため、誤行への投稿を防止しました。最新の差分で行位置を確認して再送信してください。`
+                }
+              }
+            }
+          }
+
+          if (matchedDiffRow) {
+            validInlineThreads.push({
+              path: item.path,
+              line: item.line,
+              side: item.side,
+              body: formatted
+            })
+          } else {
+            const locHeader = item.path
+              ? `**\`${item.path}${item.line > 0 ? `:L${item.line}` : ''}\`**`
+              : '**確認事項**'
+            fallbackBodySections.push(`${locHeader}\n\n${formatted}`)
+          }
         }
-      }
 
-      const mainBody = body.trim() ? formatJapanesePrComment(body) : ''
-      const combinedBody = [mainBody, ...fallbackBodySections].filter(Boolean).join('\n\n---\n\n')
+        const mainBody = body.trim() ? formatJapanesePrComment(body) : ''
+        const combinedBody = [mainBody, ...fallbackBodySections].filter(Boolean).join('\n\n---\n\n')
 
-      // 検証した currentDetail と同一の actualHeadOid にピン留めして送信する
-      await gh.submitReview(prKey, event, combinedBody, {
-        pullRequestGraphqlId: currentDetail.summary.graphqlId,
-        commitOid: actualHeadOid,
-        inlineThreads: validInlineThreads
+        // 検証した currentDetail と同一の actualHeadOid にピン留めして送信する
+        await gh.submitReview(prKey, event, combinedBody, {
+          pullRequestGraphqlId: currentDetail.summary.graphqlId,
+          commitOid: actualHeadOid,
+          inlineThreads: validInlineThreads
+        })
+        return null
       })
 
-      if (reqDedupeKey) {
-        committedSubmitIds.set(reqDedupeKey, Date.now())
+      if (blocked) {
+        // 投稿していないので、もう一度送信できるようにする
+        githubPosts.delete(postKey)
+        return {
+          submitted: false,
+          headMoved: blocked.headMoved,
+          detail: boundDetailPatchesForIpc(blocked.currentDetail, DETAIL_PATCH_BUDGET_BYTES),
+          snapshot: await buildSnapshot().catch(() => null)
+        }
       }
-
-      return { submitted: true, ...(await refreshAfterPosting(prKey)) }
+      return { submitted: true, alreadyPosted, ...(await refreshAfterPosting(prKey)) }
     }
   )
 

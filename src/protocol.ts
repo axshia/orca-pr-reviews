@@ -93,7 +93,7 @@ declare module 'orca' {
     'pr.submitReview': {
       input: {
         prKey: string
-        clientRequestId?: string
+        clientRequestId: string
         event: 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT'
         body: string
         expectedHeadOid?: string
@@ -109,6 +109,8 @@ declare module 'orca' {
       }
       output: {
         submitted: boolean
+        // 同じ clientRequestId の前回の送信で、すでに投稿していた場合は true
+        alreadyPosted?: boolean
         headMoved?: { currentHeadOid: string; reason: string }
         refreshWarning?: string
         detail: PrDetailData | null

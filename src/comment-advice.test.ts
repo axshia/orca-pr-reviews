@@ -1817,7 +1817,7 @@ describe('worker のコメントの分析', () => {
       const first = worker.request('pr.replyToThread', reply('reply-1'))
       const resent = worker.request('pr.replyToThread', reply('reply-1'))
       finish()
-      assert.equal((await first).alreadyPosted, undefined)
+      assert.equal((await first).alreadyPosted, false)
       assert.equal((await resent).alreadyPosted, true)
       const { detail, alreadyPosted } = await worker.request('pr.replyToThread', reply('reply-1'))
       assert.equal(detail?.reviewThreads[0].id, 'T1')
@@ -1825,7 +1825,7 @@ describe('worker のコメントの分析', () => {
       assert.equal(postCount(), 1)
 
       const another = await worker.request('pr.replyToThread', reply('reply-2'))
-      assert.equal(another.alreadyPosted, undefined)
+      assert.equal(another.alreadyPosted, false)
       assert.equal(postCount(), 2)
     })
 
@@ -1835,7 +1835,7 @@ describe('worker のコメントの分析', () => {
       await assert.rejects(worker.request('pr.replyToThread', reply('reply-1')), /HTTP 403/)
       state.post = null
       const { alreadyPosted } = await worker.request('pr.replyToThread', reply('reply-1'))
-      assert.equal(alreadyPosted, undefined)
+      assert.equal(alreadyPosted, false)
       assert.equal(postCount(), 2)
     })
 

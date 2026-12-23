@@ -47,8 +47,11 @@ import {
   resolveDefaultReviewerPresetAction,
   resolveReviewerSetupActions,
   resolveEffectiveLeftTab,
+  reviewContentKey,
   selectPrimaryPresetForRepo,
-  stripCiAiTriggerComments
+  stripCiAiTriggerComments,
+  takeClientRequestId,
+  type UnconfirmedPosts
 } from './panel-helpers'
 import { computeStatusBarState, decoratePrCardsWithState } from './state-diff'
 import type {
@@ -1365,6 +1368,81 @@ describe('isPanelRequestTimeout', () => {
     test('false を返すこと', () => {
       assert.equal(isPanelRequestTimeout(new Error('HTTP 504: Gateway Timeout')), false)
       assert.equal(isPanelRequestTimeout('gh がタイムアウトした'), false)
+    })
+  })
+})
+
+describe('takeClientRequestId', () => {
+  describe('投稿できたことを確認できていない送信がある場合', () => {
+    test('内容が変わったら別の ID を返し、前と同じ内容に戻したら、そのときと同じ ID を返すこと', () => {
+      const unconfirmed: UnconfirmedPosts = {}
+      const first = takeClientRequestId(unconfirmed, 'reply-thread:T1', '修正しました')
+      assert.equal(takeClientRequestId(unconfirmed, 'reply-thread:T1', '修正しました'), first)
+
+      const edited = takeClientRequestId(unconfirmed, 'reply-thread:T1', '修正しました。')
+      assert.notEqual(edited, first)
+      assert.equal(takeClientRequestId(unconfirmed, 'reply-thread:T1', '修正しました。'), edited)
+      assert.equal(takeClientRequestId(unconfirmed, 'reply-thread:T1', '修正しました'), first)
+    })
+
+    test('別の入力欄からの送信には、内容が同じでも別の ID を返すこと', () => {
+      const unconfirmed: UnconfirmedPosts = {}
+      const first = takeClientRequestId(unconfirmed, 'reply-thread:T1', '修正しました')
+      assert.notEqual(takeClientRequestId(unconfirmed, 'reply-thread:T2', '修正しました'), first)
+      assert.equal(takeClientRequestId(unconfirmed, 'reply-thread:T1', '修正しました'), first)
+    })
+  })
+
+  describe('入力欄の送信の記録を削除した場合', () => {
+    test('内容が同じでも別の ID を返すこと', () => {
+      const unconfirmed: UnconfirmedPosts = {}
+      const first = takeClientRequestId(unconfirmed, 'reply-thread:T1', '修正しました')
+      delete unconfirmed['reply-thread:T1']
+      assert.notEqual(takeClientRequestId(unconfirmed, 'reply-thread:T1', '修正しました'), first)
+    })
+  })
+})
+
+describe('reviewContentKey', () => {
+  const approval = {
+    event: 'APPROVE',
+    body: '',
+    inlineComments: [],
+    generalStackBodies: [],
+    headOid: 'oid1'
+  }
+  const lineComment = { path: 'src/a.ts', line: 3, side: 'RIGHT', body: '確認してください' }
+
+  describe('本文かコメントがある場合', () => {
+    const reviews = [
+      { ...approval, body: 'LGTM' },
+      { ...approval, inlineComments: [lineComment] },
+      { ...approval, generalStackBodies: ['確認してください'] }
+    ]
+
+    test('新しい commit が追加されても、同じ文字列を返すこと', () => {
+      for (const review of reviews) {
+        assert.equal(reviewContentKey({ ...review, headOid: 'oid2' }), reviewContentKey(review))
+      }
+    })
+
+    test('種類、本文、行へのコメント、行のないコメントのどれが変わっても、別の文字列を返すこと', () => {
+      const keys = [
+        ...reviews,
+        { ...approval, event: 'COMMENT', body: 'LGTM' },
+        { ...approval, body: 'LGTM。' },
+        { ...approval, inlineComments: [{ ...lineComment, line: 4 }] },
+        { ...approval, inlineComments: [lineComment, lineComment] },
+        { ...approval, generalStackBodies: ['確認しました'] }
+      ].map(reviewContentKey)
+      assert.equal(new Set(keys).size, keys.length)
+    })
+  })
+
+  describe('本文もコメントもない承認の場合', () => {
+    test('新しい commit が追加されたら、別の文字列を返すこと', () => {
+      assert.equal(reviewContentKey({ ...approval }), reviewContentKey(approval))
+      assert.notEqual(reviewContentKey({ ...approval, headOid: 'oid2' }), reviewContentKey(approval))
     })
   })
 })

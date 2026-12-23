@@ -5,7 +5,12 @@ import {
   extractAgyStructuredJson,
   extractClaudeStructuredJson
 } from './ai-orchestrator'
-import { extractNotionUrls, parseGitHubRepoFromRemote, parseRepositorySettingList } from './exec'
+import {
+  extractNotionUrls,
+  parseGitHubRepoFromRemote,
+  parseRepositorySettingList,
+  type SpawnResult
+} from './exec'
 import { GitHubClient } from './github'
 import { chunkTextByLines, formatJapanesePrComment, utf8ByteLength } from './japanese-format'
 import {
@@ -2033,6 +2038,182 @@ describe('worker 統合リクエスト処理', () => {
     })
   })
 
+  describe('レビューを一括で送信する場合', () => {
+    const review = {
+      prKey: 'acme/app#1',
+      clientRequestId: 'review-1',
+      event: 'COMMENT' as const,
+      body: '確認しました'
+    }
+    const lineReview = {
+      ...review,
+      expectedHeadOid: 'oid1',
+      inlineComments: [
+        {
+          path: 'src/service.ts',
+          line: 11,
+          side: 'RIGHT' as const,
+          body: '初期値を確認してください',
+          headOid: 'oid1',
+          codePreview: 'const b = 2;'
+        }
+      ]
+    }
+
+    async function mountForReview() {
+      const ok = (stdout: string) => ({ exitCode: 0, stdout, stderr: '', timedOut: false })
+      const state = {
+        headOid: 'oid1',
+        line11: 'const b = 2;',
+        postCount: 0,
+        // レビューの投稿の応答
+        post: async (): Promise<SpawnResult> => ok('{"data":{}}')
+      }
+      const post = () => {
+        state.postCount += 1
+        return state.post()
+      }
+
+      workerModule.__setWorkerTestConfig({
+        disableTimers: true,
+        runner: async (spec) => {
+          if (spec.command === 'gh' && spec.args[0] === 'pr' && spec.args[1] === 'review') {
+            return await post()
+          }
+          const query = String(JSON.parse(spec.stdin || '{}').query ?? '')
+          if (query.includes('mutation AddPrBatchReview')) return await post()
+          const prNode = buildRawPrNode({ headRefOid: state.headOid, author: { login: 'ken' } })
+          if (query.includes('query PrList')) return ok(buildListResponse({ assigned: [prNode] }))
+          if (query.includes('query PrDetail')) {
+            return ok(
+              JSON.stringify({
+                data: { viewer: { login: 'axshia' }, repository: { pullRequest: prNode } }
+              })
+            )
+          }
+          const patch = `@@ -10,2 +10,3 @@\n const a = 1;\n+${state.line11}\n const c = 3;`
+          return ok(
+            spec.args.some((a) => a.includes('/files'))
+              ? JSON.stringify([[{ filename: 'src/service.ts', status: 'modified', patch }]])
+              : ''
+          )
+        }
+      })
+
+      const worker = await mountWorker(workerModule, {
+        host: mockHost({
+          settings: { autoAiCheck: false, autoAssignSelf: false },
+          results: {
+            'project.list': { projects: [], truncated: false },
+            'workspace.list': { workspaces: [], truncated: false },
+            'workspace.readContext': null,
+            'statusBar.update': { ok: true },
+            'notifications.show': { delivered: true }
+          }
+        })
+      })
+      await worker.request('pr.refresh')
+      return { worker, state }
+    }
+
+    test('投稿の準備中、投稿の結果を待っている間、投稿したあとのどこで、同じ ID で再送されても、1 回だけ投稿し、投稿済みだったことを返すこと', async () => {
+      const { worker, state } = await mountForReview()
+      let finish = () => {}
+      const posting = new Promise<void>((resolve) => (finish = resolve))
+      const respond = state.post
+      state.post = async () => {
+        await posting
+        return await respond()
+      }
+      const first = worker.request('pr.submitReview', review)
+      const resentBeforePosting = worker.request('pr.submitReview', review)
+      for (let i = 0; i < 500 && state.postCount === 0; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 1))
+      }
+      assert.equal(state.postCount, 1)
+      const resentWhilePosting = worker.request('pr.submitReview', review)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      finish()
+      const results = [
+        await first,
+        await resentBeforePosting,
+        await resentWhilePosting,
+        await worker.request('pr.submitReview', review)
+      ]
+      assert.deepEqual(
+        results.map((r) => [r.submitted, r.alreadyPosted]),
+        [
+          [true, false],
+          [true, true],
+          [true, true],
+          [true, true]
+        ]
+      )
+      assert.equal(state.postCount, 1)
+
+      const another = await worker.request('pr.submitReview', {
+        ...review,
+        clientRequestId: 'review-2'
+      })
+      assert.equal(another.alreadyPosted, false)
+      assert.equal(state.postCount, 2)
+    })
+
+    test('投稿したあとに対象の行が変わっても、同じ ID で再送されたら、投稿済みだったことを返すこと', async () => {
+      const { worker, state } = await mountForReview()
+      await worker.request('pr.submitReview', lineReview)
+      Object.assign(state, { headOid: 'oid2', line11: 'const z = 9;' })
+      const res = await worker.request('pr.submitReview', lineReview)
+      assert.equal(res.submitted, true)
+      assert.equal(res.alreadyPosted, true)
+      assert.equal(state.postCount, 1)
+    })
+
+    test('対象の行が変わっていて投稿しなかったときは、同じ ID で再送されたら、行を検証し直して投稿すること', async () => {
+      const { worker, state } = await mountForReview()
+      Object.assign(state, { headOid: 'oid2', line11: 'const z = 9;' })
+      const blocked = await worker.request('pr.submitReview', lineReview)
+      assert.equal(blocked.submitted, false)
+      assert.equal(blocked.headMoved?.currentHeadOid, 'oid2')
+      assert.equal(blocked.detail?.summary.headRefOid, 'oid2')
+      assert.equal(state.postCount, 0)
+
+      Object.assign(state, { headOid: 'oid3', line11: 'const b = 2;' })
+      const res = await worker.request('pr.submitReview', lineReview)
+      assert.equal(res.submitted, true)
+      assert.equal(res.alreadyPosted, false)
+      assert.equal(state.postCount, 1)
+    })
+
+    test('投稿に失敗したときは例外を投げ、同じ ID で再送されたら投稿すること', async () => {
+      const { worker, state } = await mountForReview()
+      const respond = state.post
+      state.post = async () => ({ exitCode: 1, stdout: '', stderr: 'HTTP 403', timedOut: false })
+      await assert.rejects(worker.request('pr.submitReview', review), /HTTP 403/)
+      state.post = respond
+      const res = await worker.request('pr.submitReview', review)
+      assert.equal(res.alreadyPosted, false)
+      assert.equal(state.postCount, 2)
+    })
+
+    test('投稿中に gh がタイムアウトしたときは、GitHub に反映されたか確認できなかったと分かる例外を投げ、同じ ID で再送されたら投稿すること', async () => {
+      const { worker, state } = await mountForReview()
+      const respond = state.post
+      for (const input of [review, { ...lineReview, clientRequestId: 'review-2' }]) {
+        state.postCount = 0
+        state.post = async () => ({ exitCode: null, stdout: '', stderr: '', timedOut: true })
+        await assert.rejects(
+          worker.request('pr.submitReview', input),
+          /タイムアウトしたため、GitHub に反映されたか確認できなかった/
+        )
+        state.post = respond
+        const res = await worker.request('pr.submitReview', input)
+        assert.equal(res.alreadyPosted, false)
+        assert.equal(state.postCount, 2)
+      }
+    })
+  })
+
   describe('コラボレーター検索・レビュアー更新・スタックしたインライン指摘の一括レビュー送信を行った場合', () => {
     test('assignableUsers 取得とキャッシュ、作成者を除外したレビュアー増減、有効行の threads 一括送信とハンク外指摘の総評統合および GraphQL 更新エラー検知を行うこと', async () => {
       let assignableCalls = 0
@@ -2040,8 +2221,7 @@ describe('worker 統合リクエスト処理', () => {
       let lastReviewMutationVars: Record<string, any> | null = null
       let lastEditArgs: string[] = []
       let shouldFailMutation = false
-      let currentRemoteHeadOid = 'oid20'
-      let currentRemotePatch =
+      const currentRemotePatch =
         '@@ -10,2 +10,4 @@\n const a = 1;\n+const b = 2;\n+const c = 3;\n const d = 4;'
 
       workerModule.__setWorkerTestConfig({
@@ -2176,7 +2356,7 @@ describe('worker 統合リクエスト処理', () => {
                         updatedAt: '2026-12-21T01:00:00Z',
                         headRefName: 'feat/batch',
                         baseRefName: 'main',
-                        headRefOid: currentRemoteHeadOid,
+                        headRefOid: 'oid20',
                         additions: 5,
                         deletions: 1,
                         changedFiles: 1,
@@ -2296,7 +2476,7 @@ describe('worker 統合リクエスト処理', () => {
       // 有効行 (L11) は threads に入り、diff 外の行 (L999) は総評 body に句点空行付きで統合されること
       const submitRes1 = await worker.request('pr.submitReview', {
         prKey: 'acme/app#20',
-        clientRequestId: 'req-dedupe-1',
+        clientRequestId: 'req-batch',
         event: 'COMMENT',
         body: '全体を確認しました。1点コメントしています。',
         expectedHeadOid: 'oid20',
@@ -2319,46 +2499,6 @@ describe('worker 統合リクエスト処理', () => {
       })
       assert.equal(submitRes1.submitted, true)
       assert.equal(batchReviewCalls, 1)
-
-      // 同一 clientRequestId での再送時は GitHub mutation を重複実行しないこと
-      const submitDedupe = await worker.request('pr.submitReview', {
-        prKey: 'acme/app#20',
-        clientRequestId: 'req-dedupe-1',
-        event: 'COMMENT',
-        body: '全体を確認しました。1点コメントしています。'
-      })
-      assert.equal(submitDedupe.submitted, true)
-      assert.equal(batchReviewCalls, 1)
-
-      // リモートで新しいコミットがプッシュされ対象行のコードが別内容に変わった場合は誤行投稿を阻止して headMoved を返すこと
-      currentRemoteHeadOid = 'oid21_new'
-      currentRemotePatch =
-        '@@ -10,2 +10,4 @@\n const a = 1;\n+const completelyDifferentLine = 99;\n+const b = 2;\n const d = 4;'
-      const movedRes = await worker.request('pr.submitReview', {
-        prKey: 'acme/app#20',
-        clientRequestId: 'req-head-moved',
-        event: 'COMMENT',
-        body: '',
-        expectedHeadOid: 'oid20',
-        inlineComments: [
-          {
-            path: 'src/service.ts',
-            line: 11,
-            side: 'RIGHT',
-            body: '旧 L11 への指摘です。',
-            headOid: 'oid20',
-            codePreview: 'const b = 2;'
-          }
-        ]
-      })
-      assert.equal(movedRes.submitted, false)
-      assert.equal(movedRes.headMoved?.currentHeadOid, 'oid21_new')
-      assert.equal(batchReviewCalls, 1)
-
-      // 元に戻して GraphQL mutation エラー検証
-      currentRemoteHeadOid = 'oid20'
-      currentRemotePatch =
-        '@@ -10,2 +10,4 @@\n const a = 1;\n+const b = 2;\n+const c = 3;\n const d = 4;'
 
       assert.ok(lastReviewMutationVars)
       assert.equal(lastReviewMutationVars.pullRequestId, 'PR_20')
@@ -2383,6 +2523,7 @@ describe('worker 統合リクエスト処理', () => {
         () =>
           worker.request('pr.submitReview', {
             prKey: 'acme/app#20',
+            clientRequestId: 'req-graphql-error',
             event: 'COMMENT',
             body: '',
             inlineComments: [

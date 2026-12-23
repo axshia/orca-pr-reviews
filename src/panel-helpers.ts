@@ -1313,3 +1313,40 @@ export function buildPrActivityTimeline(
     activeAuthorFilter: validFilter
   }
 }
+
+/** 送信したが、投稿できたことを確認できていないコメントとレビュー。入力欄ごとの draftKey に、内容と ID の組を持つ。 */
+export type UnconfirmedPosts = Record<string, Map<string, string>>
+
+/**
+ * 投稿に付ける ID を返し、投稿できたことを確認できるまで unconfirmed に記録する。
+ *
+ * 投稿できたことを確認できていない送信と内容が同じなら、そのときと同じ ID を返す。GitHub に投稿済みのときに、二重に投稿しないため。
+ * 投稿に失敗していた場合は、worker が同じ ID でもう一度投稿する。
+ */
+export function takeClientRequestId(
+  unconfirmed: UnconfirmedPosts,
+  draftKey: string,
+  content: string
+): string {
+  const ids = (unconfirmed[draftKey] ??= new Map())
+  const clientRequestId =
+    ids.get(content) ?? `post:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`
+  ids.set(content, clientRequestId)
+  return clientRequestId
+}
+
+/** takeClientRequestId で、同じ内容のレビューの再送かを判定するための文字列を返す。 */
+export function reviewContentKey(review: {
+  event: string
+  body: string
+  inlineComments: object[]
+  generalStackBodies: string[]
+  headOid: string
+}): string {
+  const { headOid, ...content } = review
+  const hasText = Boolean(
+    review.body || review.inlineComments.length || review.generalStackBodies.length
+  )
+  // 本文もコメントもない承認は、commit を含めないと、新しい commit への承認を再送とみなしてしまう
+  return JSON.stringify(hasText ? content : { ...content, headOid })
+}

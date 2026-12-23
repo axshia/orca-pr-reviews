@@ -9,6 +9,7 @@ import type {
   PrDetailData,
   PrReviewThread,
   PrSummaryCard,
+  RepoCollaboratorEntry,
   RepoReviewerPreset,
   ReviewDecision,
   ReviewerStatusEntry
@@ -1349,4 +1350,114 @@ export function reviewContentKey(review: {
   )
   // 本文もコメントもない承認は、commit を含めないと、新しい commit への承認を再送とみなしてしまう
   return JSON.stringify(hasText ? content : { ...content, headOid })
+}
+
+/** 入力中の宛先。start は「@」の位置、query は「@」とカーソルの間の文字。 */
+export type MentionInput = { start: number; query: string }
+
+/**
+ * カーソルの直前が宛先の入力なら返す。
+ *
+ * GitHub は、直前が英数字・「_」・「`」の「@」をメンションとして扱わないので、対象にしない。
+ * 全角の「＠」もメンションにならないが、日本語の入力中は全角になるため、対象に含める。
+ */
+export function findMentionInput(text: string, caret: number): MentionInput | null {
+  const query = /(?:^|[^A-Za-z0-9_`])[@＠]([^\s@＠]*)$/.exec(text.slice(0, caret))?.[1]
+  return query === undefined ? null : { start: caret - query.length - 1, query }
+}
+
+export type MentionUser = {
+  login: string
+  name: string | null
+  // この人を選ぶ数字。割り当てがなければ空文字
+  numberKey: string
+}
+
+export type MentionGroup = { label: string; users: MentionUser[] }
+
+/**
+ * 宛先の候補を PR の作成者、レビュアー、その他のメンバーの順に並べ、選択する人（activeLogin）とあわせて返す。
+ * 自分、Bot、チームは候補に含めない。
+ *
+ * 選択する人は、候補にいる人の中から、次の順に決める。
+ * - pickedLogin: ↑↓ で選んだ人
+ * - ID が query と完全に一致する人。query の数字を番号として扱うときは、該当なしとする
+ * - keptLogin: メンバーの取得が終わる直前に選択中だった人。取得が終わると先頭の人と番号が変わるので、
+ *   Enter を押す直前に別の人へ変わらないようにする
+ * - 番号の人、または先頭の人
+ *
+ * query の末尾の数字を番号として扱うときは（isNumberInput）、数字の前までの文字で絞り込む。
+ */
+export function buildMentionCandidates(params: {
+  pr: Pick<PrSummaryCard, 'authorLogin' | 'reviewerStatuses'>
+  members: RepoCollaboratorEntry[]
+  hasAllMembers: boolean
+  viewerLogin: string
+  query: string
+  pickedLogin: string
+  keptLogin: string
+}): { groups: MentionGroup[]; activeLogin: string } {
+  const toSearchKey = (text: string) => text.normalize('NFKC').toLowerCase()
+  const query = toSearchKey(params.query)
+  const members = params.members.slice().sort((a, b) => a.login.localeCompare(b.login))
+  const memberByLogin = new Map(members.map((m) => [toSearchKey(m.login), m]))
+  const reviewers = params.pr.reviewerStatuses.filter((r) => !r.isTeam)
+
+  // 作成者のアカウントが削除されている PR では、authorLogin が ghost か空文字になる
+  const listed = new Set(['', 'ghost', toSearchKey(params.viewerLogin)])
+  for (const r of reviewers) {
+    if (isAutomatedBotReviewer(r)) listed.add(toSearchKey(r.login))
+  }
+  const toEntries = (logins: string[]) =>
+    logins.flatMap((login) => {
+      const loginKey = toSearchKey(login)
+      if (listed.has(loginKey) || isAutomatedBotLogin(login)) return []
+      listed.add(loginKey)
+      const name = memberByLogin.get(loginKey)?.name ?? null
+      return [{ login, name, loginKey, nameKey: toSearchKey(name ?? '') }]
+    })
+  const allGroups = [
+    { label: 'PR の作成者', entries: toEntries([params.pr.authorLogin]) },
+    { label: 'レビュアー', entries: toEntries(reviewers.map((r) => r.login)) },
+    { label: 'その他のメンバー', entries: toEntries(members.map((m) => m.login)) }
+  ]
+  const isLoginPrefix = (text: string) =>
+    allGroups.some((g) => g.entries.some((e) => e.loginKey.startsWith(text)))
+
+  /**
+   * 末尾の 1 桁の数字を番号として扱うかを判定する。text で始まる ID の人がいれば、ID を入力しているとみなす。
+   * メンバーが揃っていない間は、その判定ができないので、番号として扱わない。
+   *
+   * 「@」の直後の 1 文字は、どちらの場合でも番号として扱う。数字で始まる ID の人は、続けて入力すれば絞り込める。
+   */
+  const isNumberInput = (text: string) =>
+    /(?:^|\D)\d$/.test(text) &&
+    (text.length === 1 || (params.hasAllMembers && !isLoginPrefix(text)))
+
+  const filterGroups = (text: string): MentionGroup[] => {
+    const groups = allGroups.map(({ label, entries }) => {
+      const hits = entries.filter((e) => e.loginKey.includes(text) || e.nameKey.includes(text))
+      // ID の先頭が一致する人を、グループの中で先に並べる
+      const ordered = [
+        ...hits.filter((e) => e.loginKey.startsWith(text)),
+        ...hits.filter((e) => !e.loginKey.startsWith(text))
+      ]
+      return { label, users: ordered.map(({ login, name }) => ({ login, name, numberKey: '' })) }
+    })
+    const users = groups.flatMap((g) => g.users)
+    for (const [index, user] of users.slice(0, 9).entries()) {
+      const key = String(index + 1)
+      if (isNumberInput(text + key)) user.numberKey = key
+    }
+    return groups.filter((g) => g.users.length > 0)
+  }
+
+  const usersOf = (groups: MentionGroup[]) => groups.flatMap((g) => g.users)
+  const numberedGroups = isNumberInput(query) ? filterGroups(query.slice(0, -1)) : []
+  const numbered = usersOf(numberedGroups).find((u) => u.numberKey === query.slice(-1))
+  const groups = numbered ? numberedGroups : filterGroups(query)
+  const users = usersOf(groups)
+  const exact = numbered ? undefined : users.find((u) => toSearchKey(u.login) === query)
+  const priority = [params.pickedLogin, exact?.login, params.keptLogin, (numbered ?? users[0])?.login]
+  return { groups, activeLogin: priority.find((l) => users.some((u) => u.login === l)) ?? '' }
 }

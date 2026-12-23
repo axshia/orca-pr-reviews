@@ -3060,6 +3060,51 @@ html.light .rbox .md-code[class*='lang-'] {
   color: var(--fg-faint);
 }
 
+/* コメントの入力欄で「@」を入力したときに表示する、宛先の候補 (#overlay-root) */
+.mention-menu {
+  position: fixed;
+  z-index: 100;
+  width: min(320px, calc(100vw - 16px));
+  overflow-y: auto;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+.mention-group {
+  padding: 4px 0;
+}
+.mention-group + .mention-group,
+.mention-group + .mention-note {
+  border-top: 1px solid var(--border);
+}
+/* Enter で確定する人（.active）と、マウスを乗せた人を見分けられるようにする */
+.mention-menu .picker-item:hover:not(.active) {
+  background: var(--bg-card-hover);
+}
+.mention-menu .picker-login {
+  flex-shrink: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mention-number {
+  width: 10px;
+  flex-shrink: 0;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-muted);
+}
+/* ↑ でグループの先頭の人に戻ったときに、グループの名前も表示する */
+.mention-group .picker-item {
+  scroll-margin-top: 32px;
+}
+.mention-note {
+  padding: 8px 12px;
+  font-size: 12.5px;
+  color: var(--fg-muted);
+}
+
 .detail-empty,
 .empty-box {
   flex: 1;

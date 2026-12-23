@@ -30,6 +30,7 @@ import {
   buildCardReviewerRowModel,
   buildCommentExcerpt,
   buildFallbackAvatarDataUri,
+  buildMentionCandidates,
   buildPrActivityTimeline,
   computeTabBadges,
   countInboxTogglePrs,
@@ -37,6 +38,7 @@ import {
   filterInboxPrs,
   filterMyPrs,
   filterReleaseRequestedPrs,
+  findMentionInput,
   findNotificationComments,
   hasCommentByOthers,
   hasReleaseRequestedPrs,
@@ -3238,5 +3240,192 @@ describe('enforcePerspectiveHonesty / toAnalysisViewModel', () => {
       assert.ok(v2Vm.perspectives)
       assert.equal(v2Vm.perspectives.spec.status, 'pass')
     })
+  })
+})
+
+describe('コメントの入力欄で「@」を入力した場合', () => {
+  test('カーソルの直前にある「@」の位置と、その後ろの文字を返すこと', () => {
+    assert.deepEqual(findMentionInput('@', 1), { start: 0, query: '' })
+    assert.deepEqual(findMentionInput('確認お願いします@al', 11), { start: 8, query: 'al' })
+    assert.deepEqual(findMentionInput('@alice 修正しました。\n@bo', 18), { start: 15, query: 'bo' })
+    assert.deepEqual(findMentionInput('@alice、@bo', 10), { start: 7, query: 'bo' })
+    assert.deepEqual(findMentionInput('＠alice、＠bo', 10), { start: 7, query: 'bo' })
+    assert.deepEqual(findMentionInput('@alice さん', 3), { start: 0, query: 'al' })
+  })
+
+  test('GitHub がメンションとして扱わない「@」と、入力し終えた宛先では、null を返すこと', () => {
+    for (const text of ['', 'alice', 'alice@', 'ALICE@', 'user1@', 'foo_@', '`@', '@alice ', '@alice\n']) {
+      assert.equal(findMentionInput(text, text.length), null, JSON.stringify(text))
+    }
+  })
+})
+
+describe('「@」に続く文字で宛先の候補を絞り込む場合', () => {
+  const member = (login: string, name: string | null = null) => ({ login, name, avatarUrl: '' })
+  type Params = Parameters<typeof buildMentionCandidates>[0]
+  const build = (query: string, overrides: Partial<Omit<Params, 'query'>> = {}) => {
+    const { groups, activeLogin } = buildMentionCandidates({
+      pr: { authorLogin: 'bob', reviewerStatuses: [] },
+      members: [],
+      hasAllMembers: true,
+      viewerLogin: 'me',
+      pickedLogin: '',
+      keptLogin: '',
+      ...overrides,
+      query
+    })
+    const users = groups.flatMap((g) => g.users)
+    return {
+      groups: groups.map((g) => `${g.label}: ${g.users.map((u) => u.login).join(', ')}`),
+      users,
+      numberKeys: users.map((u) => u.numberKey),
+      activeLogin
+    }
+  }
+  const members = (...logins: string[]) => ({ members: logins.map((l) => member(l)) })
+  const reviewer = (login: string, flags: { isBot?: boolean; isTeam?: boolean } = {}) => ({
+    login,
+    state: 'PENDING' as const,
+    submittedAt: null,
+    ...flags
+  })
+
+  test('PR の作成者、レビュアー、その他のメンバーの順に、同じ人を 1 回だけ返すこと', () => {
+    const pr = { authorLogin: 'bob', reviewerStatuses: [reviewer('dave'), reviewer('bob'), reviewer('carol')] }
+    const result = build('', { pr, ...members('Zoe', 'erin', 'Carol', 'bob', 'alice') })
+    assert.deepEqual(result.groups, [
+      'PR の作成者: bob',
+      'レビュアー: dave, carol',
+      'その他のメンバー: alice, erin, Zoe'
+    ])
+    assert.equal(result.activeLogin, 'bob')
+  })
+
+  test('自分、Bot、チーム、アカウントが削除された作成者を含めないこと', () => {
+    const reviewerStatuses = [
+      reviewer('Me'),
+      reviewer('review-app', { isBot: true }),
+      // チームの名前は、メンバーの ID と同じことがある
+      reviewer('erin', { isTeam: true })
+    ]
+    for (const authorLogin of ['me', 'dependabot', 'ghost', '']) {
+      const result = build('', {
+        pr: { authorLogin, reviewerStatuses },
+        ...members('me', 'renovate[bot]', 'review-app', 'erin')
+      })
+      assert.deepEqual(result.groups, ['その他のメンバー: erin'], authorLogin)
+    }
+  })
+
+  test('メンバーを取得できていなくても、PR の作成者とレビュアーを返すこと', () => {
+    const pr = { authorLogin: 'bob', reviewerStatuses: [reviewer('carol')] }
+    const result = build('', { pr, hasAllMembers: false })
+    assert.deepEqual(result.groups, ['PR の作成者: bob', 'レビュアー: carol'])
+  })
+
+  test('ID または名前に入力した文字を含む人に絞り込み、ID の先頭が一致する人を先に返すこと', () => {
+    const list = { members: [member('Carol', '鈴木 一郎'), member('daniel'), member('Erin', 'Erin Lee'), member('Lee')] }
+    assert.deepEqual(build('鈴木', list).users, [{ login: 'Carol', name: '鈴木 一郎', numberKey: '1' }])
+    assert.deepEqual(build('LE', list).groups, ['その他のメンバー: Lee, Erin'])
+    assert.deepEqual(build('ｌｅ', list).groups, ['その他のメンバー: Lee, Erin'])
+    assert.deepEqual(build('zzz', list).users, [])
+    assert.equal(build('zzz', list).activeLogin, '')
+  })
+
+  test('メンバーの一覧と大文字・小文字が違っていても、PR の作成者の名前を返すこと', () => {
+    assert.deepEqual(build('', { members: [member('Bob', 'Bob Smith')] }).users, [
+      { login: 'bob', name: 'Bob Smith', numberKey: '1' }
+    ])
+  })
+
+  test('ID が完全に一致する人がいれば、先頭の人ではなく、その人を選択すること', () => {
+    const pr = { authorLogin: 'kentaro', reviewerStatuses: [] }
+    const list = { pr, ...members('Taro', 'taro2') }
+    assert.equal(build('tar', list).activeLogin, 'kentaro')
+    assert.equal(build('taro', list).activeLogin, 'Taro')
+    assert.equal(build('ｔａｒｏ', list).activeLogin, 'Taro')
+  })
+
+  test('メンバーの取得の前に選択中だった人を保ち、ID が完全に一致する人が見つかれば、その人を選択すること', () => {
+    const pr = { authorLogin: 'kentaro', reviewerStatuses: [] }
+    const list = { pr, ...members('3', 'taro', 'taro2'), keptLogin: 'taro2' }
+    assert.equal(build('tar', list).activeLogin, 'taro2')
+    assert.equal(build('taro', list).activeLogin, 'taro')
+    // 番号として扱う数字は、同じ ID の人がいても、完全に一致したとみなさない
+    assert.equal(build('3', list).activeLogin, 'taro2')
+  })
+
+  test('↑↓ で選んだ人がいれば、ID が完全に一致する人や番号の人より優先すること', () => {
+    const list = { ...members('taro', 'taro2', 'tarou'), pickedLogin: 'tarou', keptLogin: 'taro2' }
+    for (const query of ['', 'taro', '1']) {
+      assert.equal(build(query, list).activeLogin, 'tarou', query)
+    }
+  })
+
+  test('選択していた人が候補にいなければ、先頭の人を選択すること', () => {
+    const list = { ...members('taro', 'tarou'), pickedLogin: 'erin', keptLogin: 'erin' }
+    assert.equal(build('tar', list).activeLogin, 'taro')
+  })
+
+  test('グループをまたいで、先頭の 9 人に番号を割り当てること', () => {
+    const result = build('', members('a', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k'))
+    assert.deepEqual(result.numberKeys, ['1', '2', '3', '4', '5', '6', '7', '8', '9', '', ''])
+  })
+
+  test('数字を入力すると、数字の前までの文字で絞り込んだまま、その番号の人を選択すること', () => {
+    const list = members('dan', 'dave', 'erin')
+    for (const [query, count, login] of [
+      ['3', 4, 'dave'],
+      ['３', 4, 'dave'],
+      ['da2', 2, 'dave']
+    ] as const) {
+      const result = build(query, list)
+      assert.equal(result.activeLogin, login, query)
+      assert.equal(result.users.length, count, query)
+    }
+  })
+
+  test('番号の人がいない数字は、宛先の一部とみなし、該当する人がいなければ候補を返さないこと', () => {
+    for (const query of ['0', '9', 'da3', '2a']) {
+      assert.deepEqual(build(query, members('dan', 'dave', 'erin')).users, [], query)
+    }
+  })
+
+  test('2 桁以上の数字は、番号として扱わないこと', () => {
+    for (const query of ['12', '120', 'n12']) {
+      assert.deepEqual(build(query, members('dan1', 'erin1')).users, [], query)
+    }
+    assert.deepEqual(build('user1', members('user1', 'user10', 'user12')).numberKeys, ['', '', ''])
+  })
+
+  test('入力した文字で始まる ID の人がいれば、末尾の数字を番号として扱わないこと', () => {
+    const list = members('taro', 'Taro2', 'tarou', 'taro34')
+    assert.deepEqual(build('taro', list).groups, ['その他のメンバー: taro, Taro2, taro34, tarou'])
+    assert.deepEqual(build('taro', list).numberKeys, ['1', '', '', '4'])
+    assert.equal(build('taro2', list).activeLogin, 'Taro2')
+    assert.equal(build('taro34', list).activeLogin, 'taro34')
+    assert.equal(build('taro4', list).activeLogin, 'tarou')
+
+    const pr = { authorLogin: 'bob', reviewerStatuses: [reviewer('dan2')] }
+    assert.deepEqual(build('dan', { pr, ...members('dan', 'xdan1') }).numberKeys, ['1', '', '3'])
+  })
+
+  test('数字で始まる ID の人がいても、「@」の直後の 1 文字の数字は番号として扱うこと', () => {
+    const list = members('3anna', '23andme', 'dan')
+    assert.deepEqual(build('', list).groups, ['PR の作成者: bob', 'その他のメンバー: 23andme, 3anna, dan'])
+    assert.deepEqual(build('', list).numberKeys, ['1', '2', '3', '4'])
+    assert.equal(build('2', list).users.length, 4)
+    assert.equal(build('4', list).activeLogin, 'dan')
+    assert.equal(build('3', members('3anna', 'dan')).activeLogin, 'dan')
+    assert.equal(build('3a', list).activeLogin, '3anna')
+    assert.deepEqual(build('23', list).groups, ['その他のメンバー: 23andme'])
+  })
+
+  test('メンバーが揃っていない間は、「@」の直後の数字だけを番号として扱うこと', () => {
+    const pr = { authorLogin: 'devon', reviewerStatuses: [reviewer('david')] }
+    assert.equal(build('2', { pr, hasAllMembers: false }).activeLogin, 'david')
+    assert.deepEqual(build('d', { pr, hasAllMembers: false }).numberKeys, ['', ''])
+    assert.deepEqual(build('d1', { pr, hasAllMembers: false }).users, [])
+    assert.equal(build('d1', { pr }).activeLogin, 'devon')
   })
 })

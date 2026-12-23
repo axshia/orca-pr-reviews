@@ -24,6 +24,7 @@ import {
   buildCardReviewerRowModel,
   buildCommentExcerpt,
   buildFallbackAvatarDataUri,
+  buildMentionCandidates,
   buildPrActivityTimeline,
   type PrTimelineItem,
   ciBadgeInfo,
@@ -32,6 +33,7 @@ import {
   filterInboxPrs,
   filterMyPrs,
   filterReleaseRequestedPrs,
+  findMentionInput,
   findNotificationComments,
   formatCodeLocation,
   hasReleaseRequestedPrs,
@@ -41,6 +43,7 @@ import {
   isPanelRequestTimeout,
   isRepliedByViewer,
   type LeftTab,
+  type MentionInput,
   type TabBadge,
   matchingPresetsForRepo,
   resolveDefaultReviewerPresetAction,
@@ -828,6 +831,9 @@ function applyLayoutSolver(frameWidth?: number): void {
 
   root.style.setProperty('--w-left', `${leftW}px`)
   root.style.setProperty('--w-tree', `${treePinned ? TREE_PINNED_WIDTH : 0}px`)
+
+  // 入力欄の位置が変わり、「@」のある行が隠れることもあるので、宛先の候補を閉じる
+  closeMentionMenu()
 }
 
 // --------------------------------------------------------------------------- State & Actions
@@ -2550,6 +2556,256 @@ function renderPickerOverlay(focusInput = false): void {
     const inp = document.getElementById('picker-search-input') as HTMLInputElement | null
     inp?.focus()
   }
+}
+
+// --------------------------------------------------------------------------- @ で選ぶ宛先の候補 (#overlay-root)
+
+const MENTION_MENU_MAX_HEIGHT = 300
+
+const mentionState = {
+  // 入力中の宛先。該当する人がいなくて候補を表示していない間も保持する
+  input: null as MentionInput | null,
+  // 「@」を入力した時点の PR。表示中にレビュアーが変わっても、番号と人の対応を変えないために保持する
+  pr: null as PrSummaryCard | null,
+  // buildMentionCandidates に渡す。どちらも、入力が変わると空文字に戻す
+  pickedLogin: '',
+  keptLogin: '',
+  // Esc か ⌘Enter で候補を閉じた「@」の位置。続けて入力しても、同じ「@」では候補を表示しない
+  dismissedStart: null as number | null
+}
+
+// リポジトリごとのメンバー。isPartial は、GitHub から取得できず、一部の人しか含まないとき true
+const mentionMembers = new Map<string, { users: RepoCollaboratorEntry[]; isPartial: boolean }>()
+
+function getMentionMenu(): HTMLElement | null {
+  return document.querySelector<HTMLElement>('.mention-menu')
+}
+
+/** フォーカスのある、GitHub に投稿する文面の入力欄を返す。対応方針の欄は投稿しないので対象にしない。 */
+function getFocusedCommentInput(): HTMLTextAreaElement | null {
+  const active = document.activeElement
+  return active instanceof HTMLTextAreaElement && active.dataset.advField !== 'plan' ? active : null
+}
+
+function getMentionCandidates(pr: PrSummaryCard, input: MentionInput) {
+  const members = mentionMembers.get(pr.repo)
+  const { groups, activeLogin } = buildMentionCandidates({
+    pr,
+    members: members?.users ?? [],
+    hasAllMembers: Boolean(members && !members.isPartial),
+    viewerLogin: state.snapshot?.viewerLogin || '',
+    query: input.query,
+    pickedLogin: mentionState.pickedLogin,
+    keptLogin: mentionState.keptLogin
+  })
+  return { groups, logins: groups.flatMap((g) => g.users.map((u) => u.login)), activeLogin }
+}
+
+function loadMentionMembers(repo: string): void {
+  void orca.plugin
+    .request('repo.getReviewerDirectory', { repo })
+    .then(({ users, source }) => ({ users, isPartial: source === 'participantsFallback' }))
+    .catch(() => mentionMembers.get(repo) ?? { users: [], isPartial: true })
+    .then((members) => {
+      const { pr, input } = mentionState
+      if (!pr || !input) {
+        mentionMembers.set(repo, members)
+        return
+      }
+      mentionState.keptLogin = getMentionCandidates(pr, input).activeLogin
+      mentionMembers.set(repo, members)
+      // 該当する人がいなくて閉じていたときも、見つかれば表示する。
+      // ただし、最後の入力と query が違うときは、カーソルを「@」の直後に移しただけなので、閉じたままにする
+      if (getMentionMenu() || readMentionInput()?.query === input.query) updateMentionMenu()
+    })
+}
+
+/** カーソルの直前にある宛先の入力を返す。テキストを選択しているときは null を返す。 */
+function readMentionInput(): MentionInput | null {
+  const textarea = getFocusedCommentInput()
+  if (!textarea || textarea.selectionStart !== textarea.selectionEnd) return null
+  return findMentionInput(textarea.value, textarea.selectionEnd)
+}
+
+/** 入力欄の内容とカーソルの位置に合わせて、候補を表示する、絞り込む、または閉じる。 */
+function updateMentionMenu(): void {
+  const textarea = getFocusedCommentInput()
+  const pr = state.detail?.summary
+  const input = readMentionInput()
+  if (input?.start !== mentionState.dismissedStart) mentionState.dismissedStart = null
+  if (!textarea || !pr || !input || input.start === mentionState.dismissedStart) {
+    closeMentionMenu()
+    return
+  }
+
+  const previous = mentionState.input
+  const isNewMention = previous?.start !== input.start || mentionState.pr?.key !== pr.key
+  if (isNewMention || previous?.query !== input.query) {
+    mentionState.pickedLogin = ''
+    mentionState.keptLogin = ''
+  }
+  if (isNewMention) {
+    mentionState.pr = pr
+    loadMentionMembers(pr.repo)
+  }
+  mentionState.input = input
+  renderMentionMenu(textarea, mentionState.pr ?? pr, input)
+}
+
+function closeMentionMenu(): void {
+  mentionState.input = null
+  getMentionMenu()?.remove()
+}
+
+function dismissMentionMenu(): void {
+  mentionState.dismissedStart = mentionState.input?.start ?? null
+  closeMentionMenu()
+}
+
+function renderMentionMenu(textarea: HTMLTextAreaElement, pr: PrSummaryCard, input: MentionInput): void {
+  const { groups, activeLogin } = getMentionCandidates(pr, input)
+  const members = mentionMembers.get(pr.repo)
+  const note = !members
+    ? 'メンバーを取得中...'
+    : members.isPartial
+      ? 'メンバーを取得できなかったため、一部の人だけを表示しています'
+      : ''
+  if (groups.length === 0 && !note) {
+    getMentionMenu()?.remove()
+    return
+  }
+
+  // 要素ごと差し替えると一覧のスクロール位置が先頭に戻るので、表示中は中身だけを差し替える
+  if (!getMentionMenu()) {
+    document
+      .getElementById('overlay-root')
+      ?.insertAdjacentHTML(
+        'beforeend',
+        `<div class="mention-menu" role="listbox" aria-label="宛先の候補"></div>`
+      )
+  }
+  const menuEl = getMentionMenu()
+  if (!menuEl) return
+  menuEl.innerHTML =
+    groups
+      .map(
+        (group) => `
+          <div class="mention-group" role="group" aria-label="${esc(group.label)}">
+            <div class="picker-group-label">${esc(group.label)}</div>
+            ${group.users
+              .map((u) => {
+                const isActive = u.login === activeLogin
+                return `
+                  <div class="picker-item ${isActive ? 'active' : ''}" role="option" aria-selected="${isActive}" data-mention="${esc(u.login)}">
+                    <span class="mention-number">${u.numberKey}</span>
+                    ${renderAvatarImg(u.login)}
+                    <div class="picker-user-info">
+                      <span class="picker-login">${esc(u.login)}</span>
+                      ${u.name ? `<span class="picker-name">${esc(u.name)}</span>` : ''}
+                    </div>
+                  </div>
+                `
+              })
+              .join('')}
+          </div>
+        `
+      )
+      .join('') + (note ? `<div class="mention-note">${note}</div>` : '')
+
+  placeMentionMenu(menuEl, measureTextareaChar(textarea, input.start))
+  menuEl.querySelector('.active')?.scrollIntoView({ block: 'nearest' })
+  hydrateMissingAvatarsInDom()
+}
+
+/**
+ * 入力欄の index の文字の、画面上の位置を返す。
+ * textarea の中の文字の位置を取得する API はないので、同じ幅と書式の要素に同じ文字を入れて測る。
+ */
+function measureTextareaChar(textarea: HTMLTextAreaElement, index: number) {
+  const mirror = document.createElement('div')
+  const style = window.getComputedStyle(textarea)
+  for (const name of ['padding', 'font', 'letter-spacing', 'line-height', 'tab-size', 'overflow-wrap', 'word-break']) {
+    mirror.style.setProperty(name, style.getPropertyValue(name))
+  }
+  mirror.style.cssText += `position:fixed;top:0;left:0;visibility:hidden;box-sizing:border-box;white-space:pre-wrap;width:${textarea.clientWidth}px`
+  const char = document.createElement('span')
+  char.textContent = textarea.value.charAt(index)
+  mirror.append(textarea.value.slice(0, index), char, textarea.value.slice(index + 1))
+  document.body.append(mirror)
+  const rect = char.getBoundingClientRect()
+  mirror.remove()
+
+  const box = textarea.getBoundingClientRect()
+  const x = box.left + textarea.clientLeft - textarea.scrollLeft
+  const y = box.top + textarea.clientTop - textarea.scrollTop
+  return { left: x + rect.left, top: y + rect.top, bottom: y + rect.bottom }
+}
+
+/** 候補を「@」のある行の下側に表示する。収まらなければ、上下のうち広い側に表示する。 */
+function placeMentionMenu(
+  menuEl: HTMLElement,
+  char: { left: number; top: number; bottom: number }
+): void {
+  const gap = 6
+  const margin = 8
+  const spaceAbove = char.top - gap - margin
+  const spaceBelow = window.innerHeight - char.bottom - gap - margin
+  const isAbove = spaceBelow < MENTION_MENU_MAX_HEIGHT && spaceAbove > spaceBelow
+  const maxLeft = window.innerWidth - menuEl.offsetWidth - margin
+  menuEl.style.maxHeight = `${Math.min(MENTION_MENU_MAX_HEIGHT, isAbove ? spaceAbove : spaceBelow)}px`
+  menuEl.style.left = `${Math.max(margin, Math.min(char.left, maxLeft))}px`
+  menuEl.style.top = isAbove ? '' : `${char.bottom + gap}px`
+  menuEl.style.bottom = isAbove ? `${window.innerHeight - char.top + gap}px` : ''
+}
+
+/** スクロールに合わせて候補を移動する。「@」のある行が area の外に出たら閉じる。 */
+function followMentionScroll(area: Element): void {
+  const menuEl = getMentionMenu()
+  const textarea = getFocusedCommentInput()
+  if (!menuEl || !textarea || !mentionState.input || !area.contains(textarea)) return
+  const char = measureTextareaChar(textarea, mentionState.input.start)
+  const box = area.getBoundingClientRect()
+  if (char.bottom < box.top || char.top > box.bottom) closeMentionMenu()
+  else placeMentionMenu(menuEl, char)
+}
+
+function insertMention(login: string): void {
+  const textarea = getFocusedCommentInput()
+  if (!textarea || !mentionState.input) return
+  // 変換中に候補をクリックすると、compositionend が発生しないことがある
+  isImeComposing = false
+  textarea.setSelectionRange(mentionState.input.start, textarea.selectionEnd)
+  // setRangeText や value への代入では、それまでの入力を ⌘Z で元に戻せなくなる
+  document.execCommand('insertText', false, `@${login} `)
+}
+
+/** 候補を表示しているときのキー操作を処理する。処理したら true を返す。 */
+function handleMentionMenuKey(ev: KeyboardEvent): boolean {
+  if (!getMentionMenu() || !mentionState.input || !mentionState.pr) return false
+  if (ev.metaKey || ev.ctrlKey) {
+    // ⌘Enter は、候補を閉じて、入力欄ごとの処理（送信やスタックへの追加）に渡す
+    if (ev.key === 'Enter') dismissMentionMenu()
+    return false
+  }
+  if (ev.shiftKey || ev.altKey) return false
+  if (ev.key === 'Escape') {
+    dismissMentionMenu()
+    return true
+  }
+
+  const { logins, activeLogin } = getMentionCandidates(mentionState.pr, mentionState.input)
+  if (logins.length === 0) return false
+  if (ev.key === 'Enter' || ev.key === 'Tab') {
+    insertMention(activeLogin)
+    return true
+  }
+  if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+    const next = logins.indexOf(activeLogin) + (ev.key === 'ArrowDown' ? 1 : -1)
+    mentionState.pickedLogin = logins[(next + logins.length) % logins.length]
+    updateMentionMenu()
+    return true
+  }
+  return false
 }
 
 // --------------------------------------------------------------------------- Reviewer 1-Line Fitter
@@ -5087,6 +5343,7 @@ type FocusedInputSnapshot = {
   selector: string
   selStart: number | null
   selEnd: number | null
+  scrollTop: number
 }
 
 function captureFocusedInput(): FocusedInputSnapshot | null {
@@ -5117,7 +5374,7 @@ function captureFocusedInput(): FocusedInputSnapshot | null {
   } catch {
     // selection 非対応型は無視
   }
-  return { selector, selStart, selEnd }
+  return { selector, selStart, selEnd, scrollTop: active.scrollTop }
 }
 
 function restoreFocusedInput(snap: FocusedInputSnapshot | null): void {
@@ -5133,6 +5390,7 @@ function restoreFocusedInput(snap: FocusedInputSnapshot | null): void {
       // 無視
     }
   }
+  el.scrollTop = snap.scrollTop
 }
 
 /**
@@ -5256,6 +5514,9 @@ function render(): void {
   saveScrollPositions()
 
   const focusSnap = captureFocusedInput()
+  // 入力欄を差し替えると focusout が発生し、宛先の入力が終わった扱いになるので、差し替えたあとに元の状態に戻す
+  const mentionSnap = { ...mentionState }
+  const isMentionMenuOpen = Boolean(getMentionMenu())
 
   const isSyncBusy = snap.isSyncing || isActionPending('refresh')
   // 個々のボタンが画面外にあっても何かが進行中だと分かるよう、トップバーの下端に不定進捗バーを出す
@@ -5313,6 +5574,11 @@ function render(): void {
   // <details> の開閉と画像の表示で高さが変わるため、スクロール位置はそのあとに決める
   restoreScrollPositions(prScope)
   restoreFocusedInput(focusSnap)
+  // 送信の完了などで入力欄が消えたときは、次の入力欄に前の状態が残らないように、戻さない
+  if (getFocusedCommentInput()) {
+    Object.assign(mentionState, mentionSnap)
+    if (isMentionMenuOpen) updateMentionMenu()
+  }
   fitReviewerRowsInDom()
   hydrateMissingAvatarsInDom()
   applyNotificationEffects()
@@ -5346,9 +5612,27 @@ function wireDomEvents(): void {
     } else if (el?.id === 'picker-search-input') {
       pickerState.query = el.value
       renderPickerListOnly()
+    } else {
+      updateMentionMenu()
     }
     flushPendingBackgroundRender()
   })
+
+  // カーソルを「@」から離れた位置に移したときや、テキストを選択したときに、候補を閉じる。
+  // 閉じているときは、「@」の直後に移しただけでは表示しない
+  document.addEventListener('selectionchange', () => {
+    if (!mentionState.input || isImeComposing) return
+    if (readMentionInput()?.start !== mentionState.input.start) closeMentionMenu()
+    else if (getMentionMenu()) updateMentionMenu()
+  })
+
+  document.addEventListener(
+    'scroll',
+    (ev) => {
+      if (ev.target instanceof Element) followMentionScroll(ev.target)
+    },
+    { capture: true, passive: true }
+  )
 
   document.addEventListener('mousedown', (ev) => {
     if (ev.button === 0) isMouseDown = true
@@ -5366,6 +5650,8 @@ function wireDomEvents(): void {
     isImeComposing = false
     const menuGroupEl = getOpenSetupMenu()?.parentElement
     if (menuGroupEl && !menuGroupEl.contains(ev.relatedTarget as Node | null)) closeSetupMenu()
+    closeMentionMenu()
+    mentionState.dismissedStart = null
     window.setTimeout(flushPendingBackgroundRender, 0)
   })
 
@@ -5382,8 +5668,8 @@ function wireDomEvents(): void {
 
   overlay.addEventListener('mousedown', (ev) => {
     const target = ev.target as HTMLElement | null
-    if (target?.closest('[data-picker-key]') || target?.closest('[data-picker-manual]')) {
-      // リスト項目クリック時に検索 input からフォーカスを奪わない
+    if (target?.closest('[data-picker-key], [data-picker-manual], .mention-menu')) {
+      // リスト項目クリック時に検索 input やコメントの入力欄からフォーカスを奪わない
       ev.preventDefault()
     }
   })
@@ -5391,6 +5677,12 @@ function wireDomEvents(): void {
   overlay.addEventListener('click', (ev) => {
     const target = ev.target as HTMLElement | null
     if (!target) return
+
+    const mentionEl = target.closest<HTMLElement>('[data-mention]')
+    if (mentionEl?.dataset.mention) {
+      insertMention(mentionEl.dataset.mention)
+      return
+    }
 
     const actBtn = target.closest<HTMLElement>('[data-picker-action]')
     if (actBtn) {
@@ -5482,6 +5774,11 @@ function wireDomEvents(): void {
         }
         return
       }
+      return
+    }
+
+    if (handleMentionMenuKey(ev)) {
+      ev.preventDefault()
       return
     }
 
@@ -6191,6 +6488,7 @@ function wireDomEvents(): void {
       const sendBtn = el.closest('.advice')?.querySelector<HTMLButtonElement>('.go > .btn')
       if (sendBtn && el.dataset.advField !== 'plan') sendBtn.disabled = !el.value.trim()
     }
+    if (!isImeComposing) updateMentionMenu()
   })
 
   root.addEventListener('change', (ev) => {

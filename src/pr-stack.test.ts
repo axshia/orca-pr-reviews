@@ -16,7 +16,8 @@ function buildPr(number: number, head: string, base: string, repo = 'acme/app'):
     repo,
     number,
     headRefName: head,
-    baseRefName: base
+    baseRefName: base,
+    createdAt: '2026-12-01T00:00:00Z'
   } as PrSummaryCard
 }
 
@@ -41,21 +42,46 @@ describe('groupPrsByStack', () => {
     const prs = [third, single, first, second]
 
     test('スタックの 1 番目を lead にし、2 番目以降を base の順に followers へ並べること', () => {
-      const [group] = groupPrsByStack(prs, prs)
+      const [, group] = groupPrsByStack(prs, prs)
       assert.deepEqual(summarize([group]), ['#10(1/3) #11(2/3) #9(3/3)'])
       assert.deepEqual(group.lead.placement?.lineage, [10])
       assert.deepEqual(group.followers[1].placement.lineage, [10, 11, 9])
     })
+  })
 
-    test('グループを、渡した一覧でそのグループの PR が最初に現れた位置に並べること', () => {
-      assert.deepEqual(summarize(groupPrsByStack(prs, prs)), [
-        '#10(1/3) #11(2/3) #9(3/3)',
-        '#20(-)'
-      ])
-      assert.deepEqual(summarize(groupPrsByStack([single, third, first, second], prs)), [
-        '#20(-)',
-        '#10(1/3) #11(2/3) #9(3/3)'
-      ])
+  describe('スタックの 2 番目以降が、ほかの PR よりあとに作成されている場合', () => {
+    const created = (pr: PrSummaryCard, day: number) => ({
+      ...pr,
+      createdAt: `2026-12-0${day}T00:00:00Z`
+    })
+    const older = created(single, 1)
+    const newer = created(buildPr(21, 'feat/y', 'main'), 3)
+    const stack = [created(first, 2), created(second, 4), created(third, 5)]
+
+    test('渡した順番によらず、グループを lead の作成の新しい順に並べること', () => {
+      for (const prs of [
+        [older, ...stack, newer],
+        [...[...stack].reverse(), newer, older]
+      ]) {
+        assert.deepEqual(summarize(groupPrsByStack(prs, prs)), [
+          '#21(-)',
+          '#10(1/3) #11(2/3) #9(3/3)',
+          '#20(-)'
+        ])
+      }
+    })
+  })
+
+  describe('作成の時刻が同じ PR がある場合', () => {
+    test('渡した順番によらず、番号の大きい順に並べること', () => {
+      const a = buildPr(21, 'feat/y', 'main')
+      const b = buildPr(22, 'feat/x', 'main')
+      for (const prs of [
+        [a, b],
+        [b, a]
+      ]) {
+        assert.deepEqual(summarize(groupPrsByStack(prs, prs)), ['#22(-)', '#21(-)'])
+      }
     })
   })
 
@@ -100,8 +126,8 @@ describe('groupPrsByStack', () => {
     test('先にある方の base を使うこと', () => {
       const retargeted = buildPr(11, 'feat/b', 'main')
       assert.deepEqual(summarize(groupPrsByStack([first, retargeted], [first, retargeted, second])), [
-        '#10(-)',
-        '#11(-)'
+        '#11(-)',
+        '#10(-)'
       ])
     })
   })
@@ -120,7 +146,7 @@ describe('groupPrsByStack', () => {
     ]) {
       test(`${head} → ${base} の PR があっても、${head} に向けた PR を 2 番目にしないこと`, () => {
         const prs = [buildPr(30, head, base), buildPr(31, 'feat/x', head)]
-        assert.deepEqual(summarize(groupPrsByStack(prs, prs)), ['#30(-)', '#31(-)'])
+        assert.deepEqual(summarize(groupPrsByStack(prs, prs)), ['#31(-)', '#30(-)'])
       })
     }
 
@@ -134,7 +160,7 @@ describe('groupPrsByStack', () => {
     test('別々のグループにすること', () => {
       const other = buildPr(11, 'feat/b', 'feat/a', 'acme/other')
       const prs = [first, other]
-      assert.deepEqual(summarize(groupPrsByStack(prs, prs)), ['#10(-)', '#11(-)'])
+      assert.deepEqual(summarize(groupPrsByStack(prs, prs)), ['#11(-)', '#10(-)'])
     })
   })
 
@@ -158,7 +184,7 @@ describe('groupPrsByStack', () => {
         buildPr(41, 'feat/y', 'feat/x'),
         buildPr(42, 'feat/w', 'feat/x')
       ]
-      assert.deepEqual(summarize(groupPrsByStack(prs, prs)), ['#40(-)', '#41(-)', '#42(-)'])
+      assert.deepEqual(summarize(groupPrsByStack(prs, prs)), ['#42(-)', '#41(-)', '#40(-)'])
     })
   })
 })

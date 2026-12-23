@@ -861,7 +861,7 @@ body {
 .pr-card-head > .badges-row {
   display: contents;
 }
-.pr-card-head > .pr-repo-num {
+.pr-card-head > .pr-times {
   margin-left: auto;
 }
 .pr-state-icon {
@@ -874,10 +874,18 @@ body {
 .pr-state-icon.draft {
   color: var(--fg-muted);
 }
-.pr-repo-num {
+.pr-repo-num,
+.pr-times {
   font-size: var(--fs-meta);
   color: var(--fg-muted);
   font-weight: 500;
+}
+.pr-times {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0 8px;
+  white-space: nowrap;
 }
 
 .pr-title-btn {
@@ -950,19 +958,8 @@ body {
   padding: 6px 10px;
   gap: 3px;
 }
-/* ピルが折り返しても、時刻は 1 行目の右端に残す */
-.pr-card.slim .pr-card-top {
-  flex-wrap: nowrap;
-  align-items: flex-start;
-}
-.pr-card.slim .pr-card-top > .badges-row {
-  min-width: 0;
-}
-.pr-card.slim .pr-card-top > .pr-repo-num {
-  flex-shrink: 0;
-}
-/* ピルが 1 行目にないカードでも PR 番号と時刻が .pr-stack-node の中心とそろうよう、行の高さをピルの高さ（文字の行の高さ + 上下の padding と border）に合わせる */
-.pr-card.slim .pr-card-top .pr-repo-num {
+/* ピルが 1 行目にないカードでも PR 番号が .pr-stack-node の中心とそろうよう、行の高さをピルの高さ（文字の行の高さ + 上下の padding と border）に合わせる */
+.pr-card.slim .pr-repo-num {
   line-height: calc(1.45em + 5px);
 }
 .pr-card.slim .author-inline {

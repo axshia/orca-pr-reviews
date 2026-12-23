@@ -36,7 +36,8 @@ export type StackedPrGroup = {
  * openPrs に同じ PR が複数あるときは、先にある方のブランチを使う。
  *
  * 親をたどっても visiblePrs の PR に行き着かない PR は、それぞれが lead になる。
- * グループは、そのグループ内で visiblePrs に最初に現れた PR の位置に並ぶ。
+ * グループは、lead の作成の新しい順に並べる。
+ * 更新順では、コメントが付くたびに一覧の位置が変わり、PR を探しにくいため。
  */
 export function groupPrsByStack(
   visiblePrs: PrSummaryCard[],
@@ -75,7 +76,11 @@ export function groupPrsByStack(
     if (pr.key !== lead.key) group.followers.push(pr)
   }
 
-  return [...groups.values()].map(({ lead, followers }) => {
+  const newestFirst = [...groups.values()].sort(
+    (a, b) =>
+      Date.parse(b.lead.createdAt) - Date.parse(a.lead.createdAt) || b.lead.number - a.lead.number
+  )
+  return newestFirst.map(({ lead, followers }) => {
     const leadPlacement = toPlacement(lead)
     return {
       lead: { pr: lead, placement: leadPlacement.size > 1 ? leadPlacement : null },

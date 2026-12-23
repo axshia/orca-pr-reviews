@@ -270,6 +270,12 @@ function formatRelativeTime(isoOrMs: string | number): string {
   return `${days}日前`
 }
 
+function formatDateTime(iso: string): string {
+  const ms = Date.parse(iso)
+  if (!Number.isFinite(ms)) return ''
+  return new Date(ms).toLocaleString('ja-JP', { dateStyle: 'medium', timeStyle: 'short' })
+}
+
 function dominantPrLanguage(files: PrChangedFile[]): SyntaxLanguage {
   const counts = new Map<SyntaxLanguage, number>()
   for (const f of files) {
@@ -2554,6 +2560,12 @@ const PR_OPEN_ICON_PATH =
 const PR_DRAFT_ICON_PATH =
   'M3.25 1A2.25 2.25 0 0 1 4 5.372v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.251 2.251 0 0 1 3.25 1Zm9.5 14a2.25 2.25 0 1 1 0-4.5 2.25 2.25 0 0 1 0 4.5ZM2.5 3.25a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0ZM3.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm9.5 0a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5ZM14 7.5a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 0 1 2.5 0Zm0-4.25a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 0 1 2.5 0Z'
 
+function renderPrTimesHtml(pr: PrSummaryCard): string {
+  const timeHtml = (label: string, iso: string): string =>
+    `<time datetime="${esc(iso)}" title="${label}: ${esc(formatDateTime(iso))}">${label} ${esc(formatRelativeTime(iso))}</time>`
+  return `<span class="pr-times">${timeHtml('作成', pr.createdAt)}${timeHtml('更新', pr.updatedAt)}</span>`
+}
+
 function renderPrStateIconHtml(pr: PrSummaryCard): string {
   const label = pr.isDraft ? 'Draft' : 'Open'
   return `<span class="pr-state-icon ${pr.isDraft ? 'draft' : 'open'}" role="img" aria-label="${label}" title="${label}"><svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="${pr.isDraft ? PR_DRAFT_ICON_PATH : PR_OPEN_ICON_PATH}"/></svg></span>`
@@ -2652,7 +2664,7 @@ function renderPrCardHtml(
           ${placement ? `<span class="pill neutral" title="${esc(stackTooltip(placement))}">スタックドPR ${placement.position}/${placement.size}</span>` : ''}
           ${renderPrCardTopPillsHtml(pr)}
         </div>
-        <span class="pr-repo-num">${esc(formatRelativeTime(pr.updatedAt))}</span>
+        ${renderPrTimesHtml(pr)}
       </div>
 
       <button type="button" class="pr-title-btn" data-action="open-pr" data-pr="${esc(pr.key)}">${esc(pr.title)}</button>
@@ -2698,7 +2710,7 @@ function renderStackFollowerHtml(
     <div class="pr-stack-row">
       <span class="pr-stack-node" role="img" aria-label="スタックド PR の ${placement.position} 番目" title="${esc(stackTooltip(placement))}">${placement.position}</span>
       <article class="pr-card slim ${prCardStateClass(pr, isKbdFocused)}" data-card-pr="${esc(pr.key)}">
-        <div class="pr-card-top">
+        <div class="pr-card-top pr-card-head">
           <div class="badges-row">
             ${renderPrStateIconHtml(pr)}
             <span class="pr-repo-num">#${pr.number}</span>
@@ -2709,7 +2721,7 @@ function renderStackFollowerHtml(
             ${ciBadge?.tone === 'danger' ? `<span class="pill danger">${esc(ciBadge.label)}</span>` : ''}
             ${renderReleaseRequestPillHtml(pr)}
           </div>
-          <span class="pr-repo-num">${esc(formatRelativeTime(pr.updatedAt))}</span>
+          ${renderPrTimesHtml(pr)}
         </div>
         <button type="button" class="pr-title-btn" data-action="open-pr" data-pr="${esc(pr.key)}" title="${esc(pr.title)}">${esc(pr.title)}</button>
         ${assignSelfButtonHtml ? `<div class="badges-row">${assignSelfButtonHtml}</div>` : ''}
